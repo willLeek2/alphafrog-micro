@@ -12,6 +12,7 @@ import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.config.AdminConsoleConfig;
 import world.willfrog.alphafrogmicro.frontend.config.AdminConsoleSettings;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -24,14 +25,16 @@ import static org.mockito.Mockito.when;
 class AdminOperationAuditServiceTest {
 
     private AdminOperationAuditDao auditDao;
+    private UserDao userDao;
     private AdminOperationAuditService service;
 
     @BeforeEach
     void setUp() {
         auditDao = mock(AdminOperationAuditDao.class);
+        userDao = mock(UserDao.class);
         AdminConsoleConfig config = mock(AdminConsoleConfig.class);
         when(config.current()).thenReturn(AdminConsoleSettings.DEFAULT);
-        service = new AdminOperationAuditService(auditDao, config, mock(UserDao.class), new ObjectMapper());
+        service = new AdminOperationAuditService(auditDao, config, userDao, new ObjectMapper());
     }
 
     @Test
@@ -67,9 +70,33 @@ class AdminOperationAuditServiceTest {
         AdminOperationAuditLog row = captor.getValue();
         assertEquals("8", row.getOperatorId());
         assertEquals("reader", row.getOperatorUsername());
-        assertEquals(AdminOperationActions.WRITE_DENIED, row.getAction());
+        assertEquals(AdminOperationActions.FETCH_JOB_CREATE, row.getAction());
         assertEquals(AdminOperationActions.RESULT_DENIED, row.getResult());
         assertEquals(AdminOperationActions.TARGET_FETCH_JOB, row.getTargetType());
         assertEquals("job-1", row.getTargetId());
+        assertTrue(row.getDetailJson().contains(AdminOperationActions.WRITE_DENIED));
+    }
+
+    @Test
+    void recordFetchActionWritesUsernameNotNumericUserId() {
+        User user = new User();
+        user.setUserId(99L);
+        user.setUsername("alice");
+        when(userDao.getUserByUsername("alice")).thenReturn(List.of(user));
+
+        service.recordFetchAction(
+                AdminOperationActions.FETCH_JOB_CREATE,
+                AdminOperationActions.TARGET_FETCH_JOB,
+                "job-new",
+                "alice",
+                Map.of("mode", "tasks"));
+
+        ArgumentCaptor<AdminOperationAuditLog> captor = ArgumentCaptor.forClass(AdminOperationAuditLog.class);
+        verify(auditDao).insert(captor.capture());
+        AdminOperationAuditLog row = captor.getValue();
+        assertEquals("99", row.getOperatorId());
+        assertEquals("alice", row.getOperatorUsername());
+        assertEquals(AdminOperationActions.FETCH_JOB_CREATE, row.getAction());
+        assertEquals("job-new", row.getTargetId());
     }
 }

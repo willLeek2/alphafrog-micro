@@ -8,9 +8,13 @@ import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
-import world.willfrog.alphafrogmicro.common.pojo.agent.AdminOperationActions;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.service.audit.AdminOperationAuditService;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.List;
 
@@ -81,15 +85,24 @@ public class AdminUserAccessService {
             throw e;
         }
         if (access.consoleEntry() || !access.allowAdminWrite()) {
-            try {
-                adminOperationAuditService.recordWriteDenied(
-                        access.user(),
-                        AdminOperationActions.WRITE_DENIED,
-                        "",
-                        "");
-            } catch (Exception e) {
-                log.error("写入 WRITE_DENIED 审计失败 username={}", access.username(), e);
-            }
+            recordWriteDenied(access);
+            throw AdminAccessDeniedException.writeDenied();
+        }
+        return access;
+    }
+
+    /**
+     * 统一入口上仍允许写的接口使用：只检查写权限，不因为请求走了统一入口路径而拒绝。
+     */
+    public AdminConsoleAccess requireAdminWritePermission(Authentication authentication) {
+        AdminConsoleAccess access;
+        try {
+            access = resolveAdminAccess(authentication);
+        } catch (AdminAccessDeniedException e) {
+            throw e;
+        }
+        if (!access.allowAdminWrite()) {
+            recordWriteDenied(access);
             throw AdminAccessDeniedException.writeDenied();
         }
         return access;
@@ -101,6 +114,7 @@ public class AdminUserAccessService {
                 ? RoleCapabilityDefaults.SECTION_FETCH_TASK
                 : section;
         if (!access.hasSection(required)) {
+            recordReadDenied(access);
             throw AdminAccessDeniedException.consoleAccessDenied();
         }
         return access;
@@ -108,5 +122,39 @@ public class AdminUserAccessService {
 
     public static boolean isStatusActive(String status) {
         return status != null && STATUS_ACTIVE.equalsIgnoreCase(status.trim());
+    }
+
+    private void recordWriteDenied(AdminConsoleAccess access) {
+        try {
+            AdminWriteActionMapper.MappedAction mapped = AdminWriteActionMapper.fromRequest(currentRequest());
+            adminOperationAuditService.recordWriteDenied(
+                    access.user(),
+                    mapped.intendedAction(),
+                    mapped.targetType(),
+                    mapped.targetId());
+        } catch (Exception e) {
+            log.error("写入被拒绝的写操作审计失败 username={}", access.username(), e);
+        }
+    }
+
+    private void recordReadDenied(AdminConsoleAccess access) {
+        try {
+            AdminWriteActionMapper.MappedAction mapped = AdminWriteActionMapper.fromRequest(currentRequest());
+            adminOperationAuditService.recordReadDenied(
+                    access.user(),
+                    mapped.intendedAction(),
+                    mapped.targetType(),
+                    mapped.targetId());
+        } catch (Exception e) {
+            log.error("写入被拒绝的读操作审计失败 username={}", access.username(), e);
+        }
+    }
+
+    private static HttpServletRequest currentRequest() {
+        RequestAttributes attributes = RequestContextHolder.getRequestAttributes();
+        if (attributes instanceof ServletRequestAttributes servletAttributes) {
+            return servletAttributes.getRequest();
+        }
+        return null;
     }
 }

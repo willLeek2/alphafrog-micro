@@ -9,6 +9,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
+import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.*;
@@ -194,8 +195,10 @@ public class AdminController {
 
     @GetMapping("/overall")
     public ResponseEntity<?> overall(Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        if (denied != null) {
+            return denied;
         }
 
         AdminOverallResponse response = adminService.getAdminOverall(AdminOverallRequest.newBuilder().build());
@@ -215,8 +218,10 @@ public class AdminController {
                                                     @RequestParam(required = false) String userId,
                                                     @RequestParam(required = false, defaultValue = "1") Integer page,
                                                     @RequestParam(required = false, defaultValue = "20") Integer pageSize) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_COST_AUDIT);
+        if (denied != null) {
+            return denied;
         }
 
         ListCreditApplicationsResponse response = adminService.listCreditApplications(
@@ -246,8 +251,10 @@ public class AdminController {
     @GetMapping("/credit-applications/{applicationId}")
     public ResponseEntity<?> getCreditApplication(Authentication authentication,
                                                   @PathVariable String applicationId) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_COST_AUDIT);
+        if (denied != null) {
+            return denied;
         }
         GetCreditApplicationResponse response = adminService.getCreditApplication(
                 GetCreditApplicationRequest.newBuilder()
@@ -301,8 +308,10 @@ public class AdminController {
                                               @RequestParam(required = false) String sourceId,
                                               @RequestParam(required = false, defaultValue = "1") Integer page,
                                               @RequestParam(required = false, defaultValue = "20") Integer pageSize) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_COST_AUDIT);
+        if (denied != null) {
+            return denied;
         }
         ListCreditLedgerResponse response = adminService.listCreditLedger(
                 ListCreditLedgerRequest.newBuilder()
@@ -347,8 +356,10 @@ public class AdminController {
                                        @RequestParam(required = false) String status,
                                        @RequestParam(required = false, defaultValue = "1") Integer page,
                                        @RequestParam(required = false, defaultValue = "20") Integer pageSize) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        if (denied != null) {
+            return denied;
         }
         ListUsersResponse response = adminService.listUsers(
                 ListUsersRequest.newBuilder()
@@ -690,8 +701,10 @@ public class AdminController {
 
     @GetMapping("/debug/auth-observability/status")
     public ResponseEntity<?> authObservabilityStatus(Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        if (denied != null) {
+            return denied;
         }
         return ResponseEntity.ok(authObservabilityManager.buildStatus());
     }
@@ -722,8 +735,10 @@ public class AdminController {
                                            @RequestParam(required = false, defaultValue = "1") Integer page,
                                            @RequestParam(required = false, defaultValue = "20") Integer pageSize,
                                            @RequestParam(required = false, defaultValue = "30") Integer days) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
+        if (denied != null) {
+            return denied;
         }
         ListAdminAgentRunsResponse response = adminService.listAgentRuns(
                 ListAdminAgentRunsRequest.newBuilder()
@@ -751,8 +766,10 @@ public class AdminController {
     @GetMapping("/agent-runs/{runId}")
     public ResponseEntity<?> getAgentRun(Authentication authentication,
                                          @PathVariable String runId) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
+        if (denied != null) {
+            return denied;
         }
         GetAdminAgentRunResponse response = adminService.getAgentRun(
                 GetAdminAgentRunRequest.newBuilder()
@@ -805,8 +822,10 @@ public class AdminController {
 
     @GetMapping("/system-config")
     public ResponseEntity<?> getSystemConfig(Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        if (denied != null) {
+            return denied;
         }
         GetSystemConfigResponse response = adminService.getSystemConfig(
                 GetSystemConfigRequest.newBuilder().build()
@@ -1009,6 +1028,15 @@ public class AdminController {
     private ResponseEntity<Map<String, Object>> denyWriteMap(Authentication authentication) {
         try {
             adminUserAccessService.requireAdminWrite(authentication);
+            return null;
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
+        }
+    }
+
+    private ResponseEntity<Map<String, Object>> denyReadMap(Authentication authentication, String section) {
+        try {
+            adminUserAccessService.requireConsoleRead(authentication, section);
             return null;
         } catch (AdminAccessDeniedException e) {
             return e.toResponse();

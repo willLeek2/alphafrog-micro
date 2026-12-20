@@ -50,6 +50,18 @@ public interface AdminAuditExportRequestDao {
     @Select("SELECT COUNT(*) FROM alphafrog_admin_audit_export_request")
     int countAll();
 
+    @Select("SELECT * FROM alphafrog_admin_audit_export_request " +
+            "WHERE lower(applicant_username) = lower(#{applicantUsername}) " +
+            "ORDER BY created_at DESC LIMIT #{limit} OFFSET #{offset}")
+    @ResultMap("adminAuditExportRequestResultMap")
+    List<AdminAuditExportRequest> listByApplicant(@Param("applicantUsername") String applicantUsername,
+                                                  @Param("limit") int limit,
+                                                  @Param("offset") int offset);
+
+    @Select("SELECT COUNT(*) FROM alphafrog_admin_audit_export_request " +
+            "WHERE lower(applicant_username) = lower(#{applicantUsername})")
+    int countByApplicant(@Param("applicantUsername") String applicantUsername);
+
     @Update("UPDATE alphafrog_admin_audit_export_request SET " +
             "status = #{status}, reviewed_by = #{reviewedBy}, reviewed_at = #{reviewedAt}, " +
             "record_count = #{recordCount}, file_path = #{filePath}, file_expires_at = #{fileExpiresAt}, " +

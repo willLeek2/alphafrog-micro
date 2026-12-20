@@ -82,6 +82,15 @@ class AdminControllerDebugEndpointTest {
             User user = userDao.getUserByUsername(authentication.getName()).get(0);
             return new AdminConsoleAccess(user, "internal_admin", List.of("fetch_task"), true, false);
         });
+        lenient().when(adminUserAccessService.requireConsoleRead(any(), any())).thenAnswer(invocation -> {
+            Authentication authentication = invocation.getArgument(0);
+            if (!Boolean.TRUE.equals(adminUserAccessService.isActiveAdmin(authentication))) {
+                throw AdminAccessDeniedException.forbidden();
+            }
+            User user = userDao.getUserByUsername(authentication.getName()).get(0);
+            return new AdminConsoleAccess(
+                    user, "internal_admin", world.willfrog.agent.platform.capability.RoleCapabilityDefaults.ALL_ADMIN_CONSOLE_SECTIONS, true, false);
+        });
     }
 
     @Test

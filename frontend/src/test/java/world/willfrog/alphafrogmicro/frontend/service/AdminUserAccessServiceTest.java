@@ -3,8 +3,12 @@ package world.willfrog.alphafrogmicro.frontend.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.core.Authentication;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
@@ -36,6 +40,14 @@ class AdminUserAccessServiceTest {
         when(provider.getIfAvailable()).thenReturn(null);
         UserCapabilityResolver resolver = new UserCapabilityResolver(new ObjectMapper(), provider, true, "");
         service = new AdminUserAccessService(userDao, resolver, auditService);
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/admin/fetch-jobs");
+        request.setRequestURI("/admin/fetch-jobs");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+    }
+
+    @AfterEach
+    void clearRequest() {
+        RequestContextHolder.resetRequestAttributes();
     }
 
     @Test
@@ -94,7 +106,10 @@ class AdminUserAccessServiceTest {
                 () -> service.requireAdminWrite(authentication));
         assertEquals("WRITE_DENIED", denied.errorCode());
         verify(auditService).recordWriteDenied(
-                reader, AdminOperationActions.WRITE_DENIED, "", "");
+                reader,
+                AdminOperationActions.FETCH_JOB_CREATE,
+                AdminOperationActions.TARGET_FETCH_JOB,
+                "");
     }
 
     @Test
@@ -103,10 +118,19 @@ class AdminUserAccessServiceTest {
         when(userDao.getUserByUsername("reader"))
                 .thenReturn(List.of(user(1127, "ACTIVE", "internal_admin_readonly")));
 
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/admin/overall");
+        request.setRequestURI("/admin/overall");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+
         AdminAccessDeniedException denied = assertThrows(
                 AdminAccessDeniedException.class,
                 () -> service.requireConsoleRead(authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW));
         assertEquals("CONSOLE_ACCESS_DENIED", denied.errorCode());
+        verify(auditService).recordReadDenied(
+                org.mockito.ArgumentMatchers.any(User.class),
+                org.mockito.ArgumentMatchers.eq("GET /admin/overall"),
+                org.mockito.ArgumentMatchers.eq(""),
+                org.mockito.ArgumentMatchers.eq(""));
     }
 
     private static Authentication authentication(String username) {

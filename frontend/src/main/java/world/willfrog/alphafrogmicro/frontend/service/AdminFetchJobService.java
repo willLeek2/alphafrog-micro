@@ -272,7 +272,7 @@ public class AdminFetchJobService {
         CreateMeta meta = new CreateMeta();
         FetchIdempotencyService.IdempotencyResult result = idempotencyService.execute(
                 operator, FetchControlService.IDEM_ACTION_FETCH_JOB_CREATE, key, requestHash,
-                placeholderId -> createJobInTx(body, createdBy, operator, meta));
+                placeholderId -> createJobInTx(body, createdBy, meta));
         if (!result.replay() && result.targetId() != null) {
             // 事务已提交（幂等占位记录已完成、任务已落库），再触发异步派发
             try {
@@ -286,7 +286,7 @@ public class AdminFetchJobService {
     }
 
     private FetchIdempotencyService.CreateOutcome createJobInTx(Map<String, Object> body, String createdBy,
-                                                                String operatorId, CreateMeta meta) {
+                                                                CreateMeta meta) {
         String mode = expansionService.getString(body, "mode");
         if (mode == null || !VALID_MODES.contains(mode)) {
             throw FetchApiException.badRequest("INVALID_PARAM", "mode 必须是 tasks / task_sets / fetch_info / all 之一");
@@ -419,7 +419,7 @@ public class AdminFetchJobService {
         auditDetail.put("workerThreads", workerThreads);
         auditDetail.put("taskIntervalMs", taskIntervalMs);
         auditRecorder.record(FetchAuditRecorder.ACTION_FETCH_JOB_CREATE, FetchAuditRecorder.TARGET_FETCH_JOB,
-                jobUuid, operatorId, auditDetail);
+                jobUuid, createdBy, auditDetail);
 
         Map<String, Object> jobMap = convertJobToMap(job);
         Map<String, Object> result = new LinkedHashMap<>();

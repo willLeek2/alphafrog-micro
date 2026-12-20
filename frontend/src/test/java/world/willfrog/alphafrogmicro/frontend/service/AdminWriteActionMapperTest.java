@@ -1,0 +1,48 @@
+package world.willfrog.alphafrogmicro.frontend.service;
+
+import org.junit.jupiter.api.Test;
+import world.willfrog.alphafrogmicro.common.pojo.agent.AdminOperationActions;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class AdminWriteActionMapperTest {
+
+    @Test
+    void mapsCreateJob() {
+        AdminWriteActionMapper.MappedAction mapped =
+                AdminWriteActionMapper.from("POST", "/admin/fetch-jobs");
+        assertEquals(AdminOperationActions.FETCH_JOB_CREATE, mapped.intendedAction());
+        assertEquals(AdminOperationActions.TARGET_FETCH_JOB, mapped.targetType());
+        assertEquals("", mapped.targetId());
+    }
+
+    @Test
+    void mapsCancelAndDeleteJob() {
+        AdminWriteActionMapper.MappedAction cancel =
+                AdminWriteActionMapper.from("POST", "/admin/fetch-jobs/job-1:cancel");
+        assertEquals(AdminOperationActions.FETCH_JOB_CANCEL, cancel.intendedAction());
+        assertEquals("job-1", cancel.targetId());
+
+        AdminWriteActionMapper.MappedAction delete =
+                AdminWriteActionMapper.from("DELETE", "/admin/fetch-jobs/job-2");
+        assertEquals(AdminOperationActions.FETCH_JOB_DELETE, delete.intendedAction());
+        assertEquals("job-2", delete.targetId());
+    }
+
+    @Test
+    void mapsRetryAndCreateTask() {
+        AdminWriteActionMapper.MappedAction retryJob =
+                AdminWriteActionMapper.from("POST", "/admin/fetch-jobs/job-3:retry-failures");
+        assertEquals(AdminOperationActions.FETCH_JOB_RETRY_FAILURES, retryJob.intendedAction());
+        assertEquals("job-3", retryJob.targetId());
+
+        AdminWriteActionMapper.MappedAction createTask =
+                AdminWriteActionMapper.from("POST", "/admin/fetch-tasks");
+        assertEquals(AdminOperationActions.FETCH_TASK_CREATE, createTask.intendedAction());
+        assertEquals(AdminOperationActions.TARGET_FETCH_TASK, createTask.targetType());
+
+        AdminWriteActionMapper.MappedAction retryTask =
+                AdminWriteActionMapper.from("POST", "/admin/fetch-tasks:retry");
+        assertEquals(AdminOperationActions.FETCH_TASK_RETRY, retryTask.intendedAction());
+    }
+}

@@ -72,15 +72,23 @@ public class AdminOperationAuditService {
     }
 
     public void recordWriteDenied(User user, String intendedAction, String targetType, String targetId) {
+        recordDenied(user, intendedAction, targetType, targetId, AdminOperationActions.WRITE_DENIED);
+    }
+
+    public void recordReadDenied(User user, String intendedAction, String targetType, String targetId) {
+        recordDenied(user, intendedAction, targetType, targetId, AdminOperationActions.READ_DENIED);
+    }
+
+    private void recordDenied(User user, String intendedAction, String targetType, String targetId,
+                              String deniedReason) {
         Map<String, Object> detail = requestContextDetail();
-        if (intendedAction != null && !intendedAction.isBlank()) {
-            detail.put("intendedAction", intendedAction);
-        }
+        detail.put("deniedReason", deniedReason);
+        String action = (intendedAction == null || intendedAction.isBlank()) ? deniedReason : intendedAction;
         record(
                 userIdOf(user),
                 usernameOf(user),
                 resolveEntry(),
-                AdminOperationActions.WRITE_DENIED,
+                action,
                 targetType == null ? "" : targetType,
                 targetId == null ? "" : targetId,
                 AdminOperationActions.RESULT_DENIED,

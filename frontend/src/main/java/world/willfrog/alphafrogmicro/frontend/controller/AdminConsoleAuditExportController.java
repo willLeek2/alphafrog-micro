@@ -44,8 +44,7 @@ public class AdminConsoleAuditExportController {
                                     @RequestBody(required = false) Map<String, Object> body) {
         AdminConsoleAccess access;
         try {
-            access = adminUserAccessService.requireConsoleRead(
-                    authentication, RoleCapabilityDefaults.SECTION_FETCH_TASK);
+            access = adminUserAccessService.requireAdminWritePermission(authentication);
         } catch (AdminAccessDeniedException e) {
             return e.toResponse();
         }
@@ -71,15 +70,17 @@ public class AdminConsoleAuditExportController {
     public ResponseEntity<?> list(Authentication authentication,
                                   @org.springframework.web.bind.annotation.RequestParam(defaultValue = "1") int page,
                                   @org.springframework.web.bind.annotation.RequestParam(defaultValue = "20") int pageSize) {
+        AdminConsoleAccess access;
         try {
-            adminUserAccessService.requireConsoleRead(authentication, RoleCapabilityDefaults.SECTION_FETCH_TASK);
+            access = adminUserAccessService.requireConsoleRead(
+                    authentication, RoleCapabilityDefaults.SECTION_FETCH_TASK);
         } catch (AdminAccessDeniedException e) {
             return e.toResponse();
         }
-        List<AdminAuditExportRequest> items = adminAuditExportService.list(page, pageSize);
+        List<AdminAuditExportRequest> items = adminAuditExportService.list(access, page, pageSize);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("items", items.stream().map(adminAuditExportService::toMap).toList());
-        payload.put("total", adminAuditExportService.count());
+        payload.put("total", adminAuditExportService.count(access));
         payload.put("page", Math.max(page, 1));
         payload.put("pageSize", Math.min(Math.max(pageSize, 1), 100));
         return ResponseEntity.ok(payload);
@@ -138,13 +139,15 @@ public class AdminConsoleAuditExportController {
 
     @GetMapping("/{requestId}/file")
     public ResponseEntity<?> download(Authentication authentication, @PathVariable String requestId) {
+        AdminConsoleAccess access;
         try {
-            adminUserAccessService.requireConsoleRead(authentication, RoleCapabilityDefaults.SECTION_FETCH_TASK);
+            access = adminUserAccessService.requireConsoleRead(
+                    authentication, RoleCapabilityDefaults.SECTION_FETCH_TASK);
         } catch (AdminAccessDeniedException e) {
             return e.toResponse();
         }
         try {
-            AdminAuditExportRequest request = adminAuditExportService.requireDownloadable(requestId);
+            AdminAuditExportRequest request = adminAuditExportService.requireDownloadable(access, requestId);
             FileSystemResource resource = new FileSystemResource(Path.of(request.getFilePath()));
             if (!resource.exists()) {
                 return ResponseEntity.status(HttpStatus.NOT_FOUND).body(errorBody("NOT_FOUND", "导出文件不存在"));
@@ -167,7 +170,11 @@ public class AdminConsoleAuditExportController {
         if (body == null || body.get(key) == null) {
             return null;
         }
-        return OffsetDateTime.parse(String.valueOf(body.get(key)));
+        try {
+            return OffsetDateTime.parse(String.valueOf(body.get(key)));
+        } catch (Exception e) {
+            throw FetchApiException.badRequest("INVALID_PARAM", "时间参数格式不正确");
+        }
     }
 
     private Map<String, Object> errorBody(String errorCode, String error) {

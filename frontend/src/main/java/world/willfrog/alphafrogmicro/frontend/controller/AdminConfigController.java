@@ -15,6 +15,7 @@ import world.willfrog.alphafrogmicro.common.pojo.config.ConfigAuditLog;
 import world.willfrog.alphafrogmicro.common.pojo.config.ConfigSnapshot;
 import world.willfrog.alphafrogmicro.common.pojo.config.ConfigType;
 import world.willfrog.alphafrogmicro.common.service.config.ConfigProfileService;
+import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
 import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
@@ -38,8 +39,9 @@ public class AdminConfigController {
 
     @GetMapping
     public ResponseEntity<?> listConfigTypes(Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyRead(authentication);
+        if (denied != null) {
+            return denied;
         }
         try {
             List<ConfigType> types = configProfileService.listTypes();
@@ -52,8 +54,9 @@ public class AdminConfigController {
 
     @GetMapping("/{type}")
     public ResponseEntity<?> getActiveConfig(@PathVariable String type, Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyRead(authentication);
+        if (denied != null) {
+            return denied;
         }
         try {
             Map<String, Object> result = configProfileService.getActiveWithReplicas(type);
@@ -72,8 +75,9 @@ public class AdminConfigController {
     public ResponseEntity<?> listAuditLogs(@PathVariable String type,
                                            @RequestParam(defaultValue = "50") int limit,
                                            Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyRead(authentication);
+        if (denied != null) {
+            return denied;
         }
         try {
             List<ConfigAuditLog> logs = configProfileService.listAuditLogs(type, limit);
@@ -90,8 +94,9 @@ public class AdminConfigController {
 
     @GetMapping("/{type}/snapshots")
     public ResponseEntity<?> listSnapshots(@PathVariable String type, Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyRead(authentication);
+        if (denied != null) {
+            return denied;
         }
         try {
             List<ConfigSnapshot> snapshots = configProfileService.listSnapshots(type);
@@ -109,8 +114,9 @@ public class AdminConfigController {
     @GetMapping("/{type}/snapshots/{version}")
     public ResponseEntity<?> getSnapshot(@PathVariable String type, @PathVariable String version,
                                           Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyRead(authentication);
+        if (denied != null) {
+            return denied;
         }
         try {
             ConfigSnapshot snapshot = configProfileService.getSnapshot(type, version);
@@ -189,8 +195,9 @@ public class AdminConfigController {
     public ResponseEntity<?> previewDeriveSnapshot(@PathVariable String type,
                                                    @RequestBody Map<String, Object> request,
                                                    Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyRead(authentication);
+        if (denied != null) {
+            return denied;
         }
         try {
             String baseVersion = String.valueOf(request.get("baseVersion"));
@@ -249,8 +256,9 @@ public class AdminConfigController {
     public ResponseEntity<?> validateContent(@PathVariable String type,
                                              @RequestBody Map<String, Object> request,
                                              Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return forbiddenJson();
+        ResponseEntity<Map<String, Object>> denied = denyRead(authentication);
+        if (denied != null) {
+            return denied;
         }
         try {
             JsonNode fullConfig = objectMapper.valueToTree(request.get("content"));
@@ -329,8 +337,14 @@ public class AdminConfigController {
 
     // ========== 内部方法 ==========
 
-    private boolean isAdmin(Authentication authentication) {
-        return adminUserAccessService.isActiveAdmin(authentication);
+    private ResponseEntity<Map<String, Object>> denyRead(Authentication authentication) {
+        try {
+            adminUserAccessService.requireConsoleRead(
+                    authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+            return null;
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
+        }
     }
 
     private ResponseEntity<Map<String, Object>> denyWrite(Authentication authentication) {
@@ -340,10 +354,6 @@ public class AdminConfigController {
         } catch (AdminAccessDeniedException e) {
             return e.toResponse();
         }
-    }
-
-    private ResponseEntity<?> forbiddenJson() {
-        return ResponseEntity.status(403).body(Map.of("error", "Forbidden", "errorCode", "FORBIDDEN"));
     }
 
     private String getOperatorId(Authentication authentication) {

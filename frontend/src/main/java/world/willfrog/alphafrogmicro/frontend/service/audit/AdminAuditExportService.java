@@ -3,6 +3,9 @@ package world.willfrog.alphafrogmicro.frontend.service.audit;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminAuditExportRequestDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminOperationAuditDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminAuditExportRequest;
@@ -33,6 +36,7 @@ public class AdminAuditExportService {
     private final AdminOperationAuditService auditService;
     private final AdminConsoleConfig adminConsoleConfig;
 
+    @Transactional(rollbackFor = Exception.class)
     public AdminAuditExportRequest submit(AdminConsoleAccess access, OffsetDateTime rangeStart,
                                           OffsetDateTime rangeEnd, String reason) {
         if (rangeStart == null || rangeEnd == null || !rangeEnd.isAfter(rangeStart)) {
@@ -46,6 +50,9 @@ public class AdminAuditExportService {
         request.setRangeEnd(rangeEnd);
         request.setReason(reason == null ? "" : reason);
         request.setStatus(AdminOperationActions.EXPORT_STATUS_PENDING);
+        OffsetDateTime now = OffsetDateTime.now();
+        request.setCreatedAt(now);
+        request.setUpdatedAt(now);
         exportRequestDao.insert(request);
         auditService.record(
                 request.getApplicantId(),
@@ -60,16 +67,24 @@ public class AdminAuditExportService {
         return request;
     }
 
-    public List<AdminAuditExportRequest> list(int page, int pageSize) {
+    public List<AdminAuditExportRequest> list(AdminConsoleAccess access, int page, int pageSize) {
         int actualPage = Math.max(page, 1);
         int actualSize = Math.min(Math.max(pageSize, 1), 100);
-        return exportRequestDao.listRecent(actualSize, (actualPage - 1) * actualSize);
+        int offset = (actualPage - 1) * actualSize;
+        if (isApprover(access)) {
+            return exportRequestDao.listRecent(actualSize, offset);
+        }
+        return exportRequestDao.listByApplicant(access.username(), actualSize, offset);
     }
 
-    public int count() {
-        return exportRequestDao.countAll();
+    public int count(AdminConsoleAccess access) {
+        if (isApprover(access)) {
+            return exportRequestDao.countAll();
+        }
+        return exportRequestDao.countByApplicant(access.username());
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public AdminAuditExportRequest approve(AdminConsoleAccess reviewer, String requestId) {
         requireApprover(reviewer);
         AdminAuditExportRequest request = requireRequest(requestId);
@@ -86,11 +101,15 @@ public class AdminAuditExportService {
         List<AdminOperationAuditLog> rows = auditDao.listByCreatedRange(
                 request.getRangeStart(), request.getRangeEnd());
         Path dir = Path.of(settings.auditExportStorageDir()).toAbsolutePath();
+        Path file;
         try {
             Files.createDirectories(dir);
-            Path file = dir.resolve("audit-export-" + request.getRequestId() + ".csv");
+            file = dir.resolve("audit-export-" + request.getRequestId() + ".csv");
             Files.writeString(file, toCsv(rows), StandardCharsets.UTF_8);
+            deleteFileIfTransactionRollsBack(file);
             request.setFilePath(file.toString());
+        } catch (FetchApiException e) {
+            throw e;
         } catch (Exception e) {
             log.error("生成审计导出文件失败 requestId={}", requestId, e);
             throw FetchApiException.internalError("INTERNAL_ERROR", "生成导出文件失败");
@@ -124,6 +143,7 @@ public class AdminAuditExportService {
         return request;
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public AdminAuditExportRequest reject(AdminConsoleAccess reviewer, String requestId, String reason) {
         requireApprover(reviewer);
         AdminAuditExportRequest request = requireRequest(requestId);
@@ -151,8 +171,11 @@ public class AdminAuditExportService {
         return request;
     }
 
-    public AdminAuditExportRequest requireDownloadable(String requestId) {
+    public AdminAuditExportRequest requireDownloadable(AdminConsoleAccess access, String requestId) {
         AdminAuditExportRequest request = requireRequest(requestId);
+        if (!canView(access, request)) {
+            throw AdminAccessDeniedException.forbidden();
+        }
         if (!AdminOperationActions.EXPORT_STATUS_APPROVED.equals(request.getStatus())) {
             throw FetchApiException.badRequest("INVALID_REQUEST", "文件尚未生成");
         }
@@ -165,14 +188,44 @@ public class AdminAuditExportService {
         return request;
     }
 
+    private void deleteFileIfTransactionRollsBack(Path file) {
+        if (file == null || !TransactionSynchronizationManager.isSynchronizationActive()) {
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                if (status != STATUS_ROLLED_BACK) {
+                    return;
+                }
+                try {
+                    Files.deleteIfExists(file);
+                } catch (Exception e) {
+                    log.warn("事务回滚后删除导出文件失败 path={}", file, e);
+                }
+            }
+        });
+    }
+
     private void requireApprover(AdminConsoleAccess access) {
-        AdminConsoleSettings settings = adminConsoleConfig.current();
-        String username = access.username();
-        boolean allowed = username != null && settings.auditExportApproverUsernames().stream()
-                .anyMatch(item -> item.equalsIgnoreCase(username));
-        if (!allowed) {
+        if (!isApprover(access)) {
             throw AdminAccessDeniedException.forbidden();
         }
+    }
+
+    boolean isApprover(AdminConsoleAccess access) {
+        AdminConsoleSettings settings = adminConsoleConfig.current();
+        String username = access.username();
+        return username != null && settings.auditExportApproverUsernames().stream()
+                .anyMatch(item -> item.equalsIgnoreCase(username));
+    }
+
+    private boolean canView(AdminConsoleAccess access, AdminAuditExportRequest request) {
+        if (isApprover(access)) {
+            return true;
+        }
+        String username = access.username();
+        return username != null && username.equalsIgnoreCase(request.getApplicantUsername());
     }
 
     private AdminAuditExportRequest requireRequest(String requestId) {
@@ -219,6 +272,7 @@ public class AdminAuditExportService {
         map.put("recordCount", request.getRecordCount());
         map.put("fileExpiresAt", request.getFileExpiresAt());
         map.put("createdAt", request.getCreatedAt());
+        map.put("updatedAt", request.getUpdatedAt());
         return map;
     }
 }

@@ -20,6 +20,7 @@ public final class AdminOperationActions {
     public static final String FETCH_TASK_RETRY = "FETCH_TASK_RETRY";
     public static final String ALERT_MUTE = "ALERT_MUTE";
     public static final String WRITE_DENIED = "WRITE_DENIED";
+    public static final String READ_DENIED = "READ_DENIED";
     public static final String AUDIT_EXPORT_REQUEST = "AUDIT_EXPORT_REQUEST";
     public static final String AUDIT_EXPORT_APPROVE = "AUDIT_EXPORT_APPROVE";
     public static final String AUDIT_EXPORT_REJECT = "AUDIT_EXPORT_REJECT";
