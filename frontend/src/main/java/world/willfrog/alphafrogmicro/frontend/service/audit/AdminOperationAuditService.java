@@ -82,13 +82,14 @@ public class AdminOperationAuditService {
     private void recordDenied(User user, String intendedAction, String targetType, String targetId,
                               String deniedReason) {
         Map<String, Object> detail = requestContextDetail();
-        detail.put("deniedReason", deniedReason);
-        String action = (intendedAction == null || intendedAction.isBlank()) ? deniedReason : intendedAction;
+        if (intendedAction != null && !intendedAction.isBlank()) {
+            detail.put("intendedAction", intendedAction);
+        }
         record(
                 userIdOf(user),
                 usernameOf(user),
                 resolveEntry(),
-                action,
+                deniedReason,
                 targetType == null ? "" : targetType,
                 targetId == null ? "" : targetId,
                 AdminOperationActions.RESULT_DENIED,

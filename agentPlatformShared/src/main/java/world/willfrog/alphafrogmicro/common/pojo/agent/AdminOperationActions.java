@@ -4,7 +4,7 @@ package world.willfrog.alphafrogmicro.common.pojo.agent;
  * 人工操作审计的动作、结果、入口和目标类型常量。
  *
  * <p>本版实际写入 {@link #RUN_START}、{@link #EXPORT_DATA}、抓取写操作、
- * {@link #WRITE_DENIED} 和导出申请三类动作；{@link #VIEW_RUN_DETAIL} 与
+ * {@link #WRITE_DENIED}、{@link #READ_DENIED} 和导出申请三类动作；{@link #VIEW_RUN_DETAIL} 与
  * {@link #ALERT_MUTE} 只预留，本版不写记录、也不新增对应接口。</p>
  */
 public final class AdminOperationActions {
@@ -39,6 +39,9 @@ public final class AdminOperationActions {
     public static final String TARGET_FETCH_JOB = "FETCH_JOB";
     public static final String TARGET_FETCH_TASK = "FETCH_TASK";
     public static final String TARGET_ALERT = "ALERT";
+    public static final String TARGET_USER = "USER";
+    public static final String TARGET_CONFIG = "CONFIG";
+    public static final String TARGET_CREDIT_APPLICATION = "CREDIT_APPLICATION";
 
     public static final String EXPORT_STATUS_PENDING = "PENDING";
     public static final String EXPORT_STATUS_APPROVED = "APPROVED";

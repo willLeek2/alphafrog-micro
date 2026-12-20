@@ -70,11 +70,27 @@ class AdminOperationAuditServiceTest {
         AdminOperationAuditLog row = captor.getValue();
         assertEquals("8", row.getOperatorId());
         assertEquals("reader", row.getOperatorUsername());
-        assertEquals(AdminOperationActions.FETCH_JOB_CREATE, row.getAction());
+        assertEquals(AdminOperationActions.WRITE_DENIED, row.getAction());
         assertEquals(AdminOperationActions.RESULT_DENIED, row.getResult());
         assertEquals(AdminOperationActions.TARGET_FETCH_JOB, row.getTargetType());
         assertEquals("job-1", row.getTargetId());
-        assertTrue(row.getDetailJson().contains(AdminOperationActions.WRITE_DENIED));
+        assertTrue(row.getDetailJson().contains(AdminOperationActions.FETCH_JOB_CREATE));
+    }
+
+    @Test
+    void recordReadDeniedUsesReadDeniedAction() {
+        User user = new User();
+        user.setUserId(8L);
+        user.setUsername("reader");
+        service.recordReadDenied(user, "GET /admin/overall",
+                AdminOperationActions.TARGET_USER, "");
+
+        ArgumentCaptor<AdminOperationAuditLog> captor = ArgumentCaptor.forClass(AdminOperationAuditLog.class);
+        verify(auditDao).insert(captor.capture());
+        AdminOperationAuditLog row = captor.getValue();
+        assertEquals(AdminOperationActions.READ_DENIED, row.getAction());
+        assertEquals(AdminOperationActions.RESULT_DENIED, row.getResult());
+        assertTrue(row.getDetailJson().contains("GET /admin/overall"));
     }
 
     @Test

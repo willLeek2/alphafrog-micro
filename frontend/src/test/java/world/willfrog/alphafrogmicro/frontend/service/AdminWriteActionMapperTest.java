@@ -45,4 +45,13 @@ class AdminWriteActionMapperTest {
                 AdminWriteActionMapper.from("POST", "/admin/fetch-tasks:retry");
         assertEquals(AdminOperationActions.FETCH_TASK_RETRY, retryTask.intendedAction());
     }
+
+    @Test
+    void mapsAuditExportSubmit() {
+        AdminWriteActionMapper.MappedAction mapped =
+                AdminWriteActionMapper.from("POST", "/admin/console/audit-exports");
+        assertEquals(AdminOperationActions.AUDIT_EXPORT_REQUEST, mapped.intendedAction());
+        assertEquals(AdminOperationActions.TARGET_AUDIT_EXPORT, mapped.targetType());
+        assertEquals("", mapped.targetId());
+    }
 }

@@ -173,7 +173,7 @@ public class AdminConsoleAuditExportController {
         try {
             return OffsetDateTime.parse(String.valueOf(body.get(key)));
         } catch (Exception e) {
-            throw FetchApiException.badRequest("INVALID_PARAM", "时间参数格式不正确");
+            throw FetchApiException.badRequest("INVALID_REQUEST", "时间参数格式不正确");
         }
     }
 

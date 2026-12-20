@@ -30,6 +30,8 @@ public final class AdminWriteActionMapper {
             Pattern.compile("^/admin/users/([^/]+)/credit-adjust$");
     private static final Pattern CONFIG_WRITE =
             Pattern.compile("^/admin/configs/([^/]+)/.+$");
+    private static final Pattern AUDIT_EXPORT_REVIEW =
+            Pattern.compile("^/admin/console/audit-exports/([^/]+):(approve|reject)$");
 
     private AdminWriteActionMapper() {
     }
@@ -103,23 +105,39 @@ public final class AdminWriteActionMapper {
         if ("POST".equals(normalizedMethod) && credit.matches()) {
             return new MappedAction(
                     "CREDIT_APPLICATION_" + credit.group(2).toUpperCase(),
-                    "CREDIT_APPLICATION",
+                    AdminOperationActions.TARGET_CREDIT_APPLICATION,
                     credit.group(1));
         }
         Matcher userField = USER_ROLE_OR_STATUS.matcher(path);
         if ("PUT".equals(normalizedMethod) && userField.matches()) {
             return new MappedAction(
                     "USER_" + userField.group(2).toUpperCase(),
-                    "USER",
+                    AdminOperationActions.TARGET_USER,
                     userField.group(1));
         }
         Matcher creditAdjust = USER_CREDIT_ADJUST.matcher(path);
         if ("POST".equals(normalizedMethod) && creditAdjust.matches()) {
-            return new MappedAction("USER_CREDIT_ADJUST", "USER", creditAdjust.group(1));
+            return new MappedAction("USER_CREDIT_ADJUST", AdminOperationActions.TARGET_USER, creditAdjust.group(1));
         }
         Matcher config = CONFIG_WRITE.matcher(path);
         if (!normalizedMethod.isBlank() && !"GET".equals(normalizedMethod) && config.matches()) {
-            return new MappedAction("CONFIG_WRITE", "CONFIG", config.group(1));
+            return new MappedAction("CONFIG_WRITE", AdminOperationActions.TARGET_CONFIG, config.group(1));
+        }
+        if ("POST".equals(normalizedMethod) && "/admin/console/audit-exports".equals(path)) {
+            return new MappedAction(
+                    AdminOperationActions.AUDIT_EXPORT_REQUEST,
+                    AdminOperationActions.TARGET_AUDIT_EXPORT,
+                    "");
+        }
+        Matcher exportReview = AUDIT_EXPORT_REVIEW.matcher(path);
+        if ("POST".equals(normalizedMethod) && exportReview.matches()) {
+            String review = exportReview.group(2);
+            return new MappedAction(
+                    "approve".equals(review)
+                            ? AdminOperationActions.AUDIT_EXPORT_APPROVE
+                            : AdminOperationActions.AUDIT_EXPORT_REJECT,
+                    AdminOperationActions.TARGET_AUDIT_EXPORT,
+                    exportReview.group(1));
         }
         if (!normalizedMethod.isBlank() && !path.isBlank()) {
             return new MappedAction(normalizedMethod + " " + path, "", "");
