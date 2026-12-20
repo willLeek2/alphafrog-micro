@@ -19,6 +19,20 @@ class CalculationRequestValidatorTest {
     }
 
     @Test
+    void usFundIsNotAKnownSymbolType() {
+        assertFalse(SymbolTypes.isKnown("us_fund"));
+        InvalidCalculationRequestException describe = assertThrows(
+                InvalidCalculationRequestException.class,
+                () -> CalculationRequestValidator.validateDescribe(DescribeFieldsRequest.builder()
+                        .objectType(CalculationObjectType.MARKET_INSTRUMENT.name())
+                        .symbolType("us_fund")
+                        .build()));
+        assertEquals(ResponseCode.PARAM_ERROR, describe.getResponseCode());
+        assertTrue(describe.getMessage().contains("symbolType 非法"));
+        assertTrue(describe.getMessage().contains("us_fund"));
+    }
+
+    @Test
     void ianaTimezoneAccepted() {
         assertEquals("America/New_York",
                 CalculationRequestValidator.resolveTimezone(

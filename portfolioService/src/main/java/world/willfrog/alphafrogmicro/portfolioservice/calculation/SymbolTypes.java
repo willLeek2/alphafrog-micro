@@ -11,9 +11,8 @@ public final class SymbolTypes {
     public static final String INDEX = "index";
     public static final String FUND = "fund";
     public static final String US_STOCK = "us_stock";
-    public static final String US_FUND = "us_fund";
 
-    public static final Set<String> ALL = Set.of(STOCK, ETF, INDEX, FUND, US_STOCK, US_FUND);
+    public static final Set<String> ALL = Set.of(STOCK, ETF, INDEX, FUND, US_STOCK);
 
     private SymbolTypes() {
     }

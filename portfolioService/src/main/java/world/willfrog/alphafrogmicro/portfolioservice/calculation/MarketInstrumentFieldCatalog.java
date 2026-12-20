@@ -55,12 +55,11 @@ public final class MarketInstrumentFieldCatalog {
 
     /**
      * 按标的类型返回字段清单。{@code hasAvailableTime} 是字段级属性：股票、指数、美股股票为 false；
-     * ETF 行情与因子为 true；场外基金与美股净值为 true。不能按某一行是否新插入来变。
+     * ETF 行情与因子为 true；境内场外基金净值为 true。不能按某一行是否新插入来变。
      */
     public static List<FieldDescriptor> fieldsFor(String symbolType) {
         boolean quoteHasAvailableTime = SymbolTypes.ETF.equals(symbolType);
-        boolean navHasAvailableTime = SymbolTypes.FUND.equals(symbolType)
-                || SymbolTypes.US_FUND.equals(symbolType);
+        boolean navHasAvailableTime = SymbolTypes.FUND.equals(symbolType);
         return FIELDS.stream()
                 .map(field -> field.toBuilder()
                         .hasAvailableTime(availableTimeFlag(field.getFieldId(), quoteHasAvailableTime, navHasAvailableTime))
