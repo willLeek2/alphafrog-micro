@@ -11,6 +11,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AdminArchiveStream;
+import world.willfrog.alphafrogmicro.frontend.service.agent.ArchiveProxyLog;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveOssUnavailableException;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveSizeMismatchException;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
@@ -808,10 +809,16 @@ public class AdminController {
         try {
             stream = workspaceArchiveWebService.openAdminArchiveStream(operatorId, runId, versionId);
         } catch (WorkspaceArchiveOssUnavailableException unavailable) {
-            writeAdminJsonError(response, HttpStatus.SERVICE_UNAVAILABLE.value(), unavailable.getMessage());
+            writeAdminJsonError(
+                    response,
+                    HttpStatus.SERVICE_UNAVAILABLE.value(),
+                    ArchiveProxyLog.forAdminErrorBody(unavailable.getMessage()));
             return;
         } catch (WorkspaceArchiveSizeMismatchException mismatch) {
-            writeAdminJsonError(response, HttpStatus.BAD_GATEWAY.value(), mismatch.getMessage());
+            writeAdminJsonError(
+                    response,
+                    HttpStatus.BAD_GATEWAY.value(),
+                    ArchiveProxyLog.forAdminErrorBody(mismatch.getMessage()));
             return;
         }
         if (stream == null) {

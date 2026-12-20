@@ -16,6 +16,7 @@ import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AdminArchiveStream;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveObjectFetcher;
+import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveOssUnavailableException;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveSizeMismatchException;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
 import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityManager;
@@ -128,6 +129,25 @@ class AdminControllerWorkspaceArchiveProxyTest {
         assertTrue(response.getContentAsString(StandardCharsets.UTF_8)
                 .contains("归档对象大小与版本记录不一致"));
         assertFalse(response.containsHeader("Content-Disposition"));
+    }
+
+    @Test
+    void viewWorkspaceVersionOmitsSignedUrlFromUnavailableJson() throws Exception {
+        stubAdmin();
+        when(workspaceArchiveWebService.openAdminArchiveStream(eq("19"), eq("run-1"), eq("v1")))
+                .thenThrow(new WorkspaceArchiveOssUnavailableException(
+                        "读取失败 https://oss.example/obj?Expires=1&Signature=secret"));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        controller.viewWorkspaceVersion(adminAuthentication(), response, "run-1", "v1");
+
+        assertEquals(503, response.getStatus());
+        String body = response.getContentAsString(StandardCharsets.UTF_8);
+        assertTrue(body.contains("\"error\":\"读取归档内容失败\""));
+        assertFalse(body.contains("https://"));
+        assertFalse(body.contains("Signature"));
+        assertFalse(body.contains("Expires"));
+        assertFalse(body.contains("oss.example"));
     }
 
     @Test

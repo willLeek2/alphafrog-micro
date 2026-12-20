@@ -30,4 +30,14 @@ class ArchiveProxyLogTest {
         assertEquals("Failed https://oss.example/obj", redacted.getMessage());
         assertNull(redacted.getCause());
     }
+
+    @Test
+    void forAdminErrorBodyRemovesSignedUrlFromClientJson() {
+        assertEquals(
+                "读取归档内容失败",
+                ArchiveProxyLog.forAdminErrorBody(
+                        "Failed https://oss.example/obj?Expires=1&Signature=secret"));
+        assertEquals("对象存储签发服务暂不可用", ArchiveProxyLog.forAdminErrorBody("对象存储签发服务暂不可用"));
+        assertEquals("归档对象大小与版本记录不一致", ArchiveProxyLog.forAdminErrorBody("归档对象大小与版本记录不一致"));
+    }
 }
