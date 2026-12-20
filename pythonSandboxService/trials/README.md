@@ -28,10 +28,11 @@ AlphaFrog 现在用本地 Docker 沙箱（`pythonSandboxService`）执行用户�
 
 ## 3. 运行环境要求
 
-- Python 3.13，骨架阶段只用标准库；可选第三方依赖有两个：`nacos`（`nacos-sdk-python`，只在配置了 Nacos 地址时才延迟导入，测试永远不需要它，mock 掉）和 `e2b`（厂商开发包，官方文档指定 `e2b==2.31.0`、要求 Python ≥ 3.10；骨架阶段**不导入**，只把它的方法名写进了提供方类的说明里，等试验环境开通后真实实现时才装）。
+- Python 3.10 及以上都可以（骨架在 3.13.18 与 3.10.22 下测试均通过；官方开发包要求 ≥ 3.10）。生产沙箱服务用 3.13，但试验脚本独立运行，不强求同版本——测试机的系统 Python 是 3.10.12、缺 ensurepip，建不了带 pip 的虚拟环境，可以用 `python3 -m pip install --target <仓库外目录>` 装依赖再设 `PYTHONPATH`。骨架阶段只用标准库；可选第三方依赖有两个：`nacos`（`nacos-sdk-python`，只在配置了 Nacos 地址时才延迟导入，测试永远不需要它，mock 掉）和 `e2b`（厂商开发包，官方文档指定 `e2b==2.31.0`、要求 Python ≥ 3.10；骨架阶段**不导入**，只把它的方法名写进了提供方类的说明里，等试验环境开通后真实实现时才装）。
 - **venv 必须建在仓库之外**，推荐位置：`/var/tmp/alphafrog-sandbox-trials/venv`。建在仓库里等于往构建上下文里塞几百兆垃圾。
 - **结果根目录通过环境变量 `AF_TRIAL_RESULTS_ROOT` 指定，必须在仓库之外**，推荐：`/var/tmp/alphafrog-sandbox-trials/results/`。命令行会在任何写盘之前校验：输出目录不在结果根目录内、或在任何 Git 工作树里、或目录里已有旧试验记录（`report.json` / `*.jsonl`），都会直接拒绝执行。
 - 50 兆字节的文件同步测试样本也在**结果根目录内**生成，用完随目录留存，不进仓库。
+- **沙箱接入点必须直连**：机器上若设了 `http_proxy` / `https_proxy`，命令行会检查 `NO_PROXY` 是否覆盖 `sandbox.aliyuncs.com`，没覆盖就在写盘之前拒绝执行。原因：走代理时请求从代理的出口地址出去，而试验钥匙的「来源地址允许名单」按机器公网地址配置，走代理会被拒（403 `source IP is not allowed by API key policy`）。两种处理任选：清掉代理变量，或把 `.sandbox.aliyuncs.com` 加进 `NO_PROXY`。
 
 ## 4. 命令行用法
 
@@ -184,7 +185,7 @@ JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原
 conda run -n af-sandbox-scratch python -m pytest -o 'python_files=check_*.py' pythonSandboxService/trials/tests -q
 ```
 
-（在仓库根目录执行；通配符要加单引号，否则 zsh 会先把它展开成文件名；该环境为 Python 3.13.18 + pytest 9.2.0，不需要安装任何依赖。）
+（在仓库根目录执行；通配符要加单引号，否则 zsh 会先把它展开成文件名；该环境为 Python 3.13.18 + pytest 9.2.0，不需要安装任何依赖；Python 3.10.22 下同样 90 项全部通过。）
 
 验证试验代码不会混进服务测试的收集检查（只收集、不执行；输出里不应出现任何 `trials/` 下的条目，服务自己 `tests/` 的收集报错与本目录无关）：
 

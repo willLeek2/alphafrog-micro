@@ -4,7 +4,7 @@
 
 1. 解析命令行参数（必填项、取值范围由 argparse 拦）；
 2. 跨字段规则校验（哪些选项只配哪些场景用）；
-3. --confirm-trial-only 确认标记；
+3. --confirm-trial-only 确认标记，以及"沙箱接入点必须直连"的代理检查；
 4. 输出目录守卫（必须在 AF_TRIAL_RESULTS_ROOT 内、不在代码仓库里、无旧记录）；
 5. 读试验参数（内置默认值或 Nacos 一次只读拉取）；
 6. 取提供方并做试验环境校验；
@@ -40,7 +40,7 @@ from trials.raw_record import (
     utc_now_iso,
 )
 from trials.report import build_report, write_report
-from trials.trial_env import assert_trial_only, resolve_output_dir
+from trials.trial_env import assert_sandbox_reached_directly, assert_trial_only, resolve_output_dir
 from trials.trial_params import load_trial_params
 
 HEADER_FILENAME = "header.json"
@@ -146,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _validate_scenario_options(args)
         assert_trial_only(args.confirm_trial_only)
+        # 代理检查也在写盘之前：走代理会被钥匙的来源地址允许名单拒绝，没必要先建目录。
+        assert_sandbox_reached_directly()
         # 守卫必须在任何写盘动作之前：resolve_output_dir 只校验不创建。
         output_dir = resolve_output_dir(args.output_dir)
         params, param_warnings = load_trial_params()

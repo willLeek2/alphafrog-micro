@@ -5,7 +5,12 @@ import subprocess
 import pytest
 
 from trials.errors import TrialEnvironmentError
-from trials.trial_env import assert_trial_only, inside_git_worktree, resolve_output_dir
+from trials.trial_env import (
+    assert_sandbox_reached_directly,
+    assert_trial_only,
+    inside_git_worktree,
+    resolve_output_dir,
+)
 
 
 def test_assert_trial_only_without_flag_raises():
@@ -90,3 +95,40 @@ def test_inside_git_worktree_detects_git_file_and_dir(tmp_path):
     repo_file.mkdir()
     (repo_file / ".git").write_text("gitdir: /somewhere/else\n", encoding="utf-8")
     assert inside_git_worktree(repo_file / "deep" / "deeper")
+
+
+def test_direct_egress_without_proxy_passes():
+    # 没有任何代理变量：直接放行。
+    assert_sandbox_reached_directly({})
+
+
+def test_direct_egress_rejects_proxy_without_no_proxy():
+    # 测试机设了 http_proxy/https_proxy 却没把沙箱域名排除：拒绝，并说清怎么改。
+    with pytest.raises(TrialEnvironmentError, match="NO_PROXY"):
+        assert_sandbox_reached_directly({"https_proxy": "http://127.0.0.1:7890"})
+
+
+@pytest.mark.parametrize(
+    "no_proxy",
+    [
+        ".sandbox.aliyuncs.com",
+        "sandbox.aliyuncs.com",
+        "aliyuncs.com",
+        "api.cn-beijing.sandbox.aliyuncs.com",
+        "localhost,127.0.0.1,.sandbox.aliyuncs.com",
+        "*",
+    ],
+)
+def test_direct_egress_accepts_no_proxy_covering_sandbox(no_proxy):
+    # NO_PROXY 覆盖沙箱域名（更宽、相等、更具体、写在列表里、全排除）都放行；
+    # 大小写变量名两种写法都认。
+    assert_sandbox_reached_directly({"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": no_proxy})
+    assert_sandbox_reached_directly({"https_proxy": "http://127.0.0.1:7890", "no_proxy": no_proxy})
+
+
+def test_direct_egress_rejects_unrelated_no_proxy():
+    # NO_PROXY 只排除了别的域名，沙箱仍会走代理：拒绝。
+    with pytest.raises(TrialEnvironmentError, match="https_proxy"):
+        assert_sandbox_reached_directly(
+            {"https_proxy": "http://127.0.0.1:7890", "NO_PROXY": "localhost,127.0.0.1,.example.com"}
+        )

@@ -39,6 +39,53 @@ def assert_trial_only(confirm_flag: bool) -> None:
         raise TrialEnvironmentError("未提供 --confirm-trial-only，拒绝执行")
 
 
+# 阿里云智能体沙箱（e2b 兼容接口）的接入点与沙箱域名后缀：`api.<地域>.sandbox.aliyuncs.com`
+# 与 `<地域>.sandbox.aliyuncs.com`（2026-12-20 按官方文档与只读请求核实）。
+SANDBOX_DOMAIN_SUFFIX = "sandbox.aliyuncs.com"
+
+_PROXY_VARS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+
+
+def assert_sandbox_reached_directly(environ: dict | None = None) -> None:
+    """沙箱接入点必须直连：配了代理却没把沙箱域名排除在代理之外时拒绝执行。
+
+    原因（测试机运维 2026-12-20 实测）：机器上若设了 http_proxy / https_proxy，
+    请求会从代理的出口地址出去，而不是机器自己的公网地址；而试验钥匙的
+    「来源地址允许名单」按机器公网地址配置，走代理就会被拒
+    （403 source IP is not allowed by API key policy）。两种处理任选其一：
+    清掉代理变量，或把 sandbox.aliyuncs.com 加进 NO_PROXY。
+    """
+    env = os.environ if environ is None else environ
+    active_proxy = next((name for name in _PROXY_VARS if env.get(name, "").strip()), None)
+    if active_proxy is None:
+        return
+    no_proxy_values = [env.get("no_proxy", ""), env.get("NO_PROXY", "")]
+    for value in no_proxy_values:
+        for item in value.split(","):
+            entry = item.strip().lstrip(".").lower()
+            if _no_proxy_entry_covers_sandbox(entry):
+                return
+    raise TrialEnvironmentError(
+        f"检测到代理环境变量 {active_proxy}，但 NO_PROXY 未包含 {SANDBOX_DOMAIN_SUFFIX}："
+        "沙箱接入点必须直连（钥匙的来源地址允许名单按本机公网地址配置，走代理会被拒）。"
+        f"请清掉代理变量，或把 .{SANDBOX_DOMAIN_SUFFIX} 加进 NO_PROXY"
+    )
+
+
+def _no_proxy_entry_covers_sandbox(entry: str) -> bool:
+    """判断 NO_PROXY 的一条是否覆盖沙箱接入点：`*`、等于后缀、比后缀更宽
+    （如 aliyuncs.com）、或比后缀更具体（如 api.cn-beijing.sandbox.aliyuncs.com）都算。"""
+    if not entry:
+        return False
+    if entry == "*":
+        return True
+    if entry == SANDBOX_DOMAIN_SUFFIX:
+        return True
+    if SANDBOX_DOMAIN_SUFFIX.endswith("." + entry):
+        return True
+    return entry.endswith("." + SANDBOX_DOMAIN_SUFFIX)
+
+
 def resolve_output_dir(output_dir: str) -> Path:
     """校验并解析试验输出目录；通过则返回解析后的绝对路径（不创建目录）。
 

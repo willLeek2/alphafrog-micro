@@ -45,6 +45,10 @@ def cli_env(monkeypatch, tmp_path):
     monkeypatch.setenv("AF_TRIAL_PROVIDER_PROFILE", "trial")
     monkeypatch.setenv("AF_TRIAL_OPERATOR", "tester")
     monkeypatch.delenv("AF_TRIAL_NACOS_ADDRESS", raising=False)
+    # 测试要和宿主机的代理设置无关：开发机上常设 http_proxy/https_proxy，
+    # 不清掉的话"沙箱接入点必须直连"的守卫会先于被测行为触发。
+    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
     return results_root
 
 
@@ -53,7 +57,7 @@ def _argv(results_root, out_name="run-1", **extra):
         "--provider", "aliyun_agent_sandbox",
         "--scenario", "cold_start",
         "--output-dir", str(results_root / out_name),
-        "--region", "cn-hangzhou",
+        "--region", "cn-beijing",
         "--image", "registry/af:v1",
         "--confirm-trial-only",
     ]
@@ -102,7 +106,7 @@ def test_missing_confirm_flag_exit_2_and_no_files_written(cli_env, capsys):
         "--provider", "aliyun_agent_sandbox",
         "--scenario", "cold_start",
         "--output-dir", str(cli_env / "run-1"),
-        "--region", "cn-hangzhou",
+        "--region", "cn-beijing",
         "--image", "registry/af:v1",
         # 故意不带 --confirm-trial-only
     ]
@@ -119,7 +123,7 @@ def test_image_on_non_cold_start_scenario_exit_2(cli_env, capsys):
         "--provider", "aliyun_agent_sandbox",
         "--scenario", "file_sync",
         "--output-dir", str(cli_env / "run-1"),
-        "--region", "cn-hangzhou",
+        "--region", "cn-beijing",
         "--data-size-mib", "1",
         "--image", "registry/af:v1",  # file_sync 不允许带 --image
         "--confirm-trial-only",
@@ -142,7 +146,7 @@ def test_unknown_provider_exit_2(cli_env):
         "--provider", "not_a_provider",
         "--scenario", "cold_start",
         "--output-dir", str(cli_env / "run-1"),
-        "--region", "cn-hangzhou",
+        "--region", "cn-beijing",
         "--image", "registry/af:v1",
         "--confirm-trial-only",
     ]
@@ -173,7 +177,7 @@ def test_missing_image_on_cold_start_exit_2(cli_env, capsys):
         "--provider", "aliyun_agent_sandbox",
         "--scenario", "cold_start",
         "--output-dir", str(cli_env / "run-1"),
-        "--region", "cn-hangzhou",
+        "--region", "cn-beijing",
         "--confirm-trial-only",
         # 缺 --image
     ]
@@ -190,3 +194,23 @@ def test_operator_defaults_to_unknown(cli_env, monkeypatch):
     assert run_trial.main(_argv(cli_env)) == 0
     header = json.loads((output_dir / "header.json").read_text(encoding="utf-8"))
     assert header["operator"] == "unknown"
+
+
+def test_proxy_without_no_proxy_exit_2_and_no_files_written(cli_env, monkeypatch, capsys):
+    # 测试机设了代理却没把沙箱域名排除：在任何写盘之前拒绝，退出码 2，结果目录保持为空。
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
+    code = run_trial.main(_argv(cli_env))
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "NO_PROXY" in payload["error"] and "sandbox.aliyuncs.com" in payload["error"]
+    assert list(cli_env.iterdir()) == []
+
+
+def test_proxy_with_no_proxy_covering_sandbox_proceeds(cli_env, monkeypatch, capsys):
+    # NO_PROXY 覆盖沙箱域名时代理设置不再拦截，流程走到测量桩（占位抛 NotImplementedError → 退出码 3）。
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
+    monkeypatch.setenv("NO_PROXY", "localhost,.sandbox.aliyuncs.com")
+    code = run_trial.main(_argv(cli_env))
+    assert code == 3
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert payload["error_type"] == "NotImplementedError"
