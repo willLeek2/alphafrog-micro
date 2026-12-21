@@ -12,6 +12,7 @@ import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.AdminService;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AdminArchiveStream;
@@ -59,6 +60,8 @@ class AdminControllerWorkspaceArchiveProxyTest {
     @Mock
     private UserCapabilityResolver userCapabilityResolver;
     @Mock
+    private AdminUserAccessService adminUserAccessService;
+    @Mock
     private WorkspaceArchiveWebService workspaceArchiveWebService;
 
     private AdminController controller;
@@ -66,7 +69,8 @@ class AdminControllerWorkspaceArchiveProxyTest {
     @BeforeEach
     void setUp() {
         controller = new AdminController(
-                authService, rateLimitingService, userDao, authObservabilityManager, userCapabilityResolver);
+                authService, rateLimitingService, userDao, authObservabilityManager, userCapabilityResolver,
+                adminUserAccessService);
         ReflectionTestUtils.setField(controller, "adminService", adminService);
         ReflectionTestUtils.setField(controller, "workspaceArchiveWebService", workspaceArchiveWebService);
     }

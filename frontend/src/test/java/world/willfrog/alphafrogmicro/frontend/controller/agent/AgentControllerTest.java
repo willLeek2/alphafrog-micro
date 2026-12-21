@@ -258,7 +258,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.SYSTEM_ERROR.getCode(), response.getCode());
         assertEquals(AdminOperationAuditService.AUDIT_WRITE_FAILED_AFTER_SUCCESS, response.getMessage());
