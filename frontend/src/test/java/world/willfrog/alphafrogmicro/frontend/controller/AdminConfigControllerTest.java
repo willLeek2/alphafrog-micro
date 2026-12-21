@@ -14,6 +14,9 @@ import world.willfrog.alphafrogmicro.common.exception.config.ConfigNotFoundExcep
 import world.willfrog.alphafrogmicro.common.exception.config.ConfigPublishException;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.service.config.ConfigProfileService;
+import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
+import world.willfrog.alphafrogmicro.frontend.service.AdminConsoleAccess;
+import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 
 import java.util.Map;
@@ -22,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -34,11 +38,44 @@ class AdminConfigControllerTest {
     @Mock
     private AuthService authService;
 
+    @Mock
+    private AdminUserAccessService adminUserAccessService;
+
     private AdminConfigController adminConfigController;
 
     @BeforeEach
     void setUp() {
-        adminConfigController = new AdminConfigController(configProfileService, authService, new ObjectMapper());
+        adminConfigController = new AdminConfigController(
+                configProfileService, authService, new ObjectMapper(), adminUserAccessService);
+        stubAdminAccess();
+    }
+
+    private void stubAdminAccess() {
+        lenient().when(adminUserAccessService.isActiveAdmin(any())).thenAnswer(invocation -> {
+            Authentication authentication = invocation.getArgument(0);
+            if (authentication == null || !authentication.isAuthenticated()) {
+                return false;
+            }
+            User user = authService.getUserByUsername(authentication.getName());
+            return user != null && user.getUserType() != null && user.getUserType() == 1127;
+        });
+        lenient().when(adminUserAccessService.requireAdminWrite(any())).thenAnswer(invocation -> {
+            Authentication authentication = invocation.getArgument(0);
+            if (!Boolean.TRUE.equals(adminUserAccessService.isActiveAdmin(authentication))) {
+                throw AdminAccessDeniedException.forbidden();
+            }
+            User user = authService.getUserByUsername(authentication.getName());
+            return new AdminConsoleAccess(user, "internal_admin", java.util.List.of("fetch_task"), true, false);
+        });
+        lenient().when(adminUserAccessService.requireConsoleRead(any(), any())).thenAnswer(invocation -> {
+            Authentication authentication = invocation.getArgument(0);
+            if (!Boolean.TRUE.equals(adminUserAccessService.isActiveAdmin(authentication))) {
+                throw AdminAccessDeniedException.forbidden();
+            }
+            User user = authService.getUserByUsername(authentication.getName());
+            return new AdminConsoleAccess(
+                    user, "internal_admin", world.willfrog.agent.platform.capability.RoleCapabilityDefaults.ALL_ADMIN_CONSOLE_SECTIONS, true, false);
+        });
     }
 
     @Test
@@ -160,6 +197,7 @@ class AdminConfigControllerTest {
         User user = new User();
         user.setUserId(7L);
         user.setUserType(1127);
+        user.setStatus("ACTIVE");
         when(authService.getUserByUsername("admin")).thenReturn(user);
         return authentication;
     }

@@ -29,8 +29,10 @@ import world.willfrog.agent.platform.idempotency.RunRequestFingerprint;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
 import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
+import world.willfrog.agent.platform.entity.WorkspaceArchiveVersion;
 import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper;
 import world.willfrog.agent.platform.model.AgentRunEventEnvelope;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
@@ -48,11 +50,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executors;
@@ -99,6 +103,7 @@ public class AgentRunEventService {
 
     /** Redis 事件序号 key 前缀,完整 key 为 {@code agent:run:event_seq:<runId>} */
     private static final String EVENT_SEQ_KEY_PREFIX = "agent:run:event_seq:";
+    private static final Set<String> RECOVERABLE_ARCHIVE_STATUSES = Set.of("READY", "PARTIAL");
     /** 最终回答实时推流抢占键前缀：同一运行同一时间只允许一个 worker 推流。 */
     private static final String ANSWER_STREAM_CLAIM_KEY_PREFIX = "agent:answer_stream:claim:";
     private static final Duration ANSWER_STREAM_CLAIM_TTL = Duration.ofSeconds(300);
@@ -156,6 +161,13 @@ public class AgentRunEventService {
     private final ProcessInstanceIdentity instanceIdentity;
     /** 子运行控制编号的解析入口；生产默认实现永远返回空。 */
     private final ChildRunControlBinding childRunControlBinding;
+
+    /**
+     * 归档版本表查询。创建 Run 时核验恢复来源并冻结真实对象路径；
+     * 未请求恢复时不会访问。
+     */
+    @Autowired(required = false)
+    private WorkspaceArchiveVersionMapper workspaceArchiveVersionMapper;
 
     /**
      * 旧参数构造重载：直接构造本类的测试与调用方不提供子运行控制绑定，按「普通请求」处理。
@@ -330,7 +342,7 @@ public class AgentRunEventService {
         return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
                 captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
                 deploymentId, deploymentGenerationId, laneTag, schedulerVersion, generateArtifacts,
-                isAdmin, null);
+                isAdmin, null, null, null);
     }
 
     /**
@@ -355,12 +367,40 @@ public class AgentRunEventService {
                               boolean generateArtifacts,
                               boolean isAdmin,
                               Map<String, Object> capabilitySnapshot) {
+        return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
+                captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
+                deploymentId, deploymentGenerationId, laneTag, schedulerVersion, generateArtifacts,
+                isAdmin, capabilitySnapshot, null, null);
+    }
+
+    public RunCreation createRun(String userId,
+                              String message,
+                              String contextJson,
+                              String idempotencyKey,
+                              String modelName,
+                              String endpointName,
+                              boolean captureLlmRequests,
+                              String provider,
+                              int plannerCandidateCount,
+                              boolean debugMode,
+                              String stageConfigJson,
+                              String deploymentId,
+                              String deploymentGenerationId,
+                              String laneTag,
+                              String schedulerVersion,
+                              boolean generateArtifacts,
+                              boolean isAdmin,
+                              Map<String, Object> capabilitySnapshot,
+                              String workspaceRestoreVersionId,
+                              String workspaceRestoreLogicalWorkspaceId) {
         SchedulerVersion frozenSchedulerVersion = SchedulerVersion.fromWire(schedulerVersion);
         String normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
         String requestDigest = normalizedIdempotencyKey == null ? null : RunRequestDigest.digest(
                 new RunRequestFingerprint(userId, message, contextJson, modelName, endpointName,
                         provider, captureLlmRequests, plannerCandidateCount, debugMode,
-                        generateArtifacts, stageConfigJson),
+                        generateArtifacts, stageConfigJson,
+                        blankToNull(workspaceRestoreVersionId),
+                        blankToNull(workspaceRestoreLogicalWorkspaceId)),
                 objectMapper);
         if (normalizedIdempotencyKey != null) {
             AgentRun existing = runMapper.findByUserIdempotencyKey(userId, normalizedIdempotencyKey);
@@ -374,7 +414,7 @@ public class AgentRunEventService {
         }
         log.info("[AgentRunEventService] 创建 Run: userId={}, stageConfigJson={}, isAdmin={}, schedulerVersion={}",
                 userId, stageConfigJson, isAdmin, frozenSchedulerVersion);
-        // 生成无连字符 UUID 作为 runId
+        // 软隐藏会清空幂等键，同一幂等键再次创建走插入路径，得到新的 runId。
         String runId = java.util.UUID.randomUUID().toString().replace("-", "");
 
         // ── 构建 ext 字段:聚合所有 run 级配置 ──
@@ -400,6 +440,15 @@ public class AgentRunEventService {
         world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(ext, capabilitySnapshot);
         ext.put("turn_generation", 1);
         ext.put("generate_artifacts", generateArtifacts);
+        FrozenWorkspaceRestore frozenRestore = freezeWorkspaceRestore(
+                userId, workspaceRestoreVersionId, workspaceRestoreLogicalWorkspaceId);
+        if (frozenRestore != null) {
+            ext.put("workspace_restore_version_id", frozenRestore.versionId());
+            ext.put("workspace_restore_parent_version_id", frozenRestore.versionId());
+            ext.put("workspace_restore_logical_workspace_id", frozenRestore.logicalWorkspaceId());
+            ext.put("workspace_restore_object_key", frozenRestore.objectKey());
+            ext.put("workspace_restore_sha256", frozenRestore.archiveSha256());
+        }
         if (stageConfigJson != null && !stageConfigJson.isBlank()) {
             try {
                 // 存储为 JSON 对象而非字符串，便于后续解析
@@ -470,19 +519,20 @@ public class AgentRunEventService {
         try {
             received = rootCreationTransactionTemplate().execute(status -> {
                 runMapper.insert(run);
+                String persistedId = run.getId();
                 // 排进共享候选与创建同一条事务：资格行缺了，这条 Run 在候选里就没有位置，
                 // 而候选是三个版本共用的唯一入口——旧版本的 Run 也没有第二条路会来补它。
                 // 与版本无关：记的是这条 Run 自己冻结的版本，新建的每一条都在候选里。
-                if (!coordinationStore.ensure(runId)) {
-                    log.warn("这条 Run 建出来却没有排进共享候选，需要人看一眼: runId={}", runId);
+                if (!coordinationStore.ensure(persistedId)) {
+                    log.warn("这条 Run 建出来却没有排进共享候选，需要人看一眼: runId={}", persistedId);
                 }
                 // 领取服务所有权与创建同一条事务：拿不到就整次回滚，库里不留下无人认领的 Run。
-                if (leaseStore.acquire(runId, instanceIdentity.value(), serviceLeaseTtl()).isEmpty()) {
+                if (leaseStore.acquire(persistedId, instanceIdentity.value(), serviceLeaseTtl()).isEmpty()) {
                     throw new IllegalStateException(
-                            "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + runId);
+                            "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + persistedId);
                 }
                 // 接收事实与 Run 主记录同一条事务：只落库，投射留到提交之后。
-                return persistEvent(runId, "RUN_RECEIVED", ext);
+                return persistEvent(persistedId, "RUN_RECEIVED", ext);
             });
         } catch (DuplicateKeyException duplicate) {
             // 同一瞬间两个请求带着同一个键一起进来：唯一索引只放行一条，另一条在这里读回同一个 Run。
@@ -490,15 +540,16 @@ public class AgentRunEventService {
                 throw duplicate;
             }
             AgentRun raced = runMapper.findByUserIdempotencyKey(userId, normalizedIdempotencyKey);
-            if (raced == null) {
-                // 唯一索引报的是别的冲突（例如主键重复），这种情况不能猜，原样抛出。
-                throw duplicate;
+            if (raced != null) {
+                log.info("[AgentRunEventService] 幂等键并发命中，读回先写入的那条 Run: userId={}, runId={}",
+                        userId, raced.getId());
+                return new RunCreation(
+                        reprojectReceivedFact(requireSameRequestDigest(raced, requestDigest, userId)), false);
             }
-            log.info("[AgentRunEventService] 幂等键并发命中，读回先写入的那条 Run: userId={}, runId={}",
-                    userId, raced.getId());
-            return new RunCreation(
-                    reprojectReceivedFact(requireSameRequestDigest(raced, requestDigest, userId)), false);
+            // 唯一索引报的是别的冲突（例如主键重复），这种情况不能猜，原样抛出。
+            throw duplicate;
         }
+        runId = run.getId();
 
         // 事务已经提交，Run 与接收事实都在库里了，这时才把接收事实投射到 Redis 与实时频道。
         // 投射失败不回退创建：数据库那一行是权威，事件流可以由它重建。
@@ -669,6 +720,17 @@ public class AgentRunEventService {
         ext.remove("acceptance_fixture_id");
         ext.remove("acceptance_control_id");
         ext.remove("debug_observability");
+        Iterator<String> restoreFieldNames = ext.fieldNames();
+        List<String> restoreKeys = new ArrayList<>();
+        while (restoreFieldNames.hasNext()) {
+            String name = restoreFieldNames.next();
+            if (name.startsWith("workspace_restore_")) {
+                restoreKeys.add(name);
+            }
+        }
+        for (String restoreKey : restoreKeys) {
+            ext.remove(restoreKey);
+        }
         if (modelName != null && !modelName.isBlank()) {
             ext.put("model_name", modelName);
         }
@@ -2220,6 +2282,73 @@ public class AgentRunEventService {
             return new RunConfig(false, AgentContext.WebSearchConfig.empty(), true, 0, false,
                     List.of(), List.of());
         }
+    }
+
+    private static String blankToNull(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value.trim();
+    }
+
+    private FrozenWorkspaceRestore freezeWorkspaceRestore(
+            String userId, String workspaceRestoreVersionId, String workspaceRestoreLogicalWorkspaceId) {
+        String versionId = requireUuidOrNull(workspaceRestoreVersionId, "workspaceRestoreVersionId");
+        String logicalId = requireUuidOrNull(
+                workspaceRestoreLogicalWorkspaceId, "workspaceRestoreLogicalWorkspaceId");
+        if (versionId == null && logicalId == null) {
+            return null;
+        }
+        if (workspaceArchiveVersionMapper == null) {
+            throw new IllegalStateException("无法核验工作区归档版本");
+        }
+        WorkspaceArchiveVersion version = versionId != null
+                ? workspaceArchiveVersionMapper.findById(versionId)
+                : workspaceArchiveVersionMapper.findLatestRecoverable(logicalId);
+        if (version == null
+                || version.getVersionId() == null || version.getVersionId().isBlank()
+                || version.getLogicalWorkspaceId() == null || version.getLogicalWorkspaceId().isBlank()
+                || version.getObjectKey() == null || version.getObjectKey().isBlank()) {
+            throw new IllegalArgumentException("找不到可恢复的工作区归档版本");
+        }
+        if (logicalId != null && !sameUuid(logicalId, version.getLogicalWorkspaceId())) {
+            throw new IllegalArgumentException("工作区归档版本不属于指定的逻辑工作区");
+        }
+        if (!Objects.equals(userId, version.getUserId())) {
+            throw new IllegalArgumentException("禁止跨账号恢复工作区归档");
+        }
+        if (version.getStatus() == null || !RECOVERABLE_ARCHIVE_STATUSES.contains(version.getStatus())) {
+            throw new IllegalArgumentException("工作区归档版本当前不可恢复");
+        }
+        return new FrozenWorkspaceRestore(
+                version.getVersionId(),
+                version.getLogicalWorkspaceId(),
+                version.getObjectKey(),
+                version.getArchiveSha256() == null ? "" : version.getArchiveSha256());
+    }
+
+    private static String requireUuidOrNull(String raw, String field) {
+        String value = blankToNull(raw);
+        if (value == null) {
+            return null;
+        }
+        try {
+            return UUID.fromString(value).toString();
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(field + " 不是合法 UUID");
+        }
+    }
+
+    private static boolean sameUuid(String left, String right) {
+        try {
+            return UUID.fromString(left).equals(UUID.fromString(right));
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private record FrozenWorkspaceRestore(
+            String versionId, String logicalWorkspaceId, String objectKey, String archiveSha256) {
     }
 
 }

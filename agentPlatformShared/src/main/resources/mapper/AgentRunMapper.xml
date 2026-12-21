@@ -22,6 +22,8 @@
         <result property="completedAt" column="completed_at"/>
         <result property="workspaceCleanupStartedAt" column="workspace_cleanup_started_at"/>
         <result property="workspaceExpiredAt" column="workspace_expired_at"/>
+        <result property="userHiddenAt" column="user_hidden_at"/>
+        <result property="workspaceRetainedReason" column="workspace_retained_reason"/>
         <result property="ext" column="ext"/>
         <result property="schedulerVersion" column="scheduler_version"/>
         <result property="idempotencyKey" column="idempotency_key"/>
@@ -81,6 +83,8 @@
                completed_at,
                workspace_cleanup_started_at,
                workspace_expired_at,
+               user_hidden_at,
+               workspace_retained_reason,
                ext::text AS ext,
                scheduler_version,
                plan_generation,
@@ -146,6 +150,8 @@
                started_at,
                updated_at,
                completed_at,
+               user_hidden_at,
+               workspace_retained_reason,
                ext::text AS ext,
                scheduler_version,
                plan_generation,
@@ -155,13 +161,16 @@
         FROM alphafrog_agent_run
         WHERE id = #{id}
           AND user_id = #{userId}
+          AND user_hidden_at IS NULL
         LIMIT 1
     </select>
 
     <select id="findByIdAndUserForUpdate" resultMap="AgentRunResultMap">
-        SELECT id, user_id, status, scheduler_version, ext::text AS ext
+        SELECT id, user_id, status, scheduler_version, ext::text AS ext,
+               user_hidden_at, workspace_retained_reason
           FROM alphafrog_agent_run
          WHERE id = #{id} AND user_id = #{userId}
+           AND user_hidden_at IS NULL
          FOR UPDATE
     </select>
 
@@ -176,7 +185,7 @@
     </select>
 
     <select id="listChildRunsByRootForUpdate" resultMap="AgentRunResultMap">
-        SELECT child.id, child.user_id, child.status
+        SELECT child.id, child.user_id, child.status, child.ext::text AS ext
           FROM alphafrog_agent_run_child_intent intent
           JOIN alphafrog_agent_run child ON child.id = intent.child_run_id
          WHERE intent.root_run_id = #{rootRunId}
@@ -243,6 +252,14 @@
            <include refid="workspaceRetentionSettled"/>
     </update>
 
+    <select id="isWorkspaceRetentionSettled" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM alphafrog_agent_run r
+             WHERE r.id = #{id}
+             <include refid="workspaceRetentionSettled"/>
+        )
+    </select>
+
     <update id="clearWorkspaceCleanupStarted">
         UPDATE alphafrog_agent_run
            SET workspace_cleanup_started_at = NULL
@@ -288,6 +305,24 @@
            AND deletion_started_at IS NOT NULL
     </delete>
 
+    <update id="hideUnarchived">
+        UPDATE alphafrog_agent_run
+           SET user_hidden_at = COALESCE(user_hidden_at, CURRENT_TIMESTAMP),
+               workspace_retained_reason = #{reason},
+               ext = CASE
+                   WHEN idempotency_key IS NULL THEN COALESCE(ext, '{}'::jsonb)
+                   ELSE jsonb_set(
+                       COALESCE(ext, '{}'::jsonb),
+                       '{hidden_idempotency_key}',
+                       to_jsonb(idempotency_key),
+                       true)
+               END,
+               idempotency_key = NULL,
+               request_digest = NULL
+         WHERE id = #{id} AND user_id = #{userId}
+           AND deletion_started_at IS NULL
+    </update>
+
     <delete id="deleteChildIntentsByRoot">
         DELETE FROM alphafrog_agent_run_child_intent WHERE root_run_id = #{rootRunId}
     </delete>
@@ -329,6 +364,7 @@
         WHERE user_id = #{userId}
           AND idempotency_key = #{idempotencyKey}
           AND idempotency_key IS NOT NULL
+          AND user_hidden_at IS NULL
         LIMIT 1
     </select>
 
@@ -367,6 +403,7 @@
               lane_tag = #{laneTag}
             </otherwise>
           </choose>
+          AND user_hidden_at IS NULL
         LIMIT 1
     </select>
 
@@ -421,6 +458,7 @@
                ) AS tool_calls
         FROM alphafrog_agent_run run_row
         WHERE user_id = #{userId}
+          AND user_hidden_at IS NULL
           AND COALESCE(run_row.ext -&gt;&gt; 'child_run', 'false') &lt;&gt; 'true'
         <if test="status != null">
             AND status = #{status}
@@ -437,6 +475,7 @@
         SELECT COUNT(1)
         FROM alphafrog_agent_run run_row
         WHERE user_id = #{userId}
+          AND user_hidden_at IS NULL
           AND COALESCE(run_row.ext -&gt;&gt; 'child_run', 'false') &lt;&gt; 'true'
         <if test="status != null">
             AND status = #{status}
@@ -506,6 +545,10 @@
     <update id="updateStatus">
         UPDATE alphafrog_agent_run
         SET status = #{status},
+            completed_at = CASE
+                WHEN #{status} IN ('CANCELED', 'EXPIRED') THEN COALESCE(completed_at, CURRENT_TIMESTAMP)
+                ELSE completed_at
+            END,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = #{id}
           AND user_id = #{userId}
@@ -737,6 +780,7 @@
           AND deletion_started_at IS NULL
           AND workspace_cleanup_started_at IS NULL
           AND workspace_expired_at IS NULL
+          AND user_hidden_at IS NULL
           AND status IN ('FAILED', 'CANCELED', 'WAITING')
     </update>
 
@@ -762,6 +806,7 @@
           AND deletion_started_at IS NULL
           AND workspace_cleanup_started_at IS NULL
           AND workspace_expired_at IS NULL
+          AND user_hidden_at IS NULL
           AND deployment_id = #{deploymentId}
           AND
           <choose>

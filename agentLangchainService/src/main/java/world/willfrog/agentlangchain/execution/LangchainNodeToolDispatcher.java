@@ -17,6 +17,8 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
 import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
+import world.willfrog.agent.platform.service.AgentRunTraceDetailWriter;
+import world.willfrog.agent.platform.service.ToolTraceDetailIdContext;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
@@ -32,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * 用生产环境的工具目录派发一次工具调用。
@@ -57,6 +60,8 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
     private static final List<String> SUB_AGENT_TOOL_NAMES = List.of(SPAWN_SUB_AGENT, WAIT_SUB_AGENT);
     /** 长工具后台任务的尝试轮次：与 {@code PythonSandboxTools} 建任务时用的值保持一致。 */
     private static final int DURABLE_ATTEMPT = 1;
+    /** 现有流程在模型未给编号时生成的合成调用编号：waitcall-<序号> 或 inlinecall-<序号>。 */
+    private static final Pattern SYNTHETIC_INLINE_CALL_ID = Pattern.compile("(?:waitcall|inlinecall)-\\d+");
 
     private final ObjectProvider<ToolProvider> toolProvider;
     private final ObjectMapper objectMapper;
@@ -172,7 +177,12 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
             rootTreeCallBudget.beforeInlineToolCall(request.segment(), request.modelTurn(),
                     request.callIndex(), request.toolCallId());
         }
-        try {
+        // 只有模型未给编号或拿到的是可能跨回合重号的合成编号时，才为长期明细计算稳定编号；
+        // 该编号只经由线程上下文交给 ToolRouter 写长期明细，现有执行请求编号与其他写入系统保持原样。
+        boolean syntheticCallId = needsStableInlineTraceDetailId(request.toolCallId());
+        String stableTraceDetailId = syntheticCallId ? stableInlineTraceDetailId(request) : null;
+        try (ToolTraceDetailIdContext.Scope ignored = syntheticCallId
+                ? ToolTraceDetailIdContext.install(stableTraceDetailId) : null) {
             if (executor instanceof ToolRouterToolExecutor routerExecutor) {
                 ToolRouterToolExecutor.InvocationResult result =
                         routerExecutor.executeWithResult(executionRequest, null);
@@ -196,10 +206,42 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
                 throw e;
             }
             log.warn("内联工具执行失败：tool={} call={} segment={}",
-                    request.toolName(), request.callIndex(), request.segment().describe(), e);
+                    request.toolName(), request.callIndex(),
+                    request.segment() == null ? "-" : request.segment().describe(), e);
             String message = e.getMessage();
             return failureData(message == null || message.isBlank()
                     ? e.getClass().getSimpleName() : message);
+        }
+    }
+
+    /**
+     * 这次内联调用的编号是否不是真实模型编号：为空、空白，或是现有流程生成的
+     * {@code waitcall-<序号>}/{@code inlinecall-<序号>} 合成格式。
+     */
+    private static boolean needsStableInlineTraceDetailId(String toolCallId) {
+        return toolCallId == null || toolCallId.isBlank()
+                || SYNTHETIC_INLINE_CALL_ID.matcher(toolCallId).matches();
+    }
+
+    /**
+     * 计算本次内联调用在运行轨迹长期明细里使用的稳定编号。
+     *
+     * <p>分段身份缺失或工具名为空时无法计算，这里不让异常打断工具执行，而是打一条 warn
+     * 并返回空，让长期明细沿用 recordObservability 得到的原 traceId。</p>
+     */
+    private static String stableInlineTraceDetailId(InlineDispatchRequest request) {
+        if (request.segment() == null || request.toolName() == null || request.toolName().isBlank()) {
+            log.warn("内联工具缺少分段身份或工具名，长期明细沿用原调用编号: tool={} callIndex={} toolCallId={}",
+                    request.toolName(), request.callIndex(), request.toolCallId());
+            return null;
+        }
+        try {
+            return AgentRunTraceDetailWriter.stableInlineTraceId(
+                    request.segment(), request.modelTurn(), request.callIndex(), request.toolName());
+        } catch (IllegalArgumentException invalid) {
+            log.warn("内联工具无法计算稳定长期明细编号，沿用原调用编号: tool={} callIndex={} reason={}",
+                    request.toolName(), request.callIndex(), invalid.getMessage());
+            return null;
         }
     }
 

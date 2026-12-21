@@ -5,10 +5,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.apache.dubbo.rpc.RpcException;
 import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import world.willfrog.alphafrogmicro.agent.idl.AgentDubboService;
+import world.willfrog.alphafrogmicro.agent.idl.AgentEmpty;
 import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunEventMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunMessage;
@@ -38,6 +40,7 @@ import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditRecordMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditSettlementSummaryMessage;
 import world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest;
+import world.willfrog.alphafrogmicro.agent.idl.DeleteAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsResponse;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
@@ -63,6 +66,8 @@ import world.willfrog.alphafrogmicro.frontend.service.agent.ExperimentResultMetr
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCreditGateway;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTracePartsService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTimelineMergeService;
+import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
+import world.willfrog.alphafrogmicro.frontend.service.audit.AdminOperationAuditService;
 
 import java.math.BigDecimal;
 import java.io.ByteArrayInputStream;
@@ -81,6 +86,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -137,6 +143,83 @@ class AgentControllerTest {
     }
 
     @Test
+    void listWorkspaceVersionsReturnsOwnedPayload() {
+        WorkspaceArchiveWebService archive = mock(WorkspaceArchiveWebService.class);
+        ReflectionTestUtils.setField(controller, "workspaceArchiveWebService", archive);
+        when(archive.listForUser("1127", "run-1")).thenReturn(Map.of(
+                "runId", "run-1",
+                "hint", "归档只保留文件，不保留已安装的软件包和正在运行的进程",
+                "versions", List.of()));
+
+        var response = controller.listWorkspaceVersions(authentication, "run-1");
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        assertEquals("run-1", response.getData().get("runId"));
+        assertEquals("归档只保留文件，不保留已安装的软件包和正在运行的进程",
+                response.getData().get("hint"));
+        verify(archive).listForUser("1127", "run-1");
+    }
+
+    @Test
+    void listWorkspaceVersionsReturnsNotFoundWhenRunHiddenOrForeign() {
+        WorkspaceArchiveWebService archive = mock(WorkspaceArchiveWebService.class);
+        ReflectionTestUtils.setField(controller, "workspaceArchiveWebService", archive);
+        when(archive.listForUser("1127", "run-missing")).thenReturn(null);
+
+        var response = controller.listWorkspaceVersions(authentication, "run-missing");
+
+        assertEquals(ResponseCode.DATA_NOT_FOUND.getCode(), response.getCode());
+    }
+
+    @Test
+    void deleteUnsettledReturnsHttp409WithChineseBody() {
+        when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class))).thenThrow(
+                new RpcException("run_delete_unsettled: 子代理或外部任务仍在收尾，请稍后再删除"));
+
+        var response = controller.delete(authentication, "run-1");
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertEquals(ResponseCode.DATA_EXIST.getCode(), response.getBody().getCode());
+        assertEquals("子代理或外部任务仍在收尾，请稍后再删除", response.getBody().getMessage());
+    }
+
+    @Test
+    void deleteArchiveBusyReturnsHttp409WithArchiveMessage() {
+        when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class))).thenThrow(
+                new RpcException("run_delete_archive_unsettled: 工作区归档仍在收尾，请稍后再删除"));
+
+        var response = controller.delete(authentication, "run-1");
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertEquals(ResponseCode.DATA_EXIST.getCode(), response.getBody().getCode());
+        assertEquals("工作区归档仍在收尾，请稍后再删除", response.getBody().getMessage());
+    }
+
+    @Test
+    void deleteRunningReturnsHttp409() {
+        when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class)))
+                .thenThrow(new RpcException("run is running"));
+
+        var response = controller.delete(authentication, "run-1");
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertEquals(ResponseCode.DATA_EXIST.getCode(), response.getBody().getCode());
+        assertEquals("run 运行中，请先停止后删除", response.getBody().getMessage());
+    }
+
+    @Test
+    void deleteSuccessReturnsHttp200() {
+        when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class)))
+                .thenReturn(AgentEmpty.getDefaultInstance());
+
+        var response = controller.delete(authentication, "run-1");
+
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getBody().getCode());
+        assertEquals("ok", response.getBody().getData());
+    }
+
+    @Test
     void create_shouldReturnStreamUrl() {
         when(authService.isUserActive(any(User.class))).thenReturn(true);
         when(agentDubboService.createRun(any())).thenReturn(
@@ -148,7 +231,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
         assertEquals("/api/agent/runs/run-new/stream", response.getData().streamUrl());
@@ -159,6 +242,31 @@ class AgentControllerTest {
     }
 
     @Test
+    void create_shouldReturnSystemErrorWhenAuditWriteFailsAfterSuccess() {
+        AdminOperationAuditService auditService = mock(AdminOperationAuditService.class);
+        ReflectionTestUtils.setField(controller, "adminOperationAuditService", auditService);
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder()
+                        .setId("run-new")
+                        .setStatus("RUN_RECEIVED")
+                        .build()
+        );
+        doThrow(new RuntimeException("audit write failed"))
+                .when(auditService)
+                .recordAgentAction(any(), any(), any(), any(), any(), any());
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.SYSTEM_ERROR.getCode(), response.getCode());
+        assertEquals(AdminOperationAuditService.AUDIT_WRITE_FAILED_AFTER_SUCCESS, response.getMessage());
+        assertNull(response.getData());
+        verify(agentDubboService).createRun(any());
+    }
+
+    @Test
     void create_shouldPropagateExplicitArtifactRequestToAgentService() {
         when(authService.isUserActive(any(User.class))).thenReturn(true);
         when(agentDubboService.createRun(any())).thenReturn(
@@ -166,7 +274,7 @@ class AgentControllerTest {
 
         controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, true, null));
+                        null, null, null, null, null, null, true, null, null, null));
 
         ArgumentCaptor<world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest> captor =
                 ArgumentCaptor.forClass(world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest.class);
@@ -180,7 +288,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         verify(creditGateway, never()).hasPositiveRemainingCredit(any());
@@ -201,7 +309,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
         verify(agentDubboService).createRun(any());
@@ -220,7 +328,7 @@ class AgentControllerTest {
         AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
                 () -> controller.create(authentication,
                         new AgentRunCreateRequest("hello", null, null, null,
-                                null, null, null, null, null, true, null, null)));
+                                null, null, null, null, null, true, null, null, null, null)));
 
         assertEquals("当前业务角色无权使用调试与阶段模型覆盖参数", thrown.getMessage());
         assertTrue(thrown.deniedFields().contains("debugMode"));
@@ -240,7 +348,7 @@ class AgentControllerTest {
         AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
                 () -> controller.create(authentication,
                         new AgentRunCreateRequest("hello", null, null, null,
-                                null, null, null, null, 3, null, null, null)));
+                                null, null, null, null, 3, null, null, null, null, null)));
 
         assertTrue(thrown.deniedFields().contains("plannerCandidateCount"));
         verify(agentDubboService, never()).createRun(any());
@@ -274,7 +382,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         assertEquals("credit 余额不足，无法创建新任务", response.getMessage());
@@ -294,7 +402,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         verify(agentDubboService, never()).createRun(any());
@@ -505,7 +613,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", context, topLevelConfig, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
         verify(externalInfoDubboService, never()).listExternalChannels(any(ListExternalChannelsRequest.class));
@@ -682,7 +790,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("   ", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
         assertEquals("message 不能为空", response.getMessage());
@@ -697,7 +805,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
         assertEquals(400, response.getCode());
@@ -715,11 +823,54 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         assertEquals("AGENT_PERMISSION_DENIED", response.getErrorCode());
         verify(agentDubboService).createRun(any());
+    }
+
+    @Test
+    void create_mapsCrossAccountWorkspaceRestoreRpcToForbidden() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "java.lang.IllegalArgumentException: 禁止跨账号恢复工作区归档"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
+        assertEquals("禁止跨账号恢复工作区归档", response.getMessage());
+        verify(agentDubboService).createRun(any());
+    }
+
+    @Test
+    void create_mapsMissingWorkspaceArchiveRpcToNotFound() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "java.lang.IllegalArgumentException: 找不到可恢复的工作区归档版本"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.DATA_NOT_FOUND.getCode(), response.getCode());
+        assertEquals("找不到可恢复的工作区归档版本", response.getMessage());
+    }
+
+    @Test
+    void create_mapsUnrecoverableWorkspaceArchiveRpcToParamError() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "java.lang.IllegalArgumentException: 工作区归档版本当前不可恢复"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
+        assertEquals("工作区归档版本当前不可恢复", response.getMessage());
     }
 
     @Test
@@ -729,7 +880,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(400, response.getCode());
         assertEquals("AGENT_SOURCE_INVALID", response.getErrorCode());
@@ -2042,12 +2193,12 @@ class AgentControllerTest {
 
     private static AgentRunCreateRequest createRequestWithConfig(AgentRunCreateConfig config) {
         return new AgentRunCreateRequest("hello", null, config, null,
-                null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null);
     }
 
     private static AgentRunCreateRequest createRequestWithContext(Map<String, Object> context) {
         return new AgentRunCreateRequest("hello", context, null, null,
-                null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null);
     }
 
     private static AgentRunCreateConfig webSearchConfig(boolean enabled, List<String> sources) {

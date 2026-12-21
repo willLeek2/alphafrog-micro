@@ -296,10 +296,16 @@ def begin_execution_exclusive(conn, *, task_id: str, instance_id: str, lease_sec
                     WITH picked AS (
                         SELECT workspace_id FROM alphafrog_sandbox_workspace
                         WHERE workspace_id = %s AND status = 'ACTIVE' AND holder_task_id IS NULL
+                          AND (
+                                restore_in_progress IS NOT TRUE
+                                OR restore_lock_expires_at IS NULL
+                                OR restore_lock_expires_at < now()
+                          )
                         FOR UPDATE SKIP LOCKED
                     )
                     UPDATE alphafrog_sandbox_workspace w
-                    SET holder_task_id = %s, last_active_at = now(), status_changed_at = now()
+                    SET holder_task_id = %s, last_active_at = now(), status_changed_at = now(),
+                        restore_in_progress = FALSE, restore_lock_expires_at = NULL
                     FROM picked WHERE w.workspace_id = picked.workspace_id
                     """,
                     (workspace_id, task_id),

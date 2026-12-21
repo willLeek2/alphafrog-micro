@@ -33,6 +33,7 @@ import world.willfrog.alphafrogmicro.agent.idl.DeleteAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.PauseAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ResumeAgentRunRequest;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
+import world.willfrog.agentlangchain.workspace.archive.WorkspaceArchiveOrchestrator;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -118,6 +119,9 @@ public class LangchainRunControlService {
     @Autowired(required = false)
     private RunWorkspaceDeletionCoordinator workspaceDeletionCoordinator;
 
+    @Autowired(required = false)
+    private WorkspaceArchiveOrchestrator workspaceArchiveOrchestrator;
+
     /**
      * 删除 run 及其关联的状态数据（Redis）。
      * 仅允许在非运行状态下删除；正在执行的 run 需要先 cancel 或 pause。
@@ -128,19 +132,45 @@ public class LangchainRunControlService {
         if (familyDeletionService == null) {
             throw new IllegalStateException("调用树删除服务不可用");
         }
-        AgentRunFamilyDeletionService.DeletionPlan deletion =
-                familyDeletionService.beginDeletion(run.getId(), run.getUserId());
-        if (!deletion.workspaceRunIds().isEmpty()) {
-            if (workspaceDeletionCoordinator == null) {
+        List<AgentRun> family = familyDeletionService.snapshotDeletableFamily(run.getId(), run.getUserId());
+        AutoCloseable archiveLease = null;
+        try {
+            if (workspaceArchiveOrchestrator != null) {
+                archiveLease = workspaceArchiveOrchestrator.abandonUnfinishedAndWait(
+                        family.stream().map(AgentRun::getId).toList());
+            }
+            boolean needsLookup = family.stream().anyMatch(familyDeletionService::needsWorkspaceLookup);
+            if (needsLookup && workspaceDeletionCoordinator == null) {
                 throw new IllegalStateException("沙箱工作区删除协调服务暂不可用，请稍后重试");
             }
-            workspaceDeletionCoordinator.sealFindAndDelete(deletion.workspaceRunIds());
+            AgentRunFamilyDeletionService.LocalWorkspaceProbe probe = needsLookup
+                    ? workspaceDeletionCoordinator::hasCreatedLocalWorkspace
+                    : ignored -> false;
+            AgentRunFamilyDeletionService.DeletionClassification deletion =
+                    familyDeletionService.classify(family, probe);
+            familyDeletionService.beginPhysicalDeletion(
+                    run.getId(), run.getUserId(), deletion.physicalRunIds());
+            if (!deletion.workspaceRunIds().isEmpty()) {
+                workspaceDeletionCoordinator.sealFindAndDelete(deletion.workspaceRunIds());
+            }
+            if (!deletion.physicalRunIds().isEmpty()) {
+                familyDeletionService.finishDeletionAfterResourcesConfirmed(
+                        run.getId(), run.getUserId(), deletion.physicalRunIds());
+            }
+            familyDeletionService.hideUnarchivedRuns(run.getUserId(), deletion.hideRunIds());
+            for (String deletedRunId : deletion.runIds()) {
+                stateStore.clear(deletedRunId);
+            }
+            return AgentEmpty.newBuilder().build();
+        } finally {
+            if (archiveLease != null) {
+                try {
+                    archiveLease.close();
+                } catch (Exception releaseFailure) {
+                    log.warn("释放归档锁失败: runId={}", run.getId(), releaseFailure);
+                }
+            }
         }
-        for (String deletedRunId : familyDeletionService.finishDeletionAfterResourcesConfirmed(
-                run.getId(), run.getUserId(), deletion.runIds())) {
-            stateStore.clear(deletedRunId);
-        }
-        return AgentEmpty.newBuilder().build();
     }
 
     /**

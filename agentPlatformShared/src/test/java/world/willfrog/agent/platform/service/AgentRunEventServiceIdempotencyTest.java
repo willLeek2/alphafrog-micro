@@ -189,6 +189,37 @@ class AgentRunEventServiceIdempotencyTest {
     }
 
     @Test
+    void hiddenRunWithSameKeyInsertsANewRunId() {
+        stubFreshCreate();
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(null);
+
+        AgentRunEventService.RunCreation creation = service.createRun(USER, "hello", "{}", KEY, "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false);
+
+        assertThat(creation.created()).isTrue();
+        ArgumentCaptor<AgentRun> insertedRun = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).insert(insertedRun.capture());
+        String newRunId = insertedRun.getValue().getId();
+        assertThat(newRunId).isNotBlank().isNotEqualTo("r-hidden");
+        assertThat(insertedRun.getValue().getIdempotencyKey()).isEqualTo(KEY);
+
+        ArgumentCaptor<AgentRunEvent> insertedEvent = ArgumentCaptor.forClass(AgentRunEvent.class);
+        verify(eventMapper).insert(insertedEvent.capture());
+        assertThat(insertedEvent.getValue().getRunId()).isEqualTo(newRunId);
+
+        ArgumentCaptor<String> messageRunId = ArgumentCaptor.forClass(String.class);
+        verify(messageService).createInitialMessage(messageRunId.capture(), org.mockito.ArgumentMatchers.eq("hello"));
+        assertThat(messageRunId.getValue()).isEqualTo(newRunId);
+
+        org.mockito.ArgumentCaptor<String> ensuredRunId = ArgumentCaptor.forClass(String.class);
+        verify(coordinationStore).ensure(ensuredRunId.capture());
+        assertThat(ensuredRunId.getValue()).isEqualTo(newRunId);
+
+        verify(runMapper, never()).hideUnarchived(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
     void blankKeyBehavesLikeNoKeyAtAll() {
         stubFreshCreate();
 
@@ -283,7 +314,7 @@ class AgentRunEventServiceIdempotencyTest {
 
     private static String digest(String message, String contextJson) {
         return RunRequestDigest.digest(new RunRequestFingerprint(USER, message, contextJson, "m", "e",
-                "openrouter", false, 2, false, false, "{}"), new ObjectMapper());
+                "openrouter", false, 2, false, false, "{}", null, null), new ObjectMapper());
     }
 
     private static AgentRun existingRun(String runId, String requestDigest) {

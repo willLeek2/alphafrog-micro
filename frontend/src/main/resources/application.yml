@@ -97,6 +97,15 @@ alphafrog:
         - data-id: ${AF_CONFIG_NACOS_SEARCH_LLM_DATA_ID:search-llm.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_EXTERNAL_INFO_SEARCH_LLM_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_ADMIN_FETCH_DATA_ID:admin-fetch.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_ADMIN_FETCH_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_ADMIN_CONSOLE_DATA_ID:admin-console.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_ADMIN_CONSOLE_CONFIG_FILE:}
+  workspace-archive:
+    admin-proxy-connect-timeout-millis: ${AF_WORKSPACE_ARCHIVE_ADMIN_PROXY_CONNECT_TIMEOUT_MILLIS:10000}
+    admin-proxy-read-timeout-millis: ${AF_WORKSPACE_ARCHIVE_ADMIN_PROXY_READ_TIMEOUT_MILLIS:1800000}
   rag:
     feature-enabled: ${AF_RAG_FEATURE_ENABLED:false}
     allowlist-user-ids: ${AF_RAG_ALLOWLIST_USER_IDS:}

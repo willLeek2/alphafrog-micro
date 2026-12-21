@@ -4,12 +4,14 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.alphafrogmicro.sandbox.idl.DeleteWorkspaceResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceExpiryCandidatesResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceVersionsResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
 import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceDeleteOutcome;
 import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceExpiryCandidate;
 import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceInfo;
 import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceQueryOutcome;
+import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceVersion;
 
 import java.time.OffsetDateTime;
 
@@ -112,6 +114,25 @@ class DubboPythonWorkspaceRetentionPortTest {
                 .setRetryableFailure(true).build());
         assertEquals(PythonWorkspaceRetentionPort.DeleteResult.RETRYABLE_FAILURE,
                 port.deleteIfUnchanged(workspace));
+    }
+
+    @Test
+    void expiredArchivesPassThroughOpaqueNextPageToken() {
+        when(sandbox.listExpiredWorkspaceVersions(any())).thenReturn(
+                ListWorkspaceVersionsResponse.newBuilder()
+                        .addVersions(WorkspaceVersion.newBuilder()
+                                .setVersionId("11111111-1111-1111-1111-111111111111")
+                                .setWorkspaceId("ws-1")
+                                .setLogicalWorkspaceId("logical-1")
+                                .setObjectKey("alphafrog-sandbox-v1/a.tgz")
+                                .build())
+                        .setNextPageToken("opaque-cursor")
+                        .build());
+        var page = port.listExpiredArchives("", 20);
+        assertEquals(1, page.versions().size());
+        assertEquals("opaque-cursor", page.nextPageToken());
+        verify(sandbox).listExpiredWorkspaceVersions(argThat(request ->
+                request.getPageSize() == 20 && request.getPageToken().isEmpty()));
     }
 
     @Test

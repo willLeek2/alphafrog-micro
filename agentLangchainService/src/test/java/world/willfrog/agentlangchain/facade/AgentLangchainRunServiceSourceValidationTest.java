@@ -358,7 +358,7 @@ class AgentLangchainRunServiceSourceValidationTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         lenient().when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
     }
 
@@ -366,7 +366,7 @@ class AgentLangchainRunServiceSourceValidationTest {
         ArgumentCaptor<String> contextCaptor = ArgumentCaptor.forClass(String.class);
         verify(eventService).createRun(eq(String.valueOf(USER_ID)), eq("分析"), contextCaptor.capture(),
                 any(), any(), any(), anyBoolean(), any(), anyInt(), anyBoolean(), any(),
-                anyString(), anyString(), any(), anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyString(), any(), anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
         return contextCaptor.getValue();
     }
 

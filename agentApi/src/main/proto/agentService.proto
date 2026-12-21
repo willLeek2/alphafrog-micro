@@ -42,6 +42,8 @@ message CreateAgentRunRequest {
   bool generate_artifacts = 12;   // 默认 false；只控制用户可查询/下载的正式产物
   string deployment_id = 13 [deprecated = true]; // 服务端忽略；由实际受理的 Agent 实例写入身份
   string deployment_generation_id = 14 [deprecated = true]; // 服务端忽略
+  string workspace_restore_version_id = 15;
+  string workspace_restore_logical_workspace_id = 16;
 }
 
 message GetAgentRunRequest {
@@ -678,4 +680,20 @@ service AgentDubboService {
 service AgentRunPersistentResourceEligibilityService {
   rpc CheckEligibility(CheckRunPersistentResourceEligibilityRequest)
       returns (CheckRunPersistentResourceEligibilityResponse);
+}
+
+message SignWorkspaceArchiveGetRequest {
+  string object_key = 1;
+}
+
+message SignWorkspaceArchiveGetResponse {
+  string url = 1;
+  string expires_at = 2;
+  string error = 3;
+}
+
+// 前端不持有对象存储密钥；管理员阅读链接由 langchain 签发 GET。
+service WorkspaceArchiveSignService {
+  rpc SignGet(SignWorkspaceArchiveGetRequest)
+      returns (SignWorkspaceArchiveGetResponse);
 }

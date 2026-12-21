@@ -547,6 +547,124 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
     }
 
     @Test
+    void createRunFreezesRestoreObjectKeyFromVersionRow() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper versions =
+                org.mockito.Mockito.mock(world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper.class);
+        ReflectionTestUtils.setField(service, "workspaceArchiveVersionMapper", versions);
+        world.willfrog.agent.platform.entity.WorkspaceArchiveVersion version =
+                new world.willfrog.agent.platform.entity.WorkspaceArchiveVersion();
+        version.setVersionId("11111111-1111-1111-1111-111111111111");
+        version.setLogicalWorkspaceId("22222222-2222-2222-2222-222222222222");
+        version.setUserId("u-restore");
+        version.setObjectKey("alphafrog-sandbox-v1/run-old/2026-01-01T00:00:00Z.tgz");
+        version.setArchiveSha256("abc123");
+        version.setStatus("READY");
+        when(versions.findById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
+        when(runMapper.findByIdAndUserForDeployment(
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run("r-restore", "u-restore"));
+
+        service.createRun("u-restore", "hello", "{}", "restore-idem", "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID,
+                null, "DUAL_POOL_V2", false, false, null,
+                "11111111-1111-1111-1111-111111111111", null);
+
+        ArgumentCaptor<AgentRun> runCaptor = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).insert(runCaptor.capture());
+        var ext = objectMapper.readTree(runCaptor.getValue().getExt());
+        assertEquals("11111111-1111-1111-1111-111111111111",
+                ext.path("workspace_restore_version_id").asText());
+        assertEquals("alphafrog-sandbox-v1/run-old/2026-01-01T00:00:00Z.tgz",
+                ext.path("workspace_restore_object_key").asText());
+        assertEquals("abc123", ext.path("workspace_restore_sha256").asText());
+        assertEquals("22222222-2222-2222-2222-222222222222",
+                ext.path("workspace_restore_logical_workspace_id").asText());
+    }
+
+    @Test
+    void createRunRejectsCrossAccountRestore() {
+        world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper versions =
+                org.mockito.Mockito.mock(world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper.class);
+        ReflectionTestUtils.setField(service, "workspaceArchiveVersionMapper", versions);
+        world.willfrog.agent.platform.entity.WorkspaceArchiveVersion version =
+                new world.willfrog.agent.platform.entity.WorkspaceArchiveVersion();
+        version.setVersionId("11111111-1111-1111-1111-111111111111");
+        version.setLogicalWorkspaceId("22222222-2222-2222-2222-222222222222");
+        version.setUserId("other-user");
+        version.setObjectKey("alphafrog-sandbox-v1/run-old/v.tgz");
+        version.setArchiveSha256("abc123");
+        version.setStatus("READY");
+        when(versions.findById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
+
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () ->
+                service.createRun("u-restore", "hello", "{}", null, "m", "e",
+                        false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID,
+                        null, "DUAL_POOL_V2", false, false, null,
+                        "11111111-1111-1111-1111-111111111111", null));
+        assertTrue(thrown.getMessage().contains("跨账号"));
+        verify(runMapper, never()).insert(any());
+    }
+
+    @Test
+    void createRunResolvesLatestRecoverableVersionFromLogicalWorkspaceId() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper versions =
+                org.mockito.Mockito.mock(world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper.class);
+        ReflectionTestUtils.setField(service, "workspaceArchiveVersionMapper", versions);
+        world.willfrog.agent.platform.entity.WorkspaceArchiveVersion version =
+                new world.willfrog.agent.platform.entity.WorkspaceArchiveVersion();
+        version.setVersionId("33333333-3333-3333-3333-333333333333");
+        version.setLogicalWorkspaceId("22222222-2222-2222-2222-222222222222");
+        version.setUserId("u-restore");
+        version.setObjectKey("alphafrog-sandbox-v1/run-latest/v.tgz");
+        version.setArchiveSha256("def456");
+        version.setStatus("PARTIAL");
+        when(versions.findLatestRecoverable("22222222-2222-2222-2222-222222222222")).thenReturn(version);
+        when(runMapper.findByIdAndUserForDeployment(
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run("r-restore-logical", "u-restore"));
+
+        service.createRun("u-restore", "hello", "{}", null, "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID,
+                null, "DUAL_POOL_V2", false, false, null,
+                null, "22222222-2222-2222-2222-222222222222");
+
+        ArgumentCaptor<AgentRun> runCaptor = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).insert(runCaptor.capture());
+        var ext = objectMapper.readTree(runCaptor.getValue().getExt());
+        assertEquals("33333333-3333-3333-3333-333333333333",
+                ext.path("workspace_restore_version_id").asText());
+        assertEquals("alphafrog-sandbox-v1/run-latest/v.tgz",
+                ext.path("workspace_restore_object_key").asText());
+        verify(versions, never()).findById(anyString());
+    }
+
+    @Test
+    void createChildRunStripsCopiedWorkspaceRestoreFields() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        AgentRun parent = run("parent-restore", "u-restore");
+        parent.setSchedulerVersion("DUAL_POOL_V2");
+        parent.setExt(objectMapper.writeValueAsString(Map.of(
+                "user_goal", "hello",
+                "context_json", "{}",
+                "workspace_restore_version_id", "11111111-1111-1111-1111-111111111111",
+                "workspace_restore_object_key", "alphafrog-sandbox-v1/run-old/v.tgz",
+                "workspace_restore_sha256", "abc123",
+                "workspace_restore_logical_workspace_id", "22222222-2222-2222-2222-222222222222",
+                "workspace_restore_parent_version_id", "11111111-1111-1111-1111-111111111111")));
+
+        AgentRun child = createChild(parent, "child-restore",
+                member(1, "branch-a", 0, 2, 3, 0, "call-a"));
+        var ext = objectMapper.readTree(child.getExt());
+        ext.fieldNames().forEachRemaining(name ->
+                assertFalse(name.startsWith("workspace_restore_"), name));
+    }
+
+    @Test
     void newRunFreezesLatestNacosWorkspaceSwitchAndFailsClosedBeforeSync() throws Exception {
         ReflectionTestUtils.setField(service, "pythonWorkspaceEnabled", true);
         AgentLlmProperties disabled = objectMapper.readValue(

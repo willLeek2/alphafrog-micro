@@ -60,6 +60,7 @@ class DubboRunWorkspaceResourceGatewayTest {
             return QueryWorkspaceResponse.newBuilder()
                     .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
                     .setWorkspace(workspace("run-a", "sealed"))
+                    .setLastActiveAt("2026-09-27T00:00:00Z")
                     .build();
         });
         when(sandbox.deleteWorkspace(any())).thenAnswer(invocation -> {
@@ -94,6 +95,13 @@ class DubboRunWorkspaceResourceGatewayTest {
         gateway.sealRun("run-a");
         var found = gateway.findWorkspaceByRun("run-a");
         assertEquals(RunWorkspaceResourceGateway.WorkspaceState.NEVER_CREATED, found.state());
+
+        when(sandbox.queryWorkspace(any())).thenReturn(QueryWorkspaceResponse.newBuilder()
+                .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
+                .setWorkspace(workspace("run-a", "sealed"))
+                .build());
+        var sealedWithoutActivity = gateway.findWorkspaceByRun("run-a");
+        assertEquals(RunWorkspaceResourceGateway.WorkspaceState.NEVER_CREATED, sealedWithoutActivity.state());
         assertNull(found.workspaceId());
         assertEquals("run-a", found.ownedByRunId());
 
@@ -141,6 +149,37 @@ class DubboRunWorkspaceResourceGatewayTest {
         assertEquals(RunWorkspaceResourceGateway.WorkspaceState.DELETED, found.state());
         assertEquals("workspace-a", found.workspaceId());
         assertEquals("run-a", found.ownedByRunId());
+    }
+
+    @Test
+    void hasCreatedLocalWorkspaceRequiresFoundWorkspaceAndLastActiveAt() {
+        when(sandbox.queryWorkspace(any())).thenReturn(QueryWorkspaceResponse.newBuilder()
+                .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
+                .setWorkspace(workspace("run-a", "active"))
+                .setLastActiveAt("2026-09-27T00:00:00Z")
+                .build());
+        assertTrue(gateway.hasCreatedLocalWorkspace("run-a"));
+
+        when(sandbox.queryWorkspace(any())).thenReturn(QueryWorkspaceResponse.newBuilder()
+                .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
+                .setWorkspace(workspace("run-a", "sealed"))
+                .build());
+        assertFalse(gateway.hasCreatedLocalWorkspace("run-a"));
+
+        when(sandbox.queryWorkspace(any())).thenReturn(QueryWorkspaceResponse.newBuilder()
+                .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
+                .build());
+        assertFalse(gateway.hasCreatedLocalWorkspace("run-a"));
+    }
+
+    @Test
+    void hasCreatedLocalWorkspaceChecksOwnerBeforeLastActiveAt() {
+        when(sandbox.queryWorkspace(any())).thenReturn(QueryWorkspaceResponse.newBuilder()
+                .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
+                .setWorkspace(workspace("run-other", "sealed"))
+                .setLastActiveAt("2026-09-27T00:00:00Z")
+                .build());
+        assertThrows(IllegalStateException.class, () -> gateway.hasCreatedLocalWorkspace("run-a"));
     }
 
     @Test

@@ -21,17 +21,8 @@ from app.models import (
     WorkspaceExpiryCandidate,
     WorkspaceState,
 )
-from app.store import tasks, workspaces
+from app.store import tasks, versions, workspaces
 from app.store._pool import ConnectionPool
-
-
-def _is_uuid(value: str) -> bool:
-    """外部传来的任务号、工作区号必须是 UUID；不是就按「不存在」处理，与改造前查不到字典键一致。"""
-    try:
-        uuid.UUID(value)
-    except (ValueError, AttributeError, TypeError):
-        return False
-    return True
 from app.store.contracts import (
     DELETE_MISSING,
     CancelDecision,
@@ -44,6 +35,15 @@ from app.store.contracts import (
     RECLAIM_UNTOUCHED,
     SealDecision,
 )
+
+
+def _is_uuid(value: str) -> bool:
+    """外部传来的任务号、工作区号必须是 UUID；不是就按「不存在」处理，与改造前查不到字典键一致。"""
+    try:
+        uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return True
 
 
 class DurableTaskStore:
@@ -280,3 +280,108 @@ class DurableTaskStore:
             return DeleteDecision(outcome=DELETE_MISSING)
         with self._pool.connection() as conn:
             return workspaces.delete_workspace_finish(conn, workspace_id=workspace_id, disk_removed=disk_removed)
+
+    def find_workspace_version_by_idempotency(self, idempotency_key: str):
+        with self._pool.connection() as conn:
+            return versions.find_by_idempotency(conn, idempotency_key)
+
+    def find_workspace_version_by_id(self, version_id: str):
+        if not _is_uuid(version_id):
+            return None
+        with self._pool.connection() as conn:
+            return versions.find_by_id(conn, version_id)
+
+    def confirm_workspace_persist_idle(
+        self, workspace_id: str, run_id: str, generation: str = ""
+    ):
+        if not _is_uuid(workspace_id):
+            return None
+        with self._pool.connection() as conn:
+            return versions.confirm_persist_idle(
+                conn, workspace_id=workspace_id, run_id=run_id, generation=generation
+            )
+
+    def recheck_workspace_persist_idle(
+        self, workspace_id: str, last_active_at, generation: str = ""
+    ):
+        if not _is_uuid(workspace_id):
+            return False
+        with self._pool.connection() as conn:
+            return versions.recheck_persist_idle(
+                conn,
+                workspace_id=workspace_id,
+                last_active_at=last_active_at,
+                generation=generation,
+            )
+
+    def insert_workspace_version(self, **kwargs):
+        with self._pool.connection() as conn:
+            return versions.insert_version(conn, **kwargs)
+
+    def list_stale_workspace_versions(self, logical_workspace_id: str, keep: int = versions.MAX_KEPT_VERSIONS):
+        if not _is_uuid(logical_workspace_id):
+            return []
+        with self._pool.connection() as conn:
+            return versions.list_stale_versions(
+                conn, logical_workspace_id=logical_workspace_id, keep=keep
+            )
+
+    def list_workspace_versions(self, workspace_id: str, page_size: int, page_token: str):
+        if not _is_uuid(workspace_id):
+            return [], ""
+        if page_token and not _is_uuid(page_token):
+            return [], ""
+        with self._pool.connection() as conn:
+            return versions.list_versions(
+                conn, workspace_id=workspace_id, page_size=page_size, page_token=page_token
+            )
+
+    def list_expired_workspace_versions(self, page_size: int, page_token: str = ""):
+        with self._pool.connection() as conn:
+            return versions.list_expired_versions(
+                conn, page_size=page_size, page_token=page_token
+            )
+
+    def try_begin_workspace_restore(self, workspace_id: str, run_id: str, version_id: str):
+        if not _is_uuid(workspace_id) or not _is_uuid(version_id):
+            return versions.RestoreLockDecision(outcome="MISSING")
+        with self._pool.connection() as conn:
+            return versions.try_begin_restore(
+                conn, workspace_id=workspace_id, run_id=run_id, version_id=version_id
+            )
+
+    def finish_workspace_restore(
+        self, workspace_id: str, version_id: str, retention_days: int = 30
+    ) -> None:
+        if not _is_uuid(workspace_id) or not _is_uuid(version_id):
+            return
+        with self._pool.connection() as conn:
+            versions.finish_restore(
+                conn,
+                workspace_id=workspace_id,
+                version_id=version_id,
+                retention_days=retention_days,
+            )
+
+    def abort_workspace_restore(self, workspace_id: str) -> None:
+        if not _is_uuid(workspace_id):
+            return
+        with self._pool.connection() as conn:
+            versions.abort_restore(conn, workspace_id=workspace_id)
+
+    def delete_workspace_version_row(
+        self, workspace_id: str, version_id: str, logical_workspace_id: str = ""
+    ) -> bool:
+        if not _is_uuid(version_id):
+            return False
+        if workspace_id and not _is_uuid(workspace_id):
+            return False
+        if logical_workspace_id and not _is_uuid(logical_workspace_id):
+            logical_workspace_id = ""
+        with self._pool.connection() as conn:
+            return versions.delete_version_row(
+                conn,
+                version_id=version_id,
+                workspace_id=workspace_id,
+                logical_workspace_id=logical_workspace_id,
+            )

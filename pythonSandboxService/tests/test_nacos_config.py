@@ -145,6 +145,22 @@ class SnapshotDefaultsTest(NacosConfigTest):
         self.assertEqual(set(snapshot), SNAPSHOT_KEYS)
         self._assert_last_known_good(dyn, SHAPE_OUTPUT_LIMITS, "static-default")
 
+    def test_archive_defaults_are_saved_and_nacos_values_replace_them(self) -> None:
+        dyn = self._make_dynamic()
+        defaults = dyn.archive_snapshot()
+        self.assertEqual(defaults, self.nacos_module.DEFAULT_ARCHIVE_LIMITS)
+        payload = {
+            "archiveSoftLimitBytes": 11,
+            "archiveRejectLimitBytes": 22,
+            "archiveUnpackMaxBytes": 33,
+            "archiveMaxEntries": 44,
+            "workspaceVersionMaxCount": 5,
+            "archiveRetentionDays": 7,
+            "archiveSignedUrlTtlSeconds": 1200,
+        }
+        self.assertTrue(dyn.apply_dynamic_content(json.dumps(payload)))
+        self.assertEqual(dyn.archive_snapshot(), payload)
+
 
 class WholeObjectValidationTest(NacosConfigTest):
     def test_valid_whole_object_payload_replaces_all_four_limits(self) -> None:

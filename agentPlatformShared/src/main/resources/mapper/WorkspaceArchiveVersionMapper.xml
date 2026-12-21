@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper">
+
+    <resultMap id="WorkspaceArchiveVersionMap"
+               type="world.willfrog.agent.platform.entity.WorkspaceArchiveVersion">
+        <id property="versionId" column="version_id"/>
+        <result property="logicalWorkspaceId" column="logical_workspace_id"/>
+        <result property="workspaceId" column="workspace_id"/>
+        <result property="runId" column="run_id"/>
+        <result property="userId" column="user_id"/>
+        <result property="parentVersionId" column="parent_version_id"/>
+        <result property="objectKey" column="object_key"/>
+        <result property="archiveSha256" column="archive_sha256"/>
+        <result property="archiveSizeBytes" column="archive_size_bytes"/>
+        <result property="fileCount" column="file_count"/>
+        <result property="status" column="status"/>
+        <result property="terminalStatus" column="terminal_status"/>
+        <result property="rejectReason" column="reject_reason"/>
+        <result property="softLimitExceeded" column="soft_limit_exceeded"/>
+        <result property="skippedEntries" column="skipped_entries"/>
+        <result property="createdAt" column="created_at"/>
+    </resultMap>
+
+    <sql id="versionColumns">
+        version_id, logical_workspace_id, workspace_id, run_id, user_id, parent_version_id,
+        object_key, archive_sha256, archive_size_bytes, file_count, status, terminal_status,
+        reject_reason, soft_limit_exceeded, skipped_entries::text AS skipped_entries, created_at
+    </sql>
+
+    <select id="findById" resultMap="WorkspaceArchiveVersionMap">
+        SELECT <include refid="versionColumns"/>
+          FROM alphafrog_sandbox_workspace_version
+         WHERE version_id = #{versionId}::uuid
+           AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+    </select>
+
+    <select id="findLatestRecoverable" resultMap="WorkspaceArchiveVersionMap">
+        SELECT <include refid="versionColumns"/>
+          FROM alphafrog_sandbox_workspace_version
+         WHERE logical_workspace_id = #{logicalWorkspaceId}::uuid
+           AND status IN ('READY', 'PARTIAL')
+           AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+         ORDER BY created_at DESC, version_id DESC
+         LIMIT 1
+    </select>
+
+    <select id="listByLogicalWorkspaceId" resultMap="WorkspaceArchiveVersionMap">
+        SELECT <include refid="versionColumns"/>
+          FROM alphafrog_sandbox_workspace_version
+         WHERE logical_workspace_id = #{logicalWorkspaceId}::uuid
+           AND user_id = #{userId}
+         ORDER BY created_at DESC, version_id DESC
+    </select>
+
+    <select id="findLogicalWorkspaceIdByRunId" resultType="string">
+        SELECT logical_workspace_id::text
+          FROM alphafrog_sandbox_workspace_version
+         WHERE run_id = #{runId}
+         ORDER BY created_at DESC, version_id DESC
+         LIMIT 1
+    </select>
+</mapper>

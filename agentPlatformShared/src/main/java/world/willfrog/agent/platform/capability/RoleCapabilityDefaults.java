@@ -15,6 +15,13 @@ public final class RoleCapabilityDefaults {
     public static final List<String> DEFAULT_SEARCH_SOURCES = List.of("external_info");
     public static final List<String> DEFAULT_RETRIEVAL_SOURCES = List.of("announcement", "research_report");
 
+    public static final String SECTION_RUN_TRACE = "run_trace";
+    public static final String SECTION_FETCH_TASK = "fetch_task";
+    public static final String SECTION_COST_AUDIT = "cost_audit";
+    public static final String SECTION_OPS_OVERVIEW = "ops_overview";
+    public static final List<String> ALL_ADMIN_CONSOLE_SECTIONS = List.of(
+            SECTION_RUN_TRACE, SECTION_FETCH_TASK, SECTION_COST_AUDIT, SECTION_OPS_OVERVIEW);
+
     public static final List<String> PLATFORM_TOOLS = List.of(
             "getStockInfo",
             "getStockDaily",
@@ -135,7 +142,17 @@ public final class RoleCapabilityDefaults {
                 ObservabilityTier.ADMIN,
                 Map.of("queryMarketDb", 100),
                 List.of("standard", "advanced"),
+                true,
+                ALL_ADMIN_CONSOLE_SECTIONS,
                 true));
+        roles.put("internal_admin_readonly", new RoleTemplate(
+                "只读管理员",
+                ObservabilityTier.ADMIN,
+                Map.of("queryMarketDb", 100),
+                List.of("standard", "advanced"),
+                true,
+                List.of(SECTION_FETCH_TASK),
+                false));
         return roles;
     }
 
@@ -153,7 +170,9 @@ public final class RoleCapabilityDefaults {
             Boolean allowCustomProvider,
             Boolean allowAdminDiagnostics,
             List<String> allowedSearchSources,
-            List<String> allowedRetrievalSources
+            List<String> allowedRetrievalSources,
+            List<String> adminConsoleSections,
+            boolean allowAdminWrite
     ) {
         public RoleTemplate(
                 String displayName,
@@ -162,9 +181,22 @@ public final class RoleCapabilityDefaults {
                 List<String> allowedModelTiers,
                 boolean allowDebug
         ) {
+            this(displayName, observabilityTier, toolCallBudgetOverlays, allowedModelTiers, allowDebug,
+                    List.of(), false);
+        }
+
+        public RoleTemplate(
+                String displayName,
+                ObservabilityTier observabilityTier,
+                Map<String, Integer> toolCallBudgetOverlays,
+                List<String> allowedModelTiers,
+                boolean allowDebug,
+                List<String> adminConsoleSections,
+                boolean allowAdminWrite
+        ) {
             this(displayName, observabilityTier, toolCallBudgetOverlays, allowedModelTiers, List.of(),
                     allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug,
-                    null, null);
+                    null, null, adminConsoleSections, allowAdminWrite);
         }
 
         public RoleTemplate(
@@ -184,7 +216,7 @@ public final class RoleCapabilityDefaults {
             this(displayName, observabilityTier, toolCallBudgetOverlays, allowedModelTiers, deniedTools,
                     allowStageConfigOverride, allowDebugMode, allowCaptureLlmRequests,
                     allowPlannerCandidateCount, allowContextOverride, allowCustomProvider,
-                    allowAdminDiagnostics, null, null);
+                    allowAdminDiagnostics, null, null, List.of(), false);
         }
 
         /** 空值表示沿用默认来源清单；显式空数组表示该角色不允许任何对应来源。 */
@@ -194,6 +226,11 @@ public final class RoleCapabilityDefaults {
 
         public List<String> allowedRetrievalSources() {
             return allowedRetrievalSources == null ? DEFAULT_RETRIEVAL_SOURCES : allowedRetrievalSources;
+        }
+
+        /** 空值或未配置表示没有统一入口可见板块。 */
+        public List<String> adminConsoleSections() {
+            return adminConsoleSections == null ? List.of() : adminConsoleSections;
         }
 
         public boolean allowDebug() {

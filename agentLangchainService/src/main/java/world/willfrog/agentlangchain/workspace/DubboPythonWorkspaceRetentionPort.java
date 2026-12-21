@@ -4,9 +4,12 @@ import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.stereotype.Service;
 import world.willfrog.alphafrogmicro.sandbox.idl.DeleteWorkspaceRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.DeleteWorkspaceResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.ListExpiredWorkspaceVersionsRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceExpiryCandidatesRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceExpiryCandidatesResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceVersionsResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
+import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceVersion;
 import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceDeleteOutcome;
@@ -24,7 +27,21 @@ import java.util.Set;
 public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetentionPort {
     private static final Set<String> LIVE_STATUSES = Set.of("active", "dirty", "deleting", "sealed");
 
-    @DubboReference
+    @DubboReference(
+            timeout = 2_100_000,
+            retries = 0,
+            methods = {
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "persistWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listExpiredWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0)
+            })
     private PythonSandboxService sandbox;
 
     @Override
@@ -74,15 +91,19 @@ public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetenti
             return new Lookup(LookupState.NOT_FOUND, null);
         }
         if (outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND && !response.hasWorkspace()) {
-            // 已封口但从未建盘。自动清理不会把它当作已删审计。
-            requireHealthy(response.hasLastActiveAt() && !response.hasDeletedAt(),
-                    "沙箱无盘封口记录缺少时间或误带删除时刻");
-            parseTime(response.getLastActiveAt());
+            // 已封口但从未建盘。没有最近活跃时间也没有本地目录。
+            requireHealthy(!response.hasDeletedAt(), "沙箱无盘封口记录误带删除时刻");
             return new Lookup(LookupState.FOUND, null);
         }
         requireHealthy(outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND
                         || outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND_DELETED,
                 "沙箱返回未知的查盘结果");
+        if (outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND
+                && response.hasWorkspace()
+                && !response.hasLastActiveAt()) {
+            requireHealthy(!response.hasDeletedAt(), "无目录工作区误带删除时刻");
+            return new Lookup(LookupState.FOUND, null);
+        }
         requireHealthy(response.hasWorkspace() && response.hasLastActiveAt(),
                 "沙箱查盘结果缺少工作区身份或活动时间");
         WorkspaceInfo info = response.getWorkspace();
@@ -134,6 +155,32 @@ public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetenti
             return DeleteResult.RETRYABLE_FAILURE;
         }
         throw new IllegalStateException("沙箱返回未知的条件删盘结果");
+    }
+
+    @Override
+    public ExpiredArchivePage listExpiredArchives(String pageToken, int pageSize) {
+        if (pageSize <= 0) {
+            throw new IllegalArgumentException("过期归档分页大小无效");
+        }
+        ListWorkspaceVersionsResponse response = sandbox.listExpiredWorkspaceVersions(
+                ListExpiredWorkspaceVersionsRequest.newBuilder()
+                        .setPageSize(pageSize)
+                        .setPageToken(pageToken == null ? "" : pageToken)
+                        .build());
+        requireHealthy(response != null && !response.hasErrorDetail() && response.getError().isBlank(),
+                "沙箱没有确认过期归档页");
+        requireHealthy(response.getVersionsCount() <= pageSize, "沙箱过期归档页超过请求上限");
+        List<ArchiveVersion> result = new ArrayList<>(response.getVersionsCount());
+        for (WorkspaceVersion version : response.getVersionsList()) {
+            requireHealthy(version != null && !version.getVersionId().isBlank(),
+                    "沙箱过期归档页缺少版本编号");
+            result.add(new ArchiveVersion(
+                    version.getVersionId(),
+                    version.getWorkspaceId(),
+                    version.getLogicalWorkspaceId(),
+                    version.getObjectKey()));
+        }
+        return new ExpiredArchivePage(List.copyOf(result), response.getNextPageToken());
     }
 
     private static OffsetDateTime parseTime(String value) {

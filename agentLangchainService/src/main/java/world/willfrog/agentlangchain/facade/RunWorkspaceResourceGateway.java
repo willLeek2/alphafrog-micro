@@ -11,6 +11,9 @@ public interface RunWorkspaceResourceGateway {
     /** 只读查找，不得创建工作区；必须明确区分从未创建、已删除审计和状态不明。 */
     WorkspaceLookup findWorkspaceByRun(String runId);
 
+    /** 是否已创建过带最后活动时间的本地工作区；不要求工作区已封口。 */
+    boolean hasCreatedLocalWorkspace(String runId);
+
     /** 重复调用须安全；仅当磁盘删除及不可复活审计均已确认后正常返回。 */
     /** Run 编号用于从持久记录恢复泳道，不能从幂等键或入站请求猜测。 */
     void deleteWorkspace(String runId, String workspaceId, String idempotencyKey);

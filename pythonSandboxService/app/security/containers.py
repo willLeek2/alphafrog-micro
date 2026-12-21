@@ -299,6 +299,39 @@ def verify_workspace_containers_stopped(config, store, workspace_id: str) -> boo
     return True
 
 
+def workspace_has_no_running_containers(config, store, workspace_id: str) -> bool:
+    """归档保存前的只读检查：工作区上没有仍在运行的绑定容器时返回 True。
+
+    不停止、不删除任何容器。Docker 不可达时返回 False，调用方按 BUSY 处理。
+    config 与 store 与删除前检查使用同一套入参，方便调用方替换回调。
+    """
+    del config, store
+    try:
+        client = build_docker_client()
+        candidates = client.containers.list(
+            all=False,
+            filters={
+                "label": [
+                    "com.alphafrog.role=python-sandbox-worker",
+                    f"com.alphafrog.sandbox.workspace-id={workspace_id}",
+                ]
+            },
+        )
+    except Exception as error:  # noqa: BLE001 - unreachable daemon = busy
+        logger.error(
+            "WORKSPACE_PERSIST_CONTAINER_CHECK_UNREACHABLE id=%s error=%s",
+            workspace_id, error,
+        )
+        return False
+    for container in candidates:
+        logger.info(
+            "WORKSPACE_PERSIST_CONTAINER_RUNNING id=%s container=%s",
+            workspace_id, getattr(container, "id", ""),
+        )
+        return False
+    return True
+
+
 def container_was_oom_killed(container_id: str) -> bool:
     """读回一个容器的「被内核因内存超限杀掉」标志；读不到一律按否处理。"""
     if not container_id or container_id == "unknown":

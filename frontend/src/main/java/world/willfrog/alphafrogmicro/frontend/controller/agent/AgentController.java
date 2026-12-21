@@ -8,6 +8,7 @@ import org.apache.dubbo.rpc.RpcException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -113,6 +114,9 @@ import world.willfrog.alphafrogmicro.frontend.service.agent.AgentRunResultCacheS
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCreditGateway;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTracePartsService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTimelineMergeService;
+import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
+import world.willfrog.alphafrogmicro.common.pojo.agent.AdminOperationActions;
+import world.willfrog.alphafrogmicro.frontend.service.audit.AdminOperationAuditService;
 
 import java.util.Optional;
 
@@ -156,6 +160,12 @@ public class AgentController {
     private final AgentTimelineMergeService timelineMergeService;
     private final ExperimentResultMetricAssembler experimentResultMetricAssembler;
     private final UserCapabilityResolver userCapabilityResolver;
+
+    @Autowired(required = false)
+    private WorkspaceArchiveWebService workspaceArchiveWebService;
+
+    @Autowired(required = false)
+    private AdminOperationAuditService adminOperationAuditService;
 
     private AgentDubboService resolveService() {
         return agentDubboServiceLangchain;
@@ -317,15 +327,33 @@ public class AgentController {
                             .setDebugMode(debugMode)
                             .setStageConfigJson(stageConfigJson)
                             .setGenerateArtifacts(Boolean.TRUE.equals(request.generateArtifacts()))
+                            .setWorkspaceRestoreVersionId(nvl(request.workspaceRestoreVersionId()))
+                            .setWorkspaceRestoreLogicalWorkspaceId(
+                                    nvl(request.workspaceRestoreLogicalWorkspaceId()))
                             .build());
+            String auditError = recordAgentAudit(
+                    caller.user(),
+                    AdminOperationActions.RUN_START,
+                    AdminOperationActions.TARGET_AGENT_RUN,
+                    run.getId(),
+                    AdminOperationActions.RESULT_SUCCESS);
+            if (auditError != null) {
+                return ResponseWrapper.systemError(auditError);
+            }
             return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (AgentPermissionDeniedException e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.RUN_START,
+                    AdminOperationActions.TARGET_AGENT_RUN, "", AdminOperationActions.RESULT_DENIED);
             throw e;
         } catch (AgentSourceInvalidException e) {
             throw e;
         } catch (RpcException e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.RUN_START,
+                    AdminOperationActions.TARGET_AGENT_RUN, "", AdminOperationActions.RESULT_FAILED);
             return handleRpcError(e, "创建 agent run");
         } catch (Exception e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.RUN_START,
+                    AdminOperationActions.TARGET_AGENT_RUN, "", AdminOperationActions.RESULT_FAILED);
             return handleError(e, "创建 agent run");
         }
     }
@@ -397,6 +425,28 @@ public class AgentController {
             return handleRpcError(e, "查询 agent run");
         } catch (Exception e) {
             return handleError(e, "查询 agent run");
+        }
+    }
+
+    @GetMapping(AGENT_RUNS + "/{runId}/workspace-versions")
+    public ResponseWrapper<Map<String, Object>> listWorkspaceVersions(Authentication authentication,
+                                                                      @PathVariable("runId") String runId) {
+        AgentAuthSupport.AgentAuthContext caller = authSupport.resolve(authentication);
+        String userId = caller.userId();
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        if (workspaceArchiveWebService == null) {
+            return ResponseWrapper.error(ResponseCode.SERVICE_UNAVAILABLE, "工作区归档查询暂不可用");
+        }
+        try {
+            Map<String, Object> payload = workspaceArchiveWebService.listForUser(userId, runId);
+            if (payload == null) {
+                return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, "run 不存在");
+            }
+            return ResponseWrapper.success(payload);
+        } catch (Exception e) {
+            return handleError(e, "查询工作区归档版本");
         }
     }
 
@@ -525,7 +575,7 @@ public class AgentController {
      * <ul>
      *   <li>401：用户未登录</li>
      *   <li>404：run 不存在</li>
-     *   <li>409：run 正在运行中，需先取消/暂停</li>
+     *   <li>409：run 正在运行中，或子代理/外部任务仍在收尾，需稍后再删除</li>
      * </ul>
      *
      * @param authentication 当前用户认证信息
@@ -533,20 +583,20 @@ public class AgentController {
      * @return 删除成功返回 "ok"，失败返回对应错误码
      */
     @DeleteMapping(AGENT_RUNS + "/{runId}")
-    public ResponseWrapper<String> delete(Authentication authentication,
-                                          @PathVariable("runId") String runId) {
+    public ResponseEntity<ResponseWrapper<String>> delete(Authentication authentication,
+                                                          @PathVariable("runId") String runId) {
         AgentAuthSupport.AgentAuthContext caller = authSupport.resolve(authentication);
         String userId = caller.userId();
         if (userId == null) {
-            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+            return toDeleteHttpEntity(ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在"));
         }
         try {
             resolveService().deleteRun(DeleteAgentRunRequest.newBuilder().setUserId(userId).setId(runId).build());
-            return ResponseWrapper.success("ok");
+            return ResponseEntity.ok(ResponseWrapper.success("ok"));
         } catch (RpcException e) {
-            return handleRpcError(e, "删除 agent run");
+            return toDeleteHttpEntity(handleRpcError(e, "删除 agent run"));
         } catch (Exception e) {
-            return handleError(e, "删除 agent run");
+            return toDeleteHttpEntity(handleError(e, "删除 agent run"));
         }
     }
 
@@ -1653,6 +1703,15 @@ public class AgentController {
             ExportAgentRunResponse resp = resolveService().exportRun(
                     ExportAgentRunRequest.newBuilder().setUserId(userId).setId(runId).setFormat(nvl(format)).build()
             );
+            String auditError = recordAgentAudit(
+                    caller.user(),
+                    AdminOperationActions.EXPORT_DATA,
+                    AdminOperationActions.TARGET_EXPORT,
+                    resp.getExportId(),
+                    AdminOperationActions.RESULT_SUCCESS);
+            if (auditError != null) {
+                return ResponseWrapper.systemError(auditError);
+            }
             return ResponseWrapper.success(new AgentExportResponse(
                     resp.getExportId(),
                     resp.getStatus(),
@@ -1660,8 +1719,12 @@ public class AgentController {
                     emptyToNull(resp.getMessage())
             ));
         } catch (RpcException e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.EXPORT_DATA,
+                    AdminOperationActions.TARGET_EXPORT, runId, AdminOperationActions.RESULT_FAILED);
             return handleRpcError(e, "导出 agent run");
         } catch (Exception e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.EXPORT_DATA,
+                    AdminOperationActions.TARGET_EXPORT, runId, AdminOperationActions.RESULT_FAILED);
             return handleError(e, "导出 agent run");
         }
     }
@@ -1956,6 +2019,22 @@ public class AgentController {
         return item;
     }
 
+    private <T> ResponseEntity<ResponseWrapper<T>> toDeleteHttpEntity(ResponseWrapper<T> body) {
+        if (body == null || body.getCode() == null) {
+            return ResponseEntity.ok(body);
+        }
+        if (body.getCode() == ResponseCode.UNAUTHORIZED.getCode()) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(body);
+        }
+        if (body.getCode() == ResponseCode.DATA_NOT_FOUND.getCode()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(body);
+        }
+        if (body.getCode() == ResponseCode.DATA_EXIST.getCode()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+        }
+        return ResponseEntity.ok(body);
+    }
+
     private ResponseEntity<byte[]> snapshotPartError(int status, String code) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentLength(0);
@@ -1977,7 +2056,14 @@ public class AgentController {
             return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, "run 不存在");
         }
         if (msg.contains("run is running")) {
-            return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 运行中，请先停止后删除");
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "run 运行中，请先停止后删除");
+        }
+        if (msg.contains("run_delete_archive_unsettled")) {
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "工作区归档仍在收尾，请稍后再删除");
+        }
+        if (msg.contains("run_delete_unsettled")) {
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST,
+                    extractChineseReason(e.getMessage(), "子代理或外部任务仍在收尾，请稍后再删除"));
         }
         if (msg.contains("run expired")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 已过期，不能断点续跑，请新建 run");
@@ -2032,6 +2118,10 @@ public class AgentController {
                             : e.getMessage(),
                     null);
         }
+        ResponseWrapper<T> restoreError = mapWorkspaceRestoreError(e.getMessage());
+        if (restoreError != null) {
+            return restoreError;
+        }
         return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
     }
 
@@ -2039,8 +2129,12 @@ public class AgentController {
      * 从 RPC 异常信息中提取中文说明作为来源校验失败提示；提取不到时返回默认文案。
      */
     private String extractSourceInvalidMessage(String rawMessage) {
+        return extractChineseReason(rawMessage, "来源选择不合法");
+    }
+
+    private String extractChineseReason(String rawMessage, String fallback) {
         if (rawMessage == null || rawMessage.isBlank()) {
-            return "来源选择不合法";
+            return fallback;
         }
         String firstLine = rawMessage.split("\\r?\\n")[0];
         String candidate = firstLine.trim();
@@ -2052,13 +2146,13 @@ public class AgentController {
             }
         }
         if (firstChinese < 0) {
-            return "来源选择不合法";
+            return fallback;
         }
         String extracted = candidate.substring(firstChinese).trim();
         while (extracted.startsWith(":") || extracted.startsWith("：")) {
             extracted = extracted.substring(1).trim();
         }
-        return extracted.isBlank() ? "来源选择不合法" : extracted;
+        return extracted.isBlank() ? fallback : extracted;
     }
 
     private <T> ResponseWrapper<T> handleError(Exception e, String action) {
@@ -2071,7 +2165,14 @@ public class AgentController {
             return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, "run 不存在");
         }
         if (msg.contains("run is running")) {
-            return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 运行中，请先停止后删除");
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "run 运行中，请先停止后删除");
+        }
+        if (msg.contains("run_delete_archive_unsettled")) {
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "工作区归档仍在收尾，请稍后再删除");
+        }
+        if (msg.contains("run_delete_unsettled")) {
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST,
+                    extractChineseReason(e.getMessage(), "子代理或外部任务仍在收尾，请稍后再删除"));
         }
         if (msg.contains("run expired")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 已过期，不能断点续跑，请新建 run");
@@ -2101,7 +2202,27 @@ public class AgentController {
         if (msg.contains("invalid status filter")) {
             return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "status 参数非法");
         }
+        ResponseWrapper<T> restoreError = mapWorkspaceRestoreError(e.getMessage());
+        if (restoreError != null) {
+            return restoreError;
+        }
         return ResponseWrapper.error(ResponseCode.SYSTEM_ERROR, action + "失败");
+    }
+
+    private <T> ResponseWrapper<T> mapWorkspaceRestoreError(String rawMessage) {
+        String msg = rawMessage == null ? "" : rawMessage.toLowerCase();
+        if (msg.contains("禁止跨账号") || msg.contains("跨账号恢复")) {
+            return ResponseWrapper.error(ResponseCode.FORBIDDEN, extractChineseReason(rawMessage, "禁止跨账号恢复工作区归档"));
+        }
+        if (msg.contains("找不到可恢复的工作区归档版本")) {
+            return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, extractChineseReason(rawMessage, "找不到可恢复的工作区归档版本"));
+        }
+        if (msg.contains("不是合法 uuid")
+                || msg.contains("不属于指定的逻辑工作区")
+                || msg.contains("当前不可恢复")) {
+            return ResponseWrapper.error(ResponseCode.PARAM_ERROR, extractChineseReason(rawMessage, "工作区归档恢复参数不合法"));
+        }
+        return null;
     }
 
     private AgentRunResultMessage loadRunResult(String userId, String runId, boolean isAdmin) {
@@ -2507,5 +2628,25 @@ public class AgentController {
             return null;
         }
         return value;
+    }
+
+    /**
+     * 编排侧调用结束后写人工操作审计。业务已成功但插入失败时返回给调用方的提示文案；
+     * 其他结果的写入失败只记日志，不改变已经返回的业务错误。
+     */
+    private String recordAgentAudit(User user, String action, String targetType, String targetId, String result) {
+        if (adminOperationAuditService == null) {
+            return null;
+        }
+        try {
+            adminOperationAuditService.recordAgentAction(user, action, targetType, targetId, result, Map.of());
+            return null;
+        } catch (Exception e) {
+            log.error("写入人工操作审计失败 action={} targetId={} result={}", action, targetId, result, e);
+            if (AdminOperationActions.RESULT_SUCCESS.equals(result)) {
+                return AdminOperationAuditService.AUDIT_WRITE_FAILED_AFTER_SUCCESS;
+            }
+            return null;
+        }
     }
 }

@@ -34,8 +34,17 @@ from .models import (
     ExecuteRequest,
     ExecuteResult,
     ExecutionEnvironment,
+    ListExpiredWorkspaceVersionsRequest,
     ListWorkspaceExpiryCandidatesRequest,
     ListWorkspaceExpiryCandidatesResponse,
+    ListWorkspaceVersionsRequest,
+    ListWorkspaceVersionsResponse,
+    PersistWorkspaceVersionRequest,
+    PersistWorkspaceVersionResponse,
+    PruneWorkspaceVersionsRequest,
+    PruneWorkspaceVersionsResponse,
+    RestoreWorkspaceVersionRequest,
+    RestoreWorkspaceVersionResponse,
     InflightImageRefsResponse,
     OperationLookupResponse,
     QueryWorkspaceRequest,
@@ -48,6 +57,13 @@ from .models import (
     WorkspaceDeleteOutcome,
     WorkspaceStatus,
 )
+from .archive_service import (
+    list_expired_workspace_versions as list_expired_workspace_versions_service,
+    list_workspace_versions as list_workspace_versions_service,
+    persist_workspace_version as persist_workspace_version_service,
+    prune_workspace_version as prune_workspace_version_service,
+    restore_workspace_version as restore_workspace_version_service,
+)
 from .nacos_config import DynamicSandboxConfig, start_nacos_listener, stop_nacos_listener
 from .retry_classification import classify_terminal_retryable
 from .runtime_image_verify import (
@@ -56,10 +72,12 @@ from .runtime_image_verify import (
     verify_runtime_image_platform,
 )
 from .sandbox_runner import run_in_sandbox
+from .archive_pack import reap_restore_staging_dirs
 from .security import (
     WorkspaceMount,
     reconcile_workspace_containers,
     verify_workspace_containers_stopped,
+    workspace_has_no_running_containers,
 )
 from .store import (
     DELETE_BUSY,
@@ -997,6 +1015,13 @@ async def lifespan(app: FastAPI):
             sweep_error,
         )
 
+    try:
+        reaped = reap_restore_staging_dirs(config.persistent_workspace_root)
+        if reaped:
+            logger.info("WORKSPACE_RESTORE_STAGING_REAPED count=%s", reaped)
+    except Exception as reap_error:
+        logger.warning("WORKSPACE_RESTORE_STAGING_REAP_FAILED error=%s", reap_error)
+
     # Start Nacos config listener for hot-reloadable values.
     start_nacos_listener(config, dynamic_config)
 
@@ -1634,6 +1659,63 @@ async def list_workspace_expiry_candidates(
     return ListWorkspaceExpiryCandidatesResponse(
         candidates=candidates, next_page_token=next_token
     )
+
+
+def _archive_limits() -> dict[str, int]:
+    return dynamic_config.archive_snapshot()
+
+
+@app.post("/workspaces/versions/persist", response_model=PersistWorkspaceVersionResponse)
+async def persist_workspace_version(request: PersistWorkspaceVersionRequest):
+    directory = _workspace_directory(request.workspace_id)
+    limits = _archive_limits()
+    return await asyncio.to_thread(
+        persist_workspace_version_service,
+        task_store,
+        request,
+        directory,
+        containers_stopped=lambda workspace_id: workspace_has_no_running_containers(
+            config, task_store, workspace_id
+        ),
+        retention_days=limits["archiveRetentionDays"],
+        max_versions=limits["workspaceVersionMaxCount"],
+        soft_limit_bytes=limits["archiveSoftLimitBytes"],
+        reject_limit_bytes=limits["archiveRejectLimitBytes"],
+        max_entries=limits["archiveMaxEntries"],
+        unpack_max_bytes=limits["archiveUnpackMaxBytes"],
+    )
+
+
+@app.post("/workspaces/versions/restore", response_model=RestoreWorkspaceVersionResponse)
+async def restore_workspace_version(request: RestoreWorkspaceVersionRequest):
+    directory = _workspace_directory(request.workspace_id)
+    limits = _archive_limits()
+    return await asyncio.to_thread(
+        restore_workspace_version_service,
+        task_store,
+        request,
+        directory,
+        unpack_max_bytes=limits["archiveUnpackMaxBytes"],
+        max_entries=limits["archiveMaxEntries"],
+        retention_days=limits["archiveRetentionDays"],
+    )
+
+
+@app.post("/workspaces/versions/list", response_model=ListWorkspaceVersionsResponse)
+async def list_workspace_versions(request: ListWorkspaceVersionsRequest):
+    return await asyncio.to_thread(list_workspace_versions_service, task_store, request)
+
+
+@app.post("/workspaces/versions/expired", response_model=ListWorkspaceVersionsResponse)
+async def list_expired_workspace_versions(request: ListExpiredWorkspaceVersionsRequest):
+    return await asyncio.to_thread(
+        list_expired_workspace_versions_service, task_store, request
+    )
+
+
+@app.post("/workspaces/versions/prune", response_model=PruneWorkspaceVersionsResponse)
+async def prune_workspace_version(request: PruneWorkspaceVersionsRequest):
+    return await asyncio.to_thread(prune_workspace_version_service, task_store, request)
 
 
 @app.get("/tasks/{task_id}", response_model=Task)

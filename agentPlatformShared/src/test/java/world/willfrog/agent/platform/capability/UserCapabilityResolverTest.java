@@ -71,6 +71,34 @@ class UserCapabilityResolverTest {
         assertTrue(caps.allowDebugMode());
         assertTrue(caps.allowCustomProvider());
         assertTrue(caps.allowAdminDiagnostics());
+        assertTrue(caps.allowAdminWrite());
+        assertEquals(RoleCapabilityDefaults.ALL_ADMIN_CONSOLE_SECTIONS, caps.adminConsoleSections());
+    }
+
+    @Test
+    void adminReadonlyRoleSplitsWriteAndSectionsWhileKeepingAdminIdentity() {
+        User user = new User();
+        user.setUserId(3L);
+        user.setUserType(1127);
+        user.setRoleKey("internal_admin_readonly");
+        UserCapabilities caps = resolver.resolve(user);
+        assertEquals("internal_admin_readonly", caps.roleKey());
+        assertEquals(ObservabilityTier.ADMIN, caps.observabilityTier());
+        assertFalse(caps.allowAdminWrite());
+        assertEquals(List.of(RoleCapabilityDefaults.SECTION_FETCH_TASK), caps.adminConsoleSections());
+    }
+
+    @Test
+    void permissionOverridesDoNotChangeAdminConsoleFields() {
+        User user = new User();
+        user.setUserId(4L);
+        user.setUserType(1127);
+        user.setRoleKey("internal_admin_readonly");
+        user.setPermissionOverridesJson(
+                "{\"allowAdminWrite\":true,\"adminConsoleSections\":[\"ops_overview\"]}");
+        UserCapabilities caps = resolver.resolve(user);
+        assertFalse(caps.allowAdminWrite());
+        assertEquals(List.of(RoleCapabilityDefaults.SECTION_FETCH_TASK), caps.adminConsoleSections());
     }
 
     @Test
@@ -206,5 +234,19 @@ class UserCapabilityResolverTest {
         assertEquals("strategy_backtest", data.get("roleKey"));
         assertTrue(((Map<?, ?>) data.get("toolCallBudgets")).containsKey("queryMarketDb"));
         assertEquals(false, data.get("allowCustomProvider"));
+        assertTrue(data.containsKey("adminConsoleSections"));
+        assertTrue(data.containsKey("allowAdminWrite"));
+    }
+
+    @Test
+    void runExtSnapshotOmitsAdminConsoleFields() {
+        User user = new User();
+        user.setUserType(1127);
+        user.setRoleKey("internal_admin");
+        Map<String, Object> snapshot = resolver.resolve(user).toRunExtSnapshot();
+        assertFalse(snapshot.containsKey("adminConsoleSections"));
+        assertFalse(snapshot.containsKey("allowAdminWrite"));
+        assertFalse(snapshot.containsKey("admin_console_sections"));
+        assertFalse(snapshot.containsKey("allow_admin_write"));
     }
 }

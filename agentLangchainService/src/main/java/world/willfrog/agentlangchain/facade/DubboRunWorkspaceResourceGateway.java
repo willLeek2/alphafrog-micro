@@ -25,7 +25,21 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
     private final AgentRunMapper runs;
     private final RunOwnershipGateway ownership;
 
-    @DubboReference
+    @DubboReference(
+            timeout = 2_100_000,
+            retries = 0,
+            methods = {
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "persistWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listExpiredWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0)
+            })
     private PythonSandboxService sandbox;
 
     public DubboRunWorkspaceResourceGateway(AgentRunMapper runs,
@@ -79,6 +93,9 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
                 case "deleting" -> WorkspaceState.DELETING;
                 default -> throw unconfirmed(runId, "查询状态");
             };
+            if (!response.hasLastActiveAt()) {
+                return new WorkspaceLookup(WorkspaceState.NEVER_CREATED, null, runId);
+            }
             return new WorkspaceLookup(state, requireText(workspace.getWorkspaceId(), "workspaceId"), runId);
         }
         if (outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND_DELETED) {
@@ -95,6 +112,22 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
         }
         // NOT_FOUND does not prove that the Run never had a workspace on another instance.
         throw unconfirmed(runId, "查询状态");
+    }
+
+    @Override
+    public boolean hasCreatedLocalWorkspace(String runId) {
+        AgentRun run = requireRun(runId);
+        QueryWorkspaceResponse response = LaneScopeGateway.call(run, () -> sandbox.queryWorkspace(
+                QueryWorkspaceRequest.newBuilder().setRunId(runId).build()));
+        if (response == null || response.hasErrorDetail()) {
+            throw unconfirmed(runId, "查询");
+        }
+        if (response.getOutcome() != WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND
+                || !response.hasWorkspace()) {
+            return false;
+        }
+        requireWorkspaceOwner(runId, response.getWorkspace());
+        return response.hasLastActiveAt();
     }
 
     @Override

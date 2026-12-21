@@ -32,6 +32,14 @@ public class TaskProducerRabbitConfig {
     public static final String FETCH_RESULT_QUEUE = "fetch.result.queue.frontend";
     public static final String FETCH_RESULT_ROUTING_KEY = "fetch.result";
 
+    public String fetchResultQueueName() {
+        return LaneQueueNames.qualify(FETCH_RESULT_QUEUE, trafficScopeId);
+    }
+
+    public String fetchResultRoutingKey() {
+        return LaneQueueNames.qualify(FETCH_RESULT_ROUTING_KEY, trafficScopeId);
+    }
+
     @Bean
     public DirectExchange fetchExchange() {
         return new DirectExchange(FETCH_EXCHANGE, true, false);
@@ -44,11 +52,11 @@ public class TaskProducerRabbitConfig {
 
     @Bean
     public Queue fetchResultQueue() {
-        return QueueBuilder.durable(FETCH_RESULT_QUEUE).build();
+        return QueueBuilder.durable(fetchResultQueueName()).build();
     }
 
     @Bean
     public Binding fetchResultBinding(Queue fetchResultQueue, DirectExchange fetchResultExchange) {
-        return BindingBuilder.bind(fetchResultQueue).to(fetchResultExchange).with(FETCH_RESULT_ROUTING_KEY);
+        return BindingBuilder.bind(fetchResultQueue).to(fetchResultExchange).with(fetchResultRoutingKey());
     }
 }

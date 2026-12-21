@@ -54,6 +54,7 @@
                 ELSE run_control_version
             END,
             ttl_expires_at = COALESCE(#{ttlExpiresAt}, ttl_expires_at),
+            completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP),
             updated_at = CURRENT_TIMESTAMP
         WHERE id = #{runId}
           AND user_id = #{userId}

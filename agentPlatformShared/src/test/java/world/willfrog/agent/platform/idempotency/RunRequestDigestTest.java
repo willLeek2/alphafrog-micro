@@ -46,7 +46,7 @@ class RunRequestDigestTest {
         assertThat(RunRequestDigest.digest(fingerprint("hello!", "{}"), objectMapper)).isNotEqualTo(base);
         assertThat(RunRequestDigest.digest(fingerprint("hello", "{\"a\":1}"), objectMapper)).isNotEqualTo(base);
         RunRequestFingerprint other = new RunRequestFingerprint(
-                "u-1", "hello", "{}", "other-model", "e", "p", false, 3, false, true, "{}");
+                "u-1", "hello", "{}", "other-model", "e", "p", false, 3, false, true, "{}", null, null);
         assertThat(RunRequestDigest.digest(other, objectMapper)).isNotEqualTo(base);
     }
 
@@ -58,20 +58,36 @@ class RunRequestDigestTest {
     void clientFieldsThatChangeTheOutcomeChangeTheDigest() {
         String base = RunRequestDigest.digest(fingerprint("hello", "{}"), objectMapper);
         assertThat(RunRequestDigest.digest(
-                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 5, false, true, "{}"),
+                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 5, false, true, "{}", null, null),
                 objectMapper))
                 .as("候选计划数量变了，算出来的东西也不一样")
                 .isNotEqualTo(base);
         assertThat(RunRequestDigest.digest(
-                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 3, true, true, "{}"),
+                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 3, true, true, "{}", null, null),
                 objectMapper))
                 .as("调试模式变了")
                 .isNotEqualTo(base);
         assertThat(RunRequestDigest.digest(
-                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 3, false, false, "{}"),
+                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 3, false, false, "{}", null, null),
                 objectMapper))
                 .as("是否生成产物变了")
                 .isNotEqualTo(base);
+        assertThat(RunRequestDigest.digest(
+                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 3, false, true, "{}",
+                        "version-1", null),
+                objectMapper))
+                .as("恢复来源版本变了")
+                .isNotEqualTo(base);
+    }
+
+    @Test
+    void blankRestoreFieldsDoNotEnterTheDigestMap() {
+        String omitted = RunRequestDigest.digest(fingerprint("hello", "{}"), objectMapper);
+        String blank = RunRequestDigest.digest(
+                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 3, false, true, "{}",
+                        "  ", ""),
+                objectMapper);
+        assertThat(blank).isEqualTo(omitted);
     }
 
     @Test
@@ -83,6 +99,6 @@ class RunRequestDigestTest {
     }
 
     private static RunRequestFingerprint fingerprint(String message, String contextJson) {
-        return new RunRequestFingerprint("u-1", message, contextJson, "m", "e", "p", false, 3, false, true, "{}");
+        return new RunRequestFingerprint("u-1", message, contextJson, "m", "e", "p", false, 3, false, true, "{}", null, null);
     }
 }
