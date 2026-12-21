@@ -31,9 +31,10 @@ import java.util.function.Function;
  * 2. 定时增量/全量同步
  * 3. 同步状态监控
  *
- * 文档 ID 规则：MeiliSearch 的文档 ID 不能包含 '.'，也不能可靠地反推带下划线或连字符的代码。
- * 因此新格式文档使用 `id` 作为主键（assetPrefix + "_" + ts_code 中的 '.' 替换为 "__DOT__"），
- * 并把原始 ts_code 作为普通属性保留，搜索时直接读取 ts_code，不再从文档 ID 反推。
+ * 文档 ID 规则：MeiliSearch 的文档 ID 只能包含字母、数字、连字符和下划线，也不能可靠地反推带下划线或连字符的代码。
+ * 因此新格式文档使用 `id` 作为主键（assetPrefix + "_" + 编码后的 ts_code：点号换成 "__DOT__"，
+ * 其余非法字符换成 "__u" + 十六进制码点 + "__"），并把原始 ts_code 作为普通属性保留，
+ * 搜索时直接读取 ts_code，不再从文档 ID 反推。
  */
 @Slf4j
 public class MeiliSearchDataSyncService {
@@ -65,16 +66,18 @@ public class MeiliSearchDataSyncService {
     /**
      * 生成新格式的 MeiliSearch 文档 ID。
      *
-     * 规则：assetPrefix + "_" + tsCode.replace(".", "__DOT__")
-     * 例如：stock + 000001.SZ -> stock_000001__DOT__SZ
-     * 结果只包含字母、数字、连字符和下划线，符合 MeiliSearch 对文档 ID 的要求。
+     * 规则：assetPrefix + "_" + encodeTsCodeForMeiliId(tsCode)。
+     * 点号换成 {@code __DOT__}，以保持已经写入索引的合法主键不变；
+     * 其余不被 MeiliSearch 接受的字符换成 {@code __u} + 小写十六进制码点 + {@code __}；
+     * 字母、数字、连字符、下划线原样保留。
+     * 例如：stock + 000001.SZ -> stock_000001__DOT__SZ。
      *
      * @param assetPrefix 资产类型前缀，例如 stock、fund、index
      * @param tsCode      原始代码，例如 000001.SZ
      * @return 编码后的文档 ID
      */
     public static String toMeiliId(String assetPrefix, String tsCode) {
-        String encodedCode = tsCode == null ? "" : tsCode.replace(".", "__DOT__");
+        String encodedCode = encodeTsCodeForMeiliId(tsCode);
         if (assetPrefix == null || assetPrefix.isEmpty()) {
             return encodedCode;
         }
@@ -82,12 +85,50 @@ public class MeiliSearchDataSyncService {
     }
 
     /**
-     * 美股 {@code us_stocks} 与美国基金 {@code us_funds} 文档主键：把 {@code ts_code} 里的 {@code .}
-     * 换成 {@code __DOT__}，保留连字符，不加资产类型前缀。
+     * 美股 {@code us_stocks} 与美国基金 {@code us_funds} 文档主键：与 {@link #toMeiliId(String, String)}
+     * 使用同一套编码，不加资产类型前缀。
      * 例如 {@code BRK-A.US} → {@code BRK-A__DOT__US}。
      */
     public static String toMeiliDotId(String tsCode) {
         return toMeiliId("", tsCode);
+    }
+
+    /**
+     * MeiliSearch 文档主键只接受字母、数字、连字符和下划线；点号继续编码为 {@code __DOT__}，
+     * 避免已经合法的现有主键变成另一份文档。
+     */
+    static String encodeTsCodeForMeiliId(String tsCode) {
+        if (tsCode == null || tsCode.isEmpty()) {
+            return "";
+        }
+        StringBuilder encoded = new StringBuilder(tsCode.length());
+        tsCode.codePoints().forEach(codePoint -> {
+            if (codePoint == '.') {
+                encoded.append("__DOT__");
+            } else if (isMeiliSafeChar(codePoint)) {
+                encoded.appendCodePoint(codePoint);
+            } else {
+                encoded.append("__u");
+                encoded.append(String.format("%04x", codePoint));
+                encoded.append("__");
+            }
+        });
+        return encoded.toString();
+    }
+
+    static boolean isMeiliSafeChar(int codePoint) {
+        return (codePoint >= 'A' && codePoint <= 'Z')
+                || (codePoint >= 'a' && codePoint <= 'z')
+                || (codePoint >= '0' && codePoint <= '9')
+                || codePoint == '-'
+                || codePoint == '_';
+    }
+
+    static boolean isMeiliSafeDocumentId(String documentId) {
+        if (documentId == null || documentId.isEmpty() || documentId.length() >= 512) {
+            return false;
+        }
+        return documentId.codePoints().allMatch(MeiliSearchDataSyncService::isMeiliSafeChar);
     }
 
     private static final int DEFAULT_BATCH_SIZE = 500;

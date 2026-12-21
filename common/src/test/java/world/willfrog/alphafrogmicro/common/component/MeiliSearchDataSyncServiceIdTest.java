@@ -39,12 +39,33 @@ class MeiliSearchDataSyncServiceIdTest {
         String[] codes = {"000001.SZ", "AB_CD.EF", "BRK-A.US", "000001_SZ"};
         for (String code : codes) {
             String id = MeiliSearchDataSyncService.toMeiliId("stock", code);
-            assertTrue(id.matches("[A-Za-z0-9_-]+"), "编码结果含非法字符: " + id);
+            assertTrue(MeiliSearchDataSyncService.isMeiliSafeDocumentId(id), "编码结果含非法字符: " + id);
             assertFalse(id.contains("."), "编码结果仍含点号: " + id);
-            // 去掉前缀和 __DOT__ 后，原始字符应全部保留
             String encodedCode = id.substring("stock_".length());
             assertEquals(code.replace(".", "__DOT__"), encodedCode);
         }
+    }
+
+    @Test
+    void encodesSpaceAndSlashIntoMeiliSafeIds() {
+        assertEquals("ASRV__u0020__8-45__u0020__06-30-28__DOT__US",
+                MeiliSearchDataSyncService.toMeiliDotId("ASRV 8-45 06-30-28.US"));
+        assertEquals("BC__u002f__PA__DOT__US",
+                MeiliSearchDataSyncService.toMeiliDotId("BC/PA.US"));
+        assertTrue(MeiliSearchDataSyncService.isMeiliSafeDocumentId(
+                MeiliSearchDataSyncService.toMeiliDotId("ASRV 8-45 06-30-28.US")));
+        assertTrue(MeiliSearchDataSyncService.isMeiliSafeDocumentId(
+                MeiliSearchDataSyncService.toMeiliDotId("BC/PA.US")));
+    }
+
+    @Test
+    void existingLegalIdsStayUnchanged() {
+        assertEquals("stock_000001__DOT__SZ", MeiliSearchDataSyncService.toMeiliId("stock", "000001.SZ"));
+        assertEquals("index_000300__DOT__SH", MeiliSearchDataSyncService.toMeiliId("index", "000300.SH"));
+        assertEquals("etf_510300__DOT__SH", MeiliSearchDataSyncService.toMeiliId("etf", "510300.SH"));
+        assertEquals("fund_000001__DOT__OF", MeiliSearchDataSyncService.toMeiliId("fund", "000001.OF"));
+        assertEquals("BRK-A__DOT__US", MeiliSearchDataSyncService.toMeiliDotId("BRK-A.US"));
+        assertEquals("VFIAX__DOT__US", MeiliSearchDataSyncService.toMeiliDotId("VFIAX.US"));
     }
 
     @Test

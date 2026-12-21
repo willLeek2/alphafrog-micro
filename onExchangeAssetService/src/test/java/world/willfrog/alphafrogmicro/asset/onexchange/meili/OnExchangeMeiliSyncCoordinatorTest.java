@@ -154,6 +154,25 @@ public class OnExchangeMeiliSyncCoordinatorTest {
     }
 
     @Test
+    public void convertUsStockToMeiliDocument_encodesSpaceAndSlashInId() {
+        UsStockInfo spaceStock = new UsStockInfo();
+        spaceStock.setTsCode("ASRV 8-45 06-30-28.US");
+        spaceStock.setTicker("ASRV 8-45 06-30-28");
+        Map<String, Object> spaceDoc = OnExchangeMeiliSyncCoordinator.convertUsStockToMeiliDocument(spaceStock);
+        assertEquals("ASRV__u0020__8-45__u0020__06-30-28__DOT__US", spaceDoc.get("id"));
+        assertEquals("ASRV 8-45 06-30-28.US", spaceDoc.get("ts_code"));
+        assertTrue(String.valueOf(spaceDoc.get("id")).matches("[A-Za-z0-9_-]+"));
+
+        UsStockInfo slashStock = new UsStockInfo();
+        slashStock.setTsCode("BC/PA.US");
+        slashStock.setTicker("BC/PA");
+        Map<String, Object> slashDoc = OnExchangeMeiliSyncCoordinator.convertUsStockToMeiliDocument(slashStock);
+        assertEquals("BC__u002f__PA__DOT__US", slashDoc.get("id"));
+        assertEquals("BC/PA.US", slashDoc.get("ts_code"));
+        assertTrue(String.valueOf(slashDoc.get("id")).matches("[A-Za-z0-9_-]+"));
+    }
+
+    @Test
     public void triggerUsStocksFullSync_skipsWhenAlreadySyncing() {
         MeiliClientProvider meiliClientProvider = mock(MeiliClientProvider.class);
         when(meiliClientProvider.enabled()).thenReturn(true);

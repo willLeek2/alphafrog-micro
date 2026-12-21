@@ -289,6 +289,69 @@ class MeiliSearchDataSyncServiceSyncTest {
     }
 
     @Test
+    void batchContainingSpaceAndSlashIdsWritesSuccessfullyAfterEncoding() throws Exception {
+        FakeIndexOperations ops = new FakeIndexOperations();
+        MeiliSearchDataSyncService service = new MeiliSearchDataSyncService("us_stocks", 3, ops);
+        try {
+            MeiliSearchDataSyncService.FetchFunction<Map<String, Object>> fetcher = (offset, limit) -> {
+                if (offset == 0) {
+                    return List.of(
+                            usDocument("BRK-A.US"),
+                            usDocument("ASRV 8-45 06-30-28.US"),
+                            usDocument("BC/PA.US"));
+                }
+                return List.of();
+            };
+
+            MeiliSearchDataSyncService.SyncResult result = runSync(service, fetcher, 3);
+
+            assertTrue(result.isSuccess(), "编码后含空格和斜杠的批次应写入成功: " + result.getErrorMessage());
+            assertEquals(3, result.getSyncedCount());
+            assertEquals(1, result.getBatchCount());
+            assertEquals(1, ops.writtenJson.size());
+
+            List<String> ids = new ArrayList<>();
+            OBJECT_MAPPER.readTree(ops.writtenJson.get(0)).forEach(doc -> ids.add(doc.get("id").asText()));
+            assertEquals(List.of(
+                    "BRK-A__DOT__US",
+                    "ASRV__u0020__8-45__u0020__06-30-28__DOT__US",
+                    "BC__u002f__PA__DOT__US"), ids);
+            for (String id : ids) {
+                assertTrue(MeiliSearchDataSyncService.isMeiliSafeDocumentId(id), "写入主键不合法: " + id);
+            }
+            assertTrue(ops.events.contains("list"), "整批成功后应执行陈旧文档清理");
+        } finally {
+            service.shutdown();
+        }
+    }
+
+    @Test
+    void unencodedIllegalIdFailsTheWholeBatch() throws Exception {
+        FakeIndexOperations ops = new FakeIndexOperations();
+        MeiliSearchDataSyncService service = new MeiliSearchDataSyncService("us_stocks", 2, ops);
+        try {
+            MeiliSearchDataSyncService.FetchFunction<Map<String, Object>> fetcher = (offset, limit) -> {
+                if (offset != 0) {
+                    return List.of();
+                }
+                Map<String, Object> illegal = new LinkedHashMap<>();
+                illegal.put("id", "BC/PA__DOT__US");
+                illegal.put("ts_code", "BC/PA.US");
+                return List.of(usDocument("BRK-A.US"), illegal);
+            };
+
+            MeiliSearchDataSyncService.SyncResult result = runSync(service, fetcher, 2);
+
+            assertFalse(result.isSuccess(), "一批里只要有一条主键不合法，整批必须失败");
+            assertEquals(0, result.getSyncedCount());
+            assertTrue(result.getErrorMessage().contains("跳过陈旧文档清理"));
+            assertFalse(ops.events.contains("list"));
+        } finally {
+            service.shutdown();
+        }
+    }
+
+    @Test
     void rebuildsPrimaryKeyAfterFetchAndBeforeWrites() throws Exception {
         FakeIndexOperations ops = new FakeIndexOperations();
         ops.primaryKey = "ts_code";
@@ -336,6 +399,13 @@ class MeiliSearchDataSyncServiceSyncTest {
         return doc;
     }
 
+    private static Map<String, Object> usDocument(String tsCode) {
+        Map<String, Object> doc = new LinkedHashMap<>();
+        doc.put("id", MeiliSearchDataSyncService.toMeiliDotId(tsCode));
+        doc.put("ts_code", tsCode);
+        return doc;
+    }
+
     /**
      * 模拟四个旧服务的转换器：ts_code 已是编码后的旧 ID，没有 id 字段。
      */
@@ -365,7 +435,29 @@ class MeiliSearchDataSyncServiceSyncTest {
         public int addDocumentsJson(String json) {
             events.add("write");
             writtenJson.add(json);
-            return nextTaskUid++;
+            int uid = nextTaskUid++;
+            if (containsInvalidDocumentId(json)) {
+                failedTaskUids.add(uid);
+            }
+            return uid;
+        }
+
+        private boolean containsInvalidDocumentId(String json) {
+            try {
+                JsonNode array = OBJECT_MAPPER.readTree(json);
+                if (!array.isArray()) {
+                    return true;
+                }
+                for (JsonNode doc : array) {
+                    if (doc.hasNonNull("id")
+                            && !MeiliSearchDataSyncService.isMeiliSafeDocumentId(doc.get("id").asText())) {
+                        return true;
+                    }
+                }
+                return false;
+            } catch (Exception e) {
+                return true;
+            }
         }
 
         @Override
