@@ -1936,9 +1936,42 @@ class ConfigWorkspaceValidationTests(unittest.TestCase):
                 self._load(extra, pop_deployment=pop)
             self.assertIn("AF_DEPLOYMENT_ID", str(raised.value))
 
+    def test_stable_identity_allowed_when_explicit_flag_on(self) -> None:
+        root = str(Path(self._temp_dir.name) / "ws")
+        for deployment_value, pop in (
+            ("stable", False),
+            ("", False),
+            (None, True),
+            ("   ", False),
+        ):
+            extra = {
+                "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
+                "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": root,
+                "AF_SANDBOX_PERSISTENT_WORKSPACE_ALLOW_STABLE": "true",
+            }
+            if deployment_value is not None:
+                extra["AF_DEPLOYMENT_ID"] = deployment_value
+            config = self._load(extra, pop_deployment=pop)
+            self.assertEqual(config.deployment_id, "stable")
+            self.assertTrue(config.persistent_workspace_allow_stable)
+
+    def test_stable_identity_still_rejected_when_flag_off(self) -> None:
+        extra = {
+            "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
+            "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": str(
+                Path(self._temp_dir.name) / "ws"
+            ),
+            "AF_SANDBOX_PERSISTENT_WORKSPACE_ALLOW_STABLE": "false",
+            "AF_DEPLOYMENT_ID": "stable",
+        }
+        with pytest.raises(ValueError) as raised:
+            self._load(extra)
+        self.assertIn("AF_DEPLOYMENT_ID", str(raised.value))
+
     def test_deployment_placeholder_kept_when_feature_off(self) -> None:
         config = self._load({}, pop_deployment=True)
         self.assertEqual(config.deployment_id, "stable")
+        self.assertFalse(config.persistent_workspace_allow_stable)
 
 
 class BlankIdentityTests(LifecycleStoreTest):

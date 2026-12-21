@@ -707,10 +707,13 @@ services:
       # 工作区的 Run 新建；已有工作区的旧 Run 在开关关闭后继续执行与删除。
       AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED: ${AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED:-false}
       AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT: ${AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT:-/data/persistent_workspaces}
+      # 默认关闭。打开后允许持久工作区与 AF_DEPLOYMENT_ID=stable 同时存在。
+      # 测试环境和泳道不要打开：它们必须继续拒绝占位身份，避免清扫标签撞车。
+      AF_SANDBOX_PERSISTENT_WORKSPACE_ALLOW_STABLE: ${AF_SANDBOX_PERSISTENT_WORKSPACE_ALLOW_STABLE:-false}
       # 部署身份：任务容器标签携带，清扫与删除只处理本部署启动的容器。
       # 与外层 AF_DEPLOYMENT_ID 同 substitution source。不提供 stable 占位
-      # 缺省：持久工作区开启时服务侧要求显式设置（空值启动即拒），关闭时
-      # 服务内部回退占位值。
+      # 缺省：持久工作区开启且未打开 ALLOW_STABLE 时，服务侧要求显式设置
+      # （空值启动即拒）；关闭持久工作区时服务内部回退占位值。
       AF_DEPLOYMENT_ID: ${AF_DEPLOYMENT_ID:-}
       # Nacos dynamic config（mirrors Java services）。默认关闭：生产发布时显式
       # 设 AF_CONFIG_NACOS_ENABLED=true 才启用。动态配置只能调低输出上限，不能
