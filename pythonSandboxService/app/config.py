@@ -364,8 +364,15 @@ class SandboxConfig:
     # Deployment identity carried on every task container's labels so the
     # sweep and the delete flow only ever touch containers THIS deployment
     # started. A real deployment must set it explicitly when the workspace
-    # feature is on; "stable" is a placeholder for feature-off deployments.
+    # feature is on; "stable" is a placeholder for feature-off deployments
+    # unless AF_SANDBOX_PERSISTENT_WORKSPACE_ALLOW_STABLE is on.
     deployment_id: str = "stable"
+    # When the persistent workspace feature is on, allow AF_DEPLOYMENT_ID to
+    # stay at the "stable" placeholder. Default off: shared hosts and lanes
+    # still reject that placeholder so sweep labels cannot collide. A
+    # single-tenant host that already injects AF_DEPLOYMENT_ID=stable turns
+    # this on explicitly.
+    persistent_workspace_allow_stable: bool = False
     # --- PostgreSQL 存储包配置 ---
     # 命名暂定：AF_SANDBOX_STORE_* 这组环境变量的最终命名规范由需求 04 统一
     # 制定，规范确认后再整体改名，改动只发生在本文件。
@@ -568,6 +575,9 @@ def load_config() -> SandboxConfig:
     persistent_workspace_enabled = _parse_bool(
         os.getenv("AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED"), default=False
     )
+    persistent_workspace_allow_stable = _parse_bool(
+        os.getenv("AF_SANDBOX_PERSISTENT_WORKSPACE_ALLOW_STABLE"), default=False
+    )
     persistent_workspace_root_env = os.getenv("AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT")
     if persistent_workspace_enabled:
         # The root is a deployment decision, never a fallback: with the
@@ -613,14 +623,22 @@ def load_config() -> SandboxConfig:
     persistent_workspace_root = Path(persistent_workspace_root_raw).expanduser().resolve()
     deployment_env = os.getenv("AF_DEPLOYMENT_ID")
     deployment_id = (deployment_env or "").strip() or "stable"
-    if persistent_workspace_enabled and (
+    placeholder_identity = (
         deployment_env is None or not deployment_id or deployment_id == "stable"
+    )
+    if (
+        persistent_workspace_enabled
+        and placeholder_identity
+        and not persistent_workspace_allow_stable
     ):
         raise ValueError(
             "AF_DEPLOYMENT_ID must be explicitly set to a real deployment"
             " identity (non-blank, not the 'stable' placeholder) when the"
             " persistent workspace feature is enabled; container sweep and"
-            " delete decisions rely on it"
+            " delete decisions rely on it. Set"
+            " AF_SANDBOX_PERSISTENT_WORKSPACE_ALLOW_STABLE=true only on a"
+            " host that already uses AF_DEPLOYMENT_ID=stable as its real"
+            " identity."
         )
 
     # --- PostgreSQL 存储包配置（定稿口径，2026-12-03 认定）---
@@ -749,6 +767,7 @@ def load_config() -> SandboxConfig:
         persistent_workspace_enabled=persistent_workspace_enabled,
         persistent_workspace_root=persistent_workspace_root,
         deployment_id=deployment_id,
+        persistent_workspace_allow_stable=persistent_workspace_allow_stable,
         store_dsn=store_dsn,
         store_lease_seconds=store_lease_seconds,
         store_lease_renew_seconds=store_lease_renew_seconds,
