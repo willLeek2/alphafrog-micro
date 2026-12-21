@@ -79,6 +79,29 @@ class AdminPublicEndpointsAuthorizationTest {
     }
 
     @Test
+    void unauthenticatedConsoleLoginIsPublicAndOtherConsolePathsNeedAuth() throws Exception {
+        runner.run(context -> {
+            assertFalse(context.getStartupFailure() != null,
+                    () -> String.valueOf(context.getStartupFailure()));
+
+            Outcome consoleLogin = execute(proxy(context), post("/admin/console/login"));
+            assertTrue(consoleLogin.reachedEnd(),
+                    "POST /admin/console/login should reach controller, got " + consoleLogin.status());
+            assertEquals(200, consoleLogin.status());
+
+            Outcome consoleTasks = execute(proxy(context), request("GET", "/admin/console/fetch-tasks"));
+            assertFalse(consoleTasks.reachedEnd(),
+                    "GET /admin/console/fetch-tasks must not reach controller unauthenticated");
+            assertEquals(401, consoleTasks.status());
+
+            Outcome consoleLogout = execute(proxy(context), post("/admin/console/logout"));
+            assertFalse(consoleLogout.reachedEnd(),
+                    "POST /admin/console/logout must not reach controller unauthenticated");
+            assertEquals(401, consoleLogout.status());
+        });
+    }
+
+    @Test
     void errorDispatchIsPermittedOnOrdinaryChain() throws Exception {
         runner.run(context -> {
             assertFalse(context.getStartupFailure() != null,

@@ -21,7 +21,9 @@ public final class AdminFetchJobMeta {
             String description,
             List<String> allowedTaskSetModes,
             List<FieldMeta> fields,
-            String executionSummaryTemplate
+            String executionSummaryTemplate,
+            String expandStrategy,
+            String expandParam
     ) {}
 
     /** 字段元数据：描述表单中一个输入项的校验与展示规则 */
@@ -35,7 +37,14 @@ public final class AdminFetchJobMeta {
             RuleCondition effectiveWhen,
             RuleCondition requiredWhen,
             RuleCondition ignoredWhen,
-            FieldValidation validation
+            FieldValidation validation,
+            Double min,
+            Double max,
+            List<Object> choices,
+            Boolean fixed,
+            Object fixedValue,
+            List<String> conflictsWith,
+            List<String> dependsOn
     ) {}
 
     /** 规则条件：用于描述字段在何种 task_set_mode 下生效、必填或被忽略 */
@@ -96,7 +105,7 @@ public final class AdminFetchJobMeta {
                             }
                         }
                     }
-                    List<FieldMeta> fields = buildFieldsFromVariant(tvc.getRequiredParams(), tvc.getOptionalParams(), tvc.getParamDefs(), null);
+                    List<FieldMeta> fields = buildFieldsFromVariant(loader, tvc.getRequiredParams(), tvc.getOptionalParams(), tvc.getParamDefs(), null);
                     taskList.add(new TaskVariantMeta(
                             dataType,
                             tvc.getSubType(),
@@ -104,7 +113,9 @@ public final class AdminFetchJobMeta {
                             tvc.getDescription(),
                             Collections.unmodifiableList(allowedModes),
                             Collections.unmodifiableList(fields),
-                            tvc.getDescription()
+                            tvc.getDescription(),
+                            null,
+                            null
                     ));
                 }
             }
@@ -113,7 +124,7 @@ public final class AdminFetchJobMeta {
             if (config.getTaskSetVariants() != null) {
                 for (TaskSetVariantConfig tsc : config.getTaskSetVariants()) {
                     List<String> allowedModes = List.of(tsc.getExpandStrategy());
-                    List<FieldMeta> fields = buildFieldsFromVariant(tsc.getRequiredParams(), tsc.getOptionalParams(), tsc.getParamDefs(), tsc.getExpandStrategy());
+                    List<FieldMeta> fields = buildFieldsFromVariant(loader, tsc.getRequiredParams(), tsc.getOptionalParams(), tsc.getParamDefs(), tsc.getExpandStrategy());
                     taskSetList.add(new TaskVariantMeta(
                             dataType,
                             tsc.getSubType(),
@@ -121,7 +132,9 @@ public final class AdminFetchJobMeta {
                             tsc.getDescription(),
                             allowedModes,
                             Collections.unmodifiableList(fields),
-                            tsc.getExpandDescription()
+                            tsc.getExpandDescription(),
+                            tsc.getExpandStrategy(),
+                            tsc.getExpandParam()
                     ));
                 }
             }
@@ -136,13 +149,22 @@ public final class AdminFetchJobMeta {
      * 根据参数定义和任务变体上下文构建 FieldMeta 列表。
      * taskSetExpandStrategy 仅在构建 task_sets 变体时传入，用于推导 effectiveWhen/ignoredWhen。
      */
-    private static List<FieldMeta> buildFieldsFromVariant(List<String> requiredParams, List<String> optionalParams,
+    private static List<FieldMeta> buildFieldsFromVariant(FetchCatalogConfigLoader loader,
+                                                          List<String> requiredParams, List<String> optionalParams,
                                                           Map<String, ParamDef> paramDefs, String taskSetExpandStrategy) {
         List<FieldMeta> fields = new ArrayList<>();
         if (paramDefs == null) return fields;
 
         Set<String> requiredSet = requiredParams != null ? new HashSet<>(requiredParams) : Set.of();
         Set<String> optionalSet = optionalParams != null ? new HashSet<>(optionalParams) : Set.of();
+        Set<String> resolvedRequiredSet = new HashSet<>();
+        if (loader != null && requiredParams != null) {
+            try {
+                resolvedRequiredSet.addAll(loader.resolveParamNames(paramDefs, requiredParams));
+            } catch (Exception e) {
+                // 目录分组名无法展开时退回原始 requiredParams（仅影响展示）
+            }
+        }
 
         for (Map.Entry<String, ParamDef> entry : paramDefs.entrySet()) {
             String paramName = entry.getKey();
@@ -170,7 +192,9 @@ public final class AdminFetchJobMeta {
                 }
             }
 
-            RuleCondition requiredWhen = requiredSet.contains(paramName) ? always() : never();
+            boolean isRequired = (resolvedRequiredSet.contains(paramName) || requiredSet.contains(paramName))
+                    && !(def != null && def.isFixed());
+            RuleCondition requiredWhen = isRequired ? always() : never();
 
             // 步长校验：对于 offset_range.step 或 api_offset_step，要求 > 0
             FieldValidation validation = null;
@@ -184,11 +208,18 @@ public final class AdminFetchJobMeta {
                     inputType,
                     def.getDefaultValue(),
                     def.getDescription() != null ? def.getDescription() : "",
-                    false,
+                    isRequired,
                     effectiveWhen,
                     requiredWhen,
                     ignoredWhen,
-                    validation
+                    validation,
+                    def.getMin(),
+                    def.getMax(),
+                    def.getChoices(),
+                    def.isFixed(),
+                    def.effectiveFixedValue(),
+                    def.getConflictsWith(),
+                    def.getDependsOn()
             ));
         }
         return fields;
@@ -277,7 +308,8 @@ public final class AdminFetchJobMeta {
     public static FieldMeta field(String name, String label, String inputType,
                                    RuleCondition effectiveWhen, RuleCondition requiredWhen,
                                    FieldValidation validation, RuleCondition ignoredWhen, Object defaultValue) {
-        return new FieldMeta(name, label, inputType, defaultValue, "", false, effectiveWhen, requiredWhen, ignoredWhen, validation);
+        return new FieldMeta(name, label, inputType, defaultValue, "", false, effectiveWhen, requiredWhen, ignoredWhen, validation,
+                null, null, null, null, null, null, null);
     }
 
     public static RuleCondition always() { return new RuleCondition.Always(); }

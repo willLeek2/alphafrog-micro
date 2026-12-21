@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -20,6 +21,7 @@ import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.service.AgentRunEventService;
+import world.willfrog.agent.platform.service.AgentRunTraceDetailWriter;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberState;
@@ -43,6 +45,7 @@ import java.util.UUID;
 
 /** 父等待成员与持久子 Run 意图之间的适配层；创建和等待都留下可被巡检扫描到的持久事实。 */
 @Component
+@Slf4j
 public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentToolBridge {
 
     static final String PROOF_SCHEMA = "sub_agent_wait_v1";
@@ -60,6 +63,13 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
     private final TransactionTemplate transactions;
     private final long maxWaitMillis;
     private final long defaultWaitMillis;
+
+    /**
+     * 运行轨迹长期留存写入服务；可选注入，纯单元测试未装配时跳过长期明细写入。
+     * 只在 spawnSubAgent 内联创建受理成功后与子运行受理结果一起写入。
+     */
+    @Autowired(required = false)
+    private AgentRunTraceDetailWriter runTraceDetailWriter;
 
     public DatabasePersistentSubAgentToolBridge(AgentRunMapper runMapper,
                                                 ChildRunIntentStore childIntentStore,
@@ -260,7 +270,75 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
         String output = json(Map.of("ok", true, "tool", SPAWN,
                 "data", Map.of("subAgentId", reservation.childRunId(), "runId", parent.getId(),
                         "status", "ACCEPTED"), "error", Map.of()));
+        writeInlineSpawnTrace(request, output);
         return new NodeToolDispatcher.DispatchOutcome.Completed(output);
+    }
+
+    /**
+     * 把一次 spawnSubAgent 内联创建调用写入运行轨迹长期明细。
+     *
+     * <p>TOOL_PARAMS 取模型给出的参数 JSON，TOOL_OUTPUT 取子运行受理结果 JSON，
+     * 两者在同一次 {@link AgentRunTraceDetailWriter#writeToolCallText} 调用里提交，共用同一
+     * {@code call_seq} 与 {@code trace_id}。调用编号规则：</p>
+     * <ul>
+     *   <li>模型给出 {@code toolCallId} 时直接使用该编号；</li>
+     *   <li>模型没给编号时按当前 runId/分段身份/模型回合/调用序号/工具名生成稳定编号
+     *       {@link AgentRunTraceDetailWriter#stableInlineTraceId}，同一运行内不重号、重试不变；
+     *       现有子运行配对编号、{@code ChildRunMemberIdentity.toolCallId} 与
+     *       {@code inlineChildRunId} 保持原样，不由这里替换。</li>
+     * </ul>
+     * <p>写入服务内部异常或本方法自身异常都被吞掉，不改变派发结果。</p>
+     */
+    private void writeInlineSpawnTrace(NodeToolDispatcher.InlineDispatchRequest request, String output) {
+        AgentRunTraceDetailWriter writer = runTraceDetailWriter;
+        if (writer == null) {
+            return;
+        }
+        try {
+            String runId = request == null ? null : request.runId();
+            if (runId == null || runId.isBlank()) {
+                return;
+            }
+            String traceId = inlineSpawnTraceId(request);
+            if (traceId == null || traceId.isBlank()) {
+                log.warn("spawnSubAgent 内联调用缺少可用调用编号，跳过长期明细写入: runId={} callIndex={}",
+                        runId, request.callIndex());
+                return;
+            }
+            String paramsJson = request.argumentsJson() == null || request.argumentsJson().isBlank()
+                    ? null : request.argumentsJson();
+            writer.writeToolCallText(runId, traceId, OffsetDateTime.now(ZoneOffset.UTC),
+                    paramsJson, output);
+        } catch (Throwable t) {
+            log.warn("spawnSubAgent 长期明细写入失败，保留原派发结果: runId={} error={}",
+                    request == null ? null : request.runId(), t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 计算 spawnSubAgent 内联调用的长期明细调用编号。
+     *
+     * <p>模型给出真实工具调用编号时直接使用；模型没给编号时，现有流程会生成
+     * {@code waitcall-<序号>}（节点执行器 inlineCallId）或 {@code inlinecall-<序号>}
+     * （桥接/派发层兜底），这些合成编号可能跨回合重号，因此长期明细改用分段身份 +
+     * 模型回合 + 调用序号 + 工具名生成的稳定 UUID 名称哈希。现有子运行配对编号、
+     * ChildRunMemberIdentity.toolCallId 与 inlineChildRunId 不受这里影响。</p>
+     */
+    private String inlineSpawnTraceId(NodeToolDispatcher.InlineDispatchRequest request) {
+        String toolCallId = request.toolCallId();
+        if (toolCallId != null && !toolCallId.isBlank() && !isSyntheticInlineCallId(toolCallId)) {
+            return toolCallId;
+        }
+        if (request.segment() == null || request.toolName() == null || request.toolName().isBlank()) {
+            return null;
+        }
+        return AgentRunTraceDetailWriter.stableInlineTraceId(
+                request.segment(), request.modelTurn(), request.callIndex(), request.toolName());
+    }
+
+    /** 识别现有流程在模型未给编号时生成的合成调用编号：waitcall-<序号> 或 inlinecall-<序号>。 */
+    private static boolean isSyntheticInlineCallId(String toolCallId) {
+        return toolCallId.matches("(?:waitcall|inlinecall)-\\d+");
     }
 
     /**

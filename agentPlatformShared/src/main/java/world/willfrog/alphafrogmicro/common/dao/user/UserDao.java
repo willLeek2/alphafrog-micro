@@ -10,8 +10,9 @@ import java.util.List;
 public interface UserDao {
 
 
-    @Insert("INSERT INTO alphafrog_user (username, password, email, register_time, user_type, user_level, credit) " +
-            "VALUES (#{username}, #{password}, #{email}, #{registerTime}, #{userType}, #{userLevel}, #{credit}) " +
+    @Insert("INSERT INTO alphafrog_user (username, password, email, register_time, user_type, user_level, credit, role_key) " +
+            "VALUES (#{username}, #{password}, #{email}, #{registerTime}, #{userType}, #{userLevel}, #{credit}, " +
+            "COALESCE(#{roleKey}, 'general_research')) " +
             "ON CONFLICT (user_id) DO NOTHING")
     int insertUser(User user);
 

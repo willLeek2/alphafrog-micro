@@ -1,6 +1,7 @@
 package world.willfrog.alphafrogmicro.frontend.controller;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -17,6 +18,7 @@ import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.AdminLoginResponse;
 import world.willfrog.alphafrogmicro.admin.idl.AdminService;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
+import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityManager;
@@ -36,12 +38,14 @@ class AdminControllerLoginTest {
     private AdminService adminService;
     @Mock
     private UserCapabilityResolver userCapabilityResolver;
+    @Mock
+    private AdminUserAccessService adminUserAccessService;
 
     private AdminController controller;
 
     @BeforeEach
     void setUp() {
-        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager, userCapabilityResolver);
+        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager, userCapabilityResolver, adminUserAccessService);
         ReflectionTestUtils.setField(controller, "adminService", adminService);
     }
 
@@ -59,7 +63,8 @@ class AdminControllerLoginTest {
                 "password", "AdminPass1"));
 
         assertEquals(503, response.getStatusCode().value());
-        assertEquals("登录状态服务暂时不可用，请稍后重试", response.getBody());
+        assertTrue(response.getBody().contains("登录状态服务暂时不可用，请稍后重试"));
+        assertTrue(response.getBody().contains("\"errorCode\":\"AUTH_STORE_UNAVAILABLE\""));
         verify(authService).markAsLoggedIn("admin");
         verify(authService).clearOnlineMark("admin");
     }

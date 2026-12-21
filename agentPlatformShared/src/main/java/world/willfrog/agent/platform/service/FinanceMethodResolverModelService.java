@@ -8,7 +8,9 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.output.TokenUsage;
 import lombok.RequiredArgsConstructor;
+import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StageLlmConfig;
@@ -27,10 +29,13 @@ import java.net.SocketTimeoutException;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 通过专用模型为金融方法目录生成选择结果。
@@ -53,6 +58,14 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
     private final FinanceMethodResolverModelResolver resolverModelResolver;
     private final AgentPromptService promptService;
     private final AgentRunObservabilityService observabilityService;
+
+    // 运行轨迹长期留存写入服务：Spring 字段注入（保留原构造签名）；测试可直接用 setter 注入替身。
+    @Autowired(required = false)
+    @Setter
+    private AgentRunTraceDetailWriter traceDetailWriter;
+
+    /** Finance 补记缺少 RAW_HTTP 时的降级次数（仅用于日志与单元测试观察，不伪造原始请求响应）。 */
+    private final AtomicLong rawHttpDegradedCount = new AtomicLong();
 
     @Override
     public ResolverResult resolve(String query, String context, String catalogFragment) {
@@ -149,13 +162,17 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
 
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                 try {
+                    // 每次调用模型前清空标记，避免外层/上一次调用残留；成功后立即消费，判断 provider 入口是否已写长期明细。
+                    ModelCallTraceHooks.clearProviderTraceWritten();
                     lastResponse = selected.model().chat(messages);
+                    boolean providerLongTermWritten = ModelCallTraceHooks.consumeProviderTraceWritten();
                     String text = lastResponse.aiMessage() == null ? "" : nvl(lastResponse.aiMessage().text());
                     String rejection = checkResponse(text, responseMaxBytes, maxCandidates);
                     if (rejection == null) {
                         long durationMs = System.currentTimeMillis() - startedAtMillis;
                         recordObservability(selected, durationMs, startedAtMillis, safeQuery,
-                                null, lastResponse.tokenUsage(), text);
+                                null, lastResponse.tokenUsage(), text,
+                                systemPrompt, userPayload, thinkingOf(lastResponse), providerLongTermWritten);
                         return new Ok(text, selected.route(), resolverPromptVersion);
                     }
                     lastKind = ErrorKind.BAD_JSON;
@@ -163,6 +180,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                     log.warn("Finance method resolver attempt {}/{} rejected response: {}", attempt, maxAttempts, rejection);
                 } catch (Exception e) {
                     ModelSendBlocks.rethrowIfBlocked(e);
+                    ModelCallTraceHooks.clearProviderTraceWritten();
                     lastKind = isTimeout(e) ? ErrorKind.TIMEOUT : ErrorKind.CALL_FAILED;
                     lastError = nvl(e.getMessage());
                     log.warn("Finance method resolver attempt {}/{} failed: {}", attempt, maxAttempts, e.getMessage());
@@ -174,15 +192,18 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                     lastError.isBlank() ? "RESOLVER_ATTEMPTS_EXHAUSTED" : lastError,
                     lastResponse == null ? null : lastResponse.tokenUsage(),
                     lastResponse == null ? null
-                            : (lastResponse.aiMessage() == null ? null : lastResponse.aiMessage().text()));
+                            : (lastResponse.aiMessage() == null ? null : lastResponse.aiMessage().text()),
+                    systemPrompt, userPayload, thinkingOf(lastResponse), false);
             return new TechnicalError(lastKind, lastError);
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
             long durationMs = System.currentTimeMillis() - startedAtMillis;
             log.warn("Finance method resolver failed: {}", e.getMessage());
-            recordObservability(selected, durationMs, startedAtMillis, safeQuery, nvl(e.getMessage()), null, null);
+            recordObservability(selected, durationMs, startedAtMillis, safeQuery, nvl(e.getMessage()), null, null,
+                    systemPrompt, userPayload, null, false);
             return new TechnicalError(isTimeout(e) ? ErrorKind.TIMEOUT : ErrorKind.CALL_FAILED, nvl(e.getMessage()));
         } finally {
+            ModelCallTraceHooks.clearProviderTraceWritten();
             restoreContext(previousPhase, previousStage, previousSpec, previousReasoning,
                     previousProviderTraceId, previousRequestMeta, previousLastRecordedTraceId);
         }
@@ -353,10 +374,19 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                                      String query,
                                      String errorMessage,
                                      TokenUsage tokenUsage,
-                                     String responseText) {
+                                     String responseText,
+                                     PromptText systemPrompt,
+                                     String userPayload,
+                                     String thinkingContent,
+                                     boolean providerLongTermWritten) {
+        // 响应完成时间：用于长期留存的 occurred_at，不包含后续观测补记耗时。
+        OffsetDateTime occurredAt = OffsetDateTime.now();
         try {
             String runId = AgentContext.getRunId();
             if (runId == null || runId.isBlank()) {
+                if (errorMessage == null && traceDetailWriter != null) {
+                    log.warn("运行轨迹长期留存跳过 Finance 模型调用写入（runId 为空）: stage={}", STAGE);
+                }
                 return;
             }
             Map<String, Object> meta = buildRequestMeta(selected, query);
@@ -368,7 +398,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
             }
             Map<String, Object> requestSnapshot = new LinkedHashMap<>(meta);
             requestSnapshot.put("stage", STAGE);
-            observabilityService.recordLlmCall(
+            String traceId = observabilityService.recordLlmCall(
                     runId,
                     STAGE,
                     tokenUsage,
@@ -380,9 +410,85 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                     errorMessage,
                     requestSnapshot,
                     responseText);
+            // 仅成功补记分支写长期明细：providerTraceId 非空走 enrich；provider 入口已写时用标记跳过，避免重复。
+            if (errorMessage == null && !providerLongTermWritten) {
+                writeFallbackModelCallTrace(runId, traceId, occurredAt, systemPrompt, userPayload,
+                        responseText, thinkingContent);
+            }
         } catch (Exception e) {
             log.warn("Finance method resolver observability failed: {}", e.getMessage());
         }
+    }
+
+    /**
+     * Finance 补记分支的成功调用写入长期明细。
+     *
+     * <p>补记时拿不到真实 HTTP 请求与响应，{@code RAW_HTTP} 传 null（不伪造）并记录降级日志与计数；
+     * traceId 使用 {@code recordLlmCall} 返回的 traceId；任何异常都不影响原返回结果。</p>
+     */
+    private void writeFallbackModelCallTrace(String runId,
+                                             String traceId,
+                                             OffsetDateTime occurredAt,
+                                             PromptText systemPrompt,
+                                             String userPayload,
+                                             String responseText,
+                                             String thinkingContent) {
+        AgentRunTraceDetailWriter writer = traceDetailWriter;
+        if (writer == null) {
+            return;
+        }
+        if (traceId == null || traceId.isBlank()) {
+            log.warn("运行轨迹长期留存跳过 Finance 补记写入（traceId 为空）: runId={}", runId);
+            return;
+        }
+        try {
+            long degraded = rawHttpDegradedCount.incrementAndGet();
+            log.warn("Finance 方法解析补记缺少原始请求响应，RAW_HTTP 降级为缺失: runId={} traceId={} degradedCount={}",
+                    runId, traceId, degraded);
+            String promptContent = buildResolverPromptContent(systemPrompt, userPayload);
+            String reasoning = thinkingContent != null && thinkingContent.isBlank() ? null : thinkingContent;
+            writer.writeModelCall(runId, traceId, occurredAt, promptContent, reasoning,
+                    responseText, null);
+        } catch (Throwable t) {
+            log.warn("运行轨迹长期留存 Finance 补记写入异常（已忽略）: runId={} traceId={} error={}",
+                    runId, traceId, t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 构造补记分支可得的完整输入消息 JSON（system 渲染后的提示词 + user 请求负载）。
+     */
+    private String buildResolverPromptContent(PromptText systemPrompt, String userPayload) {
+        try {
+            List<Map<String, Object>> promptMessages = new ArrayList<>();
+            if (systemPrompt != null) {
+                Map<String, Object> systemMessage = new LinkedHashMap<>();
+                systemMessage.put("role", "system");
+                systemMessage.put("content", systemPrompt.text());
+                promptMessages.add(systemMessage);
+            }
+            Map<String, Object> userMessage = new LinkedHashMap<>();
+            userMessage.put("role", "user");
+            userMessage.put("content", userPayload == null ? "" : userPayload);
+            promptMessages.add(userMessage);
+            Map<String, Object> root = new LinkedHashMap<>();
+            root.put("messages", promptMessages);
+            return objectMapper.writeValueAsString(root);
+        } catch (Exception e) {
+            log.warn("Finance 方法解析补记提示词序列化失败，本次留存的 PROMPT 缺失: {}", e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private String thinkingOf(ChatResponse response) {
+        if (response == null || response.aiMessage() == null) {
+            return null;
+        }
+        return response.aiMessage().thinking();
+    }
+
+    long rawHttpDegradedCount() {
+        return rawHttpDegradedCount.get();
     }
 
     private Map<String, Object> buildRequestMeta(SelectionAndModel selected, String query) {

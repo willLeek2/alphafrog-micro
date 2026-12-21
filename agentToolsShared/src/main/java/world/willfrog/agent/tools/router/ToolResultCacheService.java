@@ -1,5 +1,6 @@
 package world.willfrog.agent.tools.router;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import io.micrometer.core.instrument.Counter;
@@ -114,9 +115,14 @@ public class ToolResultCacheService {
                     cacheHitCounter.increment();
                     cacheLookupTimer.record(durationMs, TimeUnit.MILLISECONDS);
                     String result = cached.getResult();
-                    if (cached.isCompactionApplied() && cached.getRawLocator() != null) {
+                    // 曾被压缩的缓存条目，拿到的是压缩信封而不是完整原文：
+                    // 记录压缩标记与 rawRef，供 ToolRouter 交给写入线程按 rawRef 读取原文。
+                    boolean compactionApplied = cached.isCompactionApplied();
+                    String rawRef = null;
+                    if (compactionApplied && cached.getRawLocator() != null) {
                         try {
                             result = toolOutputCompactionService.rebindForCacheHit(result, cached.getRawLocator());
+                            rawRef = extractRawRef(result);
                         } catch (IllegalArgumentException e) {
                             redisTemplate.delete(key);
                             log.info("Tool cache rawRef no longer owned by current run, invalidating cache, key={}", key);
@@ -126,6 +132,8 @@ public class ToolResultCacheService {
                     if (result != null) {
                         return CachedToolCallResult.builder().result(result)
                                 .observabilityResult(result)
+                                .observabilityCompressed(compactionApplied)
+                                .observabilityRawRef(rawRef)
                                 .durationMs(durationMs).success(true).cacheMeta(meta).build();
                     }
                 }
@@ -530,6 +538,28 @@ public class ToolResultCacheService {
         }
     }
 
+    /**
+     * 从压缩信封 {@code data.rawRef} 中取出 rawRef；解析失败或为空时返回 null，
+     * 由长期写入服务按降级规则保存压缩信封并计数。
+     */
+    private String extractRawRef(String envelope) {
+        if (blank(envelope)) {
+            return null;
+        }
+        try {
+            JsonNode root = objectMapper.readTree(envelope);
+            JsonNode rawRef = root == null ? null : root.path("data").path("rawRef");
+            if (rawRef != null && rawRef.isTextual()) {
+                String value = rawRef.asText("");
+                return value.isBlank() ? null : value;
+            }
+        } catch (Exception e) {
+            // 信封不是合法 JSON 时按没有 rawRef 处理，不改变缓存命中结果。
+            return null;
+        }
+        return null;
+    }
+
     private boolean isStructuredToolResult(String result) {
         if (blank(result)) {
             return false;
@@ -670,5 +700,12 @@ public class ToolResultCacheService {
         private long durationMs;
         private boolean success;
         private CacheMeta cacheMeta;
+        /**
+         * 缓存命中且条目曾被压缩：observabilityResult 是压缩信封，完整原文需按 rawRef 在后台读取，
+         * 不能由 ToolRouter 调用线程直接读取。
+         */
+        private boolean observabilityCompressed;
+        /** 压缩信封中的 rawRef；信封解析失败或缺失时为 null，由写入服务降级保存信封。 */
+        private String observabilityRawRef;
     }
 }

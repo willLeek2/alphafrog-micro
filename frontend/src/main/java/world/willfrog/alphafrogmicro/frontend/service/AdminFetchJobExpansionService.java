@@ -1,55 +1,48 @@
 package world.willfrog.alphafrogmicro.frontend.service;
 
 import com.alibaba.fastjson2.JSONObject;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.dubbo.config.annotation.DubboReference;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
-import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskDao;
-import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTask;
-import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradeCalendarFetchByDateRangeRequest;
-import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradeCalendarFetchService;
-import world.willfrog.alphafrogmicro.frontend.config.TaskProducerRabbitConfig;
 import world.willfrog.alphafrogmicro.common.fetchcatalog.FetchCatalogConfigLoader;
 import world.willfrog.alphafrogmicro.common.fetchcatalog.TaskSetVariantConfig;
 import world.willfrog.alphafrogmicro.common.fetchcatalog.TaskVariantConfig;
+import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig;
 
-import jakarta.annotation.PostConstruct;
 import java.time.LocalDate;
-import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.*;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
-import java.util.concurrent.Semaphore;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * Admin Fetch Job 任务展开与异步派发服务。
- * 负责把前端提交的 tasks / task_sets / fetch_info 展开成扁平的 LeafTask，
- * 并在创建 Job 后通过 RabbitMQ 异步派发。
+ * Admin Fetch Job 任务展开服务（只负责把 tasks / task_sets / fetch_info 展开成扁平的 LeafTask，
+ * 并做统一参数解析与校验；不再负责派发）。
+ *
+ * <p>v1.7 起：
+ * <ul>
+ *   <li>所有参数解析/校验走 {@link FetchParamDefinitionService}（固定值、默认值、必填、类型、范围、枚举、
+ *       互斥、依赖）；错误收集为 {@link FetchParamValidationError} 列表，一次性报告多条；</li>
+ *   <li>派发完全交给 {@link FetchControlService#dispatchJobAsync}，本类不再依赖 RabbitMQ、Dubbo、
+ *       旧限速器（rateLimitingService）和任务 DAO；</li>
+ *   <li>叶子任务数量上限读取热配置 {@code max_leaf_tasks}（默认 5000），展开过程中早期中止防 OOM。</li>
+ * </ul>
+ * </p>
  */
 @Service
 @Slf4j
 @RequiredArgsConstructor
 public class AdminFetchJobExpansionService {
 
-    private final AdminFetchTaskDao adminFetchTaskDao;
-    private final AdminFetchJobCounterService counterService;
-    private final RabbitTemplate rabbitTemplate;
-    private final FetchTaskStatusService fetchTaskStatusService;
-    private final RateLimitingService rateLimitingService;
-    private final Executor fetchJobDispatchExecutor;
-    private final FetchCatalogConfigLoader catalogLoader;
-    private final TaskProducerRabbitConfig taskProducerRabbitConfig;
-
-    @DubboReference
-    private DomesticTradeCalendarFetchService domesticTradeCalendarFetchService;
-
     private static final int DEFAULT_LIMIT = 5000;
-    /** 单次展开的叶子任务数量上限，防止内存溢出 */
-    static final int MAX_EXPAND_LEAF_TASKS = 5000;
+    private static final int MAX_PARAM_ERRORS = 200;
+
+    private final FetchCatalogConfigLoader catalogLoader;
+    private final FetchParamDefinitionService paramDefinitionService;
+    private final AdminFetchConfig adminFetchConfig;
 
     @PostConstruct
     public void init() {
@@ -65,41 +58,61 @@ public class AdminFetchJobExpansionService {
 
     // ==================== 展开逻辑 ====================
 
+    /**
+     * 展开并校验：任何参数校验错误都会抛出 {@link FetchParamValidationException}（携带全部错误）。
+     */
     public List<LeafTask> expandJobBody(Map<String, Object> body, String mode) {
-        List<LeafTask> leafTasks = new ArrayList<>();
+        List<FetchParamValidationError> errors = new ArrayList<>();
+        List<LeafTask> leafTasks = expandJobBodyCollectingErrors(body, mode, errors);
+        if (!errors.isEmpty()) {
+            throw new FetchParamValidationException(errors);
+        }
+        return leafTasks;
+    }
 
+    /**
+     * 展开并收集错误（预览用）：参数类错误追加到 errors 列表，不抛异常；
+     * 结构性错误（task_name 缺失、task_sets 配置非法等）仍抛 IllegalArgumentException。
+     */
+    public List<LeafTask> expandJobBodyCollectingErrors(Map<String, Object> body, String mode,
+                                                                    List<FetchParamValidationError> errors) {
+        List<LeafTask> leafTasks = new ArrayList<>();
+        if (body == null) {
+            return leafTasks;
+        }
         if ("tasks".equals(mode) || "all".equals(mode)) {
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> tasks = (List<Map<String, Object>>) body.get("tasks");
             if (tasks != null && !tasks.isEmpty()) {
-                leafTasks.addAll(expandRawTasks(tasks, "TASK"));
+                leafTasks.addAll(expandRawTasks(tasks, "TASK", errors));
             }
         }
-
         if ("task_sets".equals(mode) || "all".equals(mode)) {
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> taskSets = (List<Map<String, Object>>) body.get("task_sets");
             if (taskSets != null && !taskSets.isEmpty()) {
-                leafTasks.addAll(expandTaskSets(taskSets));
+                leafTasks.addAll(expandTaskSets(taskSets, errors));
             }
         }
-
         if ("fetch_info".equals(mode) || "all".equals(mode)) {
             @SuppressWarnings("unchecked")
             Map<String, Object> fetchInfo = (Map<String, Object>) body.get("fetch_info");
             if (fetchInfo != null && !fetchInfo.isEmpty()) {
-                leafTasks.addAll(expandFetchInfo(fetchInfo));
+                leafTasks.addAll(expandFetchInfo(fetchInfo, errors));
             }
         }
-
         return leafTasks;
     }
 
-    private List<LeafTask> expandRawTasks(List<Map<String, Object>> tasks, String sourceKind) {
+    private List<LeafTask> expandRawTasks(List<Map<String, Object>> tasks, String sourceKind,
+                                          List<FetchParamValidationError> errors) {
         List<LeafTask> result = new ArrayList<>();
         for (int i = 0; i < tasks.size(); i++) {
             Map<String, Object> raw = tasks.get(i);
-            LeafTask leaf = normalizeSingleTask(raw, i);
+            LeafTask leaf = normalizeSingleTask(raw, i, errors);
+            if (leaf == null) {
+                continue;
+            }
             leaf.sourceKind = sourceKind;
             leaf.sourceIndex = i;
             leaf.sourceScope = "tasks[" + i + "]";
@@ -111,10 +124,11 @@ public class AdminFetchJobExpansionService {
         return result;
     }
 
-    private List<LeafTask> expandTaskSets(List<Map<String, Object>> taskSets) {
+    private List<LeafTask> expandTaskSets(List<Map<String, Object>> taskSets,
+                                          List<FetchParamValidationError> errors) {
         List<LeafTask> result = new ArrayList<>();
         for (int i = 0; i < taskSets.size(); i++) {
-            List<LeafTask> leaves = expandSingleTaskSet(taskSets.get(i), i);
+            List<LeafTask> leaves = expandSingleTaskSet(taskSets.get(i), i, errors);
             for (LeafTask leaf : leaves) {
                 leaf.sourceScope = "task_sets[" + i + "]";
             }
@@ -125,11 +139,15 @@ public class AdminFetchJobExpansionService {
 
     /**
      * 核心展开逻辑：基于 JSON 配置的 expandStrategy 做通用展开。
+     * 先对任务组配置做统一定义校验/默认值合并（{@link FetchParamDefinitionService#applyTaskSetDefaults}），
+     * 展开后的每个叶子参数再按输出任务变体做一次解析校验。
      */
-    private List<LeafTask> expandSingleTaskSet(Map<String, Object> rawTask, int index) {
+    private List<LeafTask> expandSingleTaskSet(Map<String, Object> rawTask, int index,
+                                               List<FetchParamValidationError> errors) {
+        String scope = "task_sets[" + index + "]";
         String taskName = getTaskName(rawTask);
         if (taskName == null || taskName.isBlank()) {
-            throw new IllegalArgumentException("task_sets[" + index + "] 缺少 task_name");
+            throw new IllegalArgumentException(scope + " 缺少 task_name");
         }
 
         int taskSetSubType = getIntValue(rawTask.get("task_set_sub_type"), 1);
@@ -140,15 +158,23 @@ public class AdminFetchJobExpansionService {
 
         TaskSetVariantConfig config = catalogLoader.findTaskSetVariant(taskName, taskSetSubType);
         if (config == null) {
-            throw new IllegalArgumentException("task_sets[" + index + "] 不支持的任务类型或 task_set_sub_type: " + taskName + "/" + taskSetSubType);
+            addError(errors, new FetchParamValidationError(
+                    scope + ".task_name",
+                    FetchParamDefinitionService.CODE_UNKNOWN_TASK,
+                    "未知的任务类型: " + taskName + " (taskSetSubType=" + taskSetSubType + ")"), MAX_PARAM_ERRORS);
+            return List.of();
         }
 
         String expandStrategy = config.getExpandStrategy();
         int outputTaskSubType = config.getOutputTaskVariantSubType();
 
+        // 统一定义校验 + 固定值/默认值合并（返回副本 working，不修改入参）
+        Map<String, Object> working = paramDefinitionService.applyTaskSetDefaults(
+                config, taskName, rawTask, scope, errors, MAX_PARAM_ERRORS);
+
         Map<String, Object> baseParams = new LinkedHashMap<>();
         @SuppressWarnings("unchecked")
-        Map<String, Object> taskParams = (Map<String, Object>) rawTask.get("task_params");
+        Map<String, Object> taskParams = (Map<String, Object>) working.get("task_params");
         if (taskParams != null) {
             baseParams.putAll(taskParams);
         }
@@ -156,7 +182,7 @@ public class AdminFetchJobExpansionService {
                 "task_set_sub_type", "task_params", "trade_dates", "date_range",
                 "task_set_mode", "expand_mode", "offset_range", "offset_start", "offset_end", "offset_step",
                 "execution_options");
-        for (Map.Entry<String, Object> entry : rawTask.entrySet()) {
+        for (Map.Entry<String, Object> entry : working.entrySet()) {
             if (skipKeys.contains(entry.getKey())) continue;
             if (!baseParams.containsKey(entry.getKey())) {
                 baseParams.put(entry.getKey(), entry.getValue());
@@ -166,7 +192,7 @@ public class AdminFetchJobExpansionService {
         // 处理双层分页参数：如果 JSON 配置了 api_offset_start/end/step，从 offset_range 或顶层读取
         if (config.hasFlag("secondary_paging")) {
             @SuppressWarnings("unchecked")
-            Map<String, Object> offsetRange = rawTask.get("offset_range") == null ? null : (Map<String, Object>) rawTask.get("offset_range");
+            Map<String, Object> offsetRange = working.get("offset_range") == null ? null : (Map<String, Object>) working.get("offset_range");
             int apiStart = 0, apiEnd = 0, apiStep = 0;
             if (offsetRange != null) {
                 Object startObj = offsetRange.get("start");
@@ -184,12 +210,13 @@ public class AdminFetchJobExpansionService {
             if (!baseParams.containsKey("api_offset_step")) baseParams.put("api_offset_step", apiStep);
         }
 
+        int maxLeafTasks = maxLeafTasks();
         List<Map<String, Object>> expandedParamsList = new ArrayList<>();
 
         switch (expandStrategy) {
             case "trade_dates" -> {
                 @SuppressWarnings("unchecked")
-                Map<String, Object> tradeDates = (Map<String, Object>) rawTask.get("trade_dates");
+                Map<String, Object> tradeDates = (Map<String, Object>) working.get("trade_dates");
                 List<LocalDate> dates = expandTradeDates(tradeDates, index);
                 for (LocalDate d : dates) {
                     Map<String, Object> p = new LinkedHashMap<>(baseParams);
@@ -202,7 +229,7 @@ public class AdminFetchJobExpansionService {
                 }
             }
             case "offsets" -> {
-                List<Integer> offsets = expandOffsets(rawTask, index);
+                List<Integer> offsets = expandOffsets(working, index);
                 for (int off : offsets) {
                     Map<String, Object> p = new LinkedHashMap<>(baseParams);
                     p.put("offset", off);
@@ -211,16 +238,16 @@ public class AdminFetchJobExpansionService {
             }
             case "date_range_with_offsets" -> {
                 @SuppressWarnings("unchecked")
-                Map<String, Object> dateRange = (Map<String, Object>) rawTask.get("date_range");
+                Map<String, Object> dateRange = (Map<String, Object>) working.get("date_range");
                 if (dateRange == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_offsets 模式需要 date_range 配置");
+                    throw new IllegalArgumentException(scope + " date_range_with_offsets 模式需要 date_range 配置");
                 }
                 Object startDateRaw = dateRange.get("start_date");
                 Object endDateRaw = dateRange.get("end_date");
                 if (startDateRaw == null || endDateRaw == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_offsets 模式需要 start_date 和 end_date");
+                    throw new IllegalArgumentException(scope + " date_range_with_offsets 模式需要 start_date 和 end_date");
                 }
-                List<Integer> offsets = expandOffsets(rawTask, index);
+                List<Integer> offsets = expandOffsets(working, index);
                 for (int off : offsets) {
                     Map<String, Object> p = new LinkedHashMap<>(baseParams);
                     p.put("start_date", String.valueOf(startDateRaw));
@@ -234,16 +261,16 @@ public class AdminFetchJobExpansionService {
             }
             case "trade_dates_with_offsets" -> {
                 @SuppressWarnings("unchecked")
-                Map<String, Object> tradeDates = (Map<String, Object>) rawTask.get("trade_dates");
+                Map<String, Object> tradeDates = (Map<String, Object>) working.get("trade_dates");
                 if (tradeDates == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] trade_dates_with_offsets 模式需要 trade_dates 配置");
+                    throw new IllegalArgumentException(scope + " trade_dates_with_offsets 模式需要 trade_dates 配置");
                 }
                 List<LocalDate> dates = expandTradeDates(tradeDates, index);
-                List<Integer> offsets = expandOffsets(rawTask, index);
+                List<Integer> offsets = expandOffsets(working, index);
                 // 笛卡尔积预估检查
                 long estimated = (long) dates.size() * offsets.size();
-                if (estimated > MAX_EXPAND_LEAF_TASKS) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] 笛卡尔积预估任务数 " + estimated + " 超过上限 " + MAX_EXPAND_LEAF_TASKS);
+                if (estimated > maxLeafTasks) {
+                    throw new IllegalArgumentException(scope + " 笛卡尔积预估任务数 " + estimated + " 超过上限 " + maxLeafTasks);
                 }
                 for (LocalDate d : dates) {
                     for (int off : offsets) {
@@ -271,7 +298,7 @@ public class AdminFetchJobExpansionService {
             case "trade_dates_with_index_batches" -> {
                 // trade_dates_with_index_batches: 交易日 x 本地指数批次笛卡尔积展开
                 @SuppressWarnings("unchecked")
-                Map<String, Object> tradeDates = (Map<String, Object>) rawTask.get("trade_dates");
+                Map<String, Object> tradeDates = (Map<String, Object>) working.get("trade_dates");
                 List<LocalDate> dates = expandTradeDates(tradeDates, index);
                 int baseOffset = getIntValue(baseParams.get("index_offset"), getIntValue(baseParams.get("offset"), 0));
                 int batchSize = readIndexBatchSize(baseParams);
@@ -291,14 +318,14 @@ public class AdminFetchJobExpansionService {
             case "date_range_with_index_batches" -> {
                 // date_range_with_index_batches: 固定日期范围 x 本地指数批次笛卡尔积展开
                 @SuppressWarnings("unchecked")
-                Map<String, Object> dateRange = (Map<String, Object>) rawTask.get("date_range");
+                Map<String, Object> dateRange = (Map<String, Object>) working.get("date_range");
                 if (dateRange == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_index_batches 模式需要 date_range 配置");
+                    throw new IllegalArgumentException(scope + " date_range_with_index_batches 模式需要 date_range 配置");
                 }
                 Object startDateRaw = dateRange.get("start_date");
                 Object endDateRaw = dateRange.get("end_date");
                 if (startDateRaw == null || endDateRaw == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_index_batches 模式需要 start_date 和 end_date");
+                    throw new IllegalArgumentException(scope + " date_range_with_index_batches 模式需要 start_date 和 end_date");
                 }
                 int baseOffset = getIntValue(baseParams.get("index_offset"), getIntValue(baseParams.get("offset"), 0));
                 int batchSize = readIndexBatchSize(baseParams);
@@ -331,14 +358,14 @@ public class AdminFetchJobExpansionService {
             case "date_range_with_fund_batches" -> {
                 // date_range_with_fund_batches: 固定日期范围 x 本地场外基金批次笛卡尔积展开
                 @SuppressWarnings("unchecked")
-                Map<String, Object> dateRange = (Map<String, Object>) rawTask.get("date_range");
+                Map<String, Object> dateRange = (Map<String, Object>) working.get("date_range");
                 if (dateRange == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_fund_batches 模式需要 date_range 配置");
+                    throw new IllegalArgumentException(scope + " date_range_with_fund_batches 模式需要 date_range 配置");
                 }
                 Object startDateRaw = dateRange.get("start_date");
                 Object endDateRaw = dateRange.get("end_date");
                 if (startDateRaw == null || endDateRaw == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_fund_batches 模式需要 start_date 和 end_date");
+                    throw new IllegalArgumentException(scope + " date_range_with_fund_batches 模式需要 start_date 和 end_date");
                 }
                 int baseOffset = getIntValue(baseParams.get("fund_offset"), 0);
                 int batchSize = readFundBatchSize(baseParams);
@@ -374,14 +401,14 @@ public class AdminFetchJobExpansionService {
             case "date_range_with_etf_batches" -> {
                 // date_range_with_etf_batches: 固定日期范围 x 本地 ETF 批次笛卡尔积展开
                 @SuppressWarnings("unchecked")
-                Map<String, Object> dateRange = (Map<String, Object>) rawTask.get("date_range");
+                Map<String, Object> dateRange = (Map<String, Object>) working.get("date_range");
                 if (dateRange == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_etf_batches 模式需要 date_range 配置");
+                    throw new IllegalArgumentException(scope + " date_range_with_etf_batches 模式需要 date_range 配置");
                 }
                 Object startDateRaw = dateRange.get("start_date");
                 Object endDateRaw = dateRange.get("end_date");
                 if (startDateRaw == null || endDateRaw == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_etf_batches 模式需要 start_date 和 end_date");
+                    throw new IllegalArgumentException(scope + " date_range_with_etf_batches 模式需要 start_date 和 end_date");
                 }
                 int baseOffset = getIntValue(baseParams.get("etf_offset"), 0);
                 int batchSize = readEtfBatchSize(baseParams);
@@ -400,14 +427,14 @@ public class AdminFetchJobExpansionService {
             case "date_range_with_api_offsets" -> {
                 // date_range_with_api_offsets: 固定日期范围 + 按 TuShare offset/limit 直接分页展开
                 @SuppressWarnings("unchecked")
-                Map<String, Object> dateRange = (Map<String, Object>) rawTask.get("date_range");
+                Map<String, Object> dateRange = (Map<String, Object>) working.get("date_range");
                 if (dateRange == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_api_offsets 模式需要 date_range 配置");
+                    throw new IllegalArgumentException(scope + " date_range_with_api_offsets 模式需要 date_range 配置");
                 }
                 Object startDateRaw = dateRange.get("start_date");
                 Object endDateRaw = dateRange.get("end_date");
                 if (startDateRaw == null || endDateRaw == null) {
-                    throw new IllegalArgumentException("task_sets[" + index + "] date_range_with_api_offsets 模式需要 start_date 和 end_date");
+                    throw new IllegalArgumentException(scope + " date_range_with_api_offsets 模式需要 start_date 和 end_date");
                 }
                 int baseOffset = getIntValue(baseParams.get("offset"), 0);
                 int step = getIntValue(baseParams.get("limit"), 2000);
@@ -426,32 +453,44 @@ public class AdminFetchJobExpansionService {
             default -> throw new IllegalArgumentException("不支持的 expandStrategy: " + expandStrategy);
         }
 
-        // 早期中止：如果展开结果超出上限，立即抛出异常避免 OOM
-        if (expandedParamsList.size() > MAX_EXPAND_LEAF_TASKS) {
+        // 早期中止：如果展开结果超出上限，立即抛出异常避免 OOM（上限来自热配置 max_leaf_tasks）
+        if (expandedParamsList.size() > maxLeafTasks) {
             throw new IllegalArgumentException(
-                    "task_sets[" + index + "] 展开后任务数 " + expandedParamsList.size()
-                            + " 超过上限 " + MAX_EXPAND_LEAF_TASKS);
+                    scope + " 展开后任务数 " + expandedParamsList.size()
+                            + " 超过上限 " + maxLeafTasks);
+        }
+
+        // 叶子参数按输出任务变体做统一解析与校验（固定值/默认值/类型/范围/枚举/互斥/依赖）
+        TaskVariantConfig outputVariantConfig = catalogLoader.findTaskVariant(taskName, outputTaskSubType);
+        if (outputVariantConfig == null) {
+            addError(errors, new FetchParamValidationError(
+                    scope + ".task_name",
+                    FetchParamDefinitionService.CODE_UNKNOWN_TASK,
+                    "未知的输出任务类型: " + taskName + " (subType=" + outputTaskSubType + ")"), MAX_PARAM_ERRORS);
         }
 
         List<LeafTask> result = new ArrayList<>();
         for (int i = 0; i < expandedParamsList.size(); i++) {
             Map<String, Object> p = expandedParamsList.get(i);
+            Map<String, Object> resolved = paramDefinitionService.resolveTaskVariantWithConfig(
+                    taskName, outputTaskSubType, outputVariantConfig, p, scope, errors, MAX_PARAM_ERRORS);
             LeafTask leaf = new LeafTask();
             leaf.taskName = taskName;
             leaf.taskSubType = outputTaskSubType;
-            leaf.taskParams = p;
+            leaf.taskParams = resolved;
             leaf.sourceKind = "TASK_SET";
             leaf.sourceIndex = index;
             leaf.taskSetMode = expandStrategy;
-            leaf.paramsSummary = buildParamsSummary(taskName, p);
+            leaf.paramsSummary = buildParamsSummary(taskName, resolved);
             leaf.inputParams = JSONObject.toJSONString(rawTask);
-            leaf.dispatchPayload = buildDispatchPayload(leaf.taskUuid, taskName, outputTaskSubType, p);
+            leaf.dispatchPayload = buildDispatchPayload(leaf.taskUuid, taskName, outputTaskSubType, resolved);
             result.add(leaf);
         }
         return result;
     }
 
-    private List<LeafTask> expandFetchInfo(Map<String, Object> fetchInfoCfg) {
+    private List<LeafTask> expandFetchInfo(Map<String, Object> fetchInfoCfg,
+                                           List<FetchParamValidationError> errors) {
         List<LeafTask> result = new ArrayList<>();
         int idx = 0;
         for (Map.Entry<String, Object> entry : fetchInfoCfg.entrySet()) {
@@ -476,29 +515,46 @@ public class AdminFetchJobExpansionService {
                 params.put("market", String.valueOf(market));
             }
 
+            String taskName = INFO_TASK_NAME.get(infoType);
+            String scope = "fetch_info." + infoType;
+            TaskVariantConfig config = catalogLoader.findTaskVariant(taskName, 1);
+            if (config == null) {
+                addError(errors, new FetchParamValidationError(
+                        scope + ".task_name",
+                        FetchParamDefinitionService.CODE_UNKNOWN_TASK,
+                        "未知的任务类型: " + taskName + " (subType=1)"), MAX_PARAM_ERRORS);
+                continue;
+            }
+            Map<String, Object> resolved = paramDefinitionService.resolveTaskVariantWithConfig(
+                    taskName, 1, config, params, scope, errors, MAX_PARAM_ERRORS);
+
             LeafTask leaf = new LeafTask();
-            leaf.taskName = INFO_TASK_NAME.get(infoType);
+            leaf.taskName = taskName;
             leaf.taskSubType = 1;
-            leaf.taskParams = params;
+            leaf.taskParams = resolved;
             leaf.sourceKind = "FETCH_INFO";
             leaf.sourceIndex = idx++;
-            leaf.sourceScope = "fetch_info." + infoType;
-            leaf.paramsSummary = buildParamsSummary(leaf.taskName, params);
+            leaf.sourceScope = scope;
+            leaf.paramsSummary = buildParamsSummary(leaf.taskName, resolved);
             leaf.inputParams = JSONObject.toJSONString(settings);
-            leaf.dispatchPayload = buildDispatchPayload(leaf.taskUuid, leaf.taskName, leaf.taskSubType, params);
+            leaf.dispatchPayload = buildDispatchPayload(leaf.taskUuid, leaf.taskName, leaf.taskSubType, resolved);
             result.add(leaf);
         }
         return result;
     }
 
-    private LeafTask normalizeSingleTask(Map<String, Object> raw, int index) {
+    private LeafTask normalizeSingleTask(Map<String, Object> raw, int index,
+                                         List<FetchParamValidationError> errors) {
+        String scope = "tasks[" + index + "]";
         String taskName = getTaskName(raw);
         if (taskName == null || taskName.isBlank()) {
-            throw new IllegalArgumentException("tasks[" + index + "] 缺少 task_name");
+            throw new IllegalArgumentException(scope + " 缺少 task_name");
         }
         int taskSubType = getIntValue(raw.get("task_sub_type"), 1);
         @SuppressWarnings("unchecked")
-        Map<String, Object> taskParams = raw.get("task_params") == null ? new LinkedHashMap<>() : new LinkedHashMap<>((Map<String, Object>) raw.get("task_params"));
+        Map<String, Object> taskParams = raw.get("task_params") == null
+                ? new LinkedHashMap<>()
+                : new LinkedHashMap<>((Map<String, Object>) raw.get("task_params"));
 
         Set<String> skipKeys = Set.of("task_name", "task_type", "task_sub_type", "task_subtype", "taskSubType", "task_params", "execution_options");
         for (Map.Entry<String, Object> entry : raw.entrySet()) {
@@ -510,27 +566,19 @@ public class AdminFetchJobExpansionService {
 
         TaskVariantConfig config = catalogLoader.findTaskVariant(taskName, taskSubType);
         if (config == null) {
-            throw new IllegalArgumentException("tasks[" + index + "] 未知的任务类型或子类型: " + taskName + "/" + taskSubType);
+            addError(errors, new FetchParamValidationError(
+                    scope + ".task_name",
+                    FetchParamDefinitionService.CODE_UNKNOWN_TASK,
+                    "未知的任务类型: " + taskName + " (subType=" + taskSubType + ")"), MAX_PARAM_ERRORS);
+            // 未知任务仍保留原参数继续（后续无任务变体可校验）
         }
-        if (config.hasFlag("empty_params_allowed")) {
-            // 允许空参数
-        } else if (taskParams.isEmpty()) {
-            throw new IllegalArgumentException("tasks[" + index + "] task_params 不能为空");
-        }
-
-        // 校验必填参数
-        if (config.getRequiredParams() != null) {
-            for (String req : config.getRequiredParams()) {
-                if (isEmptyValue(taskParams.get(req))) {
-                    throw new IllegalArgumentException("tasks[" + index + "] 缺少必填参数: " + req);
-                }
-            }
-        }
+        Map<String, Object> resolved = paramDefinitionService.resolveTaskVariantWithConfig(
+                taskName, taskSubType, config, taskParams, scope, errors, MAX_PARAM_ERRORS);
 
         LeafTask leaf = new LeafTask();
         leaf.taskName = taskName;
         leaf.taskSubType = taskSubType;
-        leaf.taskParams = taskParams;
+        leaf.taskParams = resolved;
         return leaf;
     }
 
@@ -670,6 +718,7 @@ public class AdminFetchJobExpansionService {
         payload.put("task_name", taskName);
         payload.put("task_sub_type", taskSubType);
         payload.put("task_params", new JSONObject(taskParams));
+        payload.put("resolved_params", new JSONObject(taskParams));
         if (taskUuid != null) {
             payload.put("task_uuid", taskUuid);
         }
@@ -745,175 +794,25 @@ public class AdminFetchJobExpansionService {
         return value == null ? null : value.toString().trim();
     }
 
-    private boolean isEmptyValue(Object value) {
-        if (value == null) return true;
-        if (value instanceof String s) return s.isBlank();
-        return false;
-    }
-
-    // ==================== 异步派发 ====================
-
-    @Async("fetchJobDispatchExecutor")
-    public void dispatchJobAsync(String jobUuid, int workerThreads, int taskIntervalMs) {
-        int pageSize = 500;
-        int offset = 0;
-        Semaphore semaphore = new Semaphore(Math.max(1, workerThreads));
-
-        while (true) {
-            List<AdminFetchTask> pendingTasks = adminFetchTaskDao.listPendingByJobUuid(jobUuid, pageSize, offset);
-            if (pendingTasks.isEmpty()) {
-                break;
-            }
-            List<CompletableFuture<Void>> futures = new ArrayList<>();
-            for (AdminFetchTask task : pendingTasks) {
-                try {
-                    semaphore.acquire();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-                if (taskIntervalMs > 0) {
-                    try {
-                        Thread.sleep(taskIntervalMs);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        semaphore.release();
-                        break;
-                    }
-                }
-                futures.add(CompletableFuture.runAsync(() -> {
-                    try {
-                        LeafTask leaf = convertTaskToLeaf(task);
-                        dispatchLeafTask(leaf);
-                    } finally {
-                        semaphore.release();
-                    }
-                }, fetchJobDispatchExecutor));
-            }
-            if (!futures.isEmpty()) {
-                CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
-            }
-            offset += pageSize;
-        }
-    }
-
-    private LeafTask convertTaskToLeaf(AdminFetchTask task) {
-        LeafTask leaf = new LeafTask();
-        leaf.taskUuid = task.getTaskUuid();
-        leaf.taskName = task.getTaskName();
-        leaf.taskSubType = task.getTaskSubType();
-        leaf.sourceKind = task.getSourceKind();
-        leaf.sourceIndex = task.getSourceIndex();
-        leaf.taskSetMode = task.getTaskSetMode();
-        leaf.dispatchPayload = task.getDispatchPayload();
-        Map<String, Object> payloadMap = parseJsonToMap(task.getDispatchPayload());
-        Object tp = payloadMap.get("task_params");
-        if (tp instanceof Map<?, ?> m) {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> params = new LinkedHashMap<>((Map<String, Object>) m);
-            leaf.taskParams = params;
-        } else {
-            leaf.taskParams = new LinkedHashMap<>();
-        }
-        return leaf;
-    }
-
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> parseJsonToMap(String json) {
-        if (json == null || json.isBlank()) {
-            return new LinkedHashMap<>();
-        }
+    private int maxLeafTasks() {
         try {
-            Object obj = com.alibaba.fastjson2.JSON.parseObject(json);
-            if (obj instanceof Map) {
-                return (Map<String, Object>) obj;
-            }
+            int configured = adminFetchConfig.current().maxLeafTasks();
+            return configured > 0 ? configured : 5000;
         } catch (Exception e) {
-            log.warn("Failed to parse json to map: {}", json);
-        }
-        return new LinkedHashMap<>();
-    }
-
-    // ==================== 派发 ====================
-
-    private void dispatchLeafTask(LeafTask leaf) {
-        if ("trade_calendar".equals(leaf.taskName)) {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> params = leaf.taskParams;
-            long startDateTimestamp = 0;
-            long endDateTimestamp = 0;
-            String startDate = params.get("start_date") != null ? params.get("start_date").toString() : null;
-            String endDate = params.get("end_date") != null ? params.get("end_date").toString() : null;
-            if (startDate != null && !startDate.isBlank()) {
-                LocalDate d = parseDateValue(startDate);
-                if (d != null) {
-                    startDateTimestamp = d.atStartOfDay(java.time.ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli();
-                }
-            }
-            if (endDate != null && !endDate.isBlank()) {
-                LocalDate d = parseDateValue(endDate);
-                if (d != null) {
-                    endDateTimestamp = d.atStartOfDay(java.time.ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli();
-                }
-            }
-            int offset = getIntValue(params.get("offset"), 0);
-            int limit = getIntValue(params.get("limit"), DEFAULT_LIMIT);
-
-            DomesticTradeCalendarFetchByDateRangeRequest request =
-                    DomesticTradeCalendarFetchByDateRangeRequest.newBuilder()
-                            .setStartDate(startDateTimestamp)
-                            .setEndDate(endDateTimestamp)
-                            .setOffset(offset)
-                            .setLimit(limit)
-                            .build();
-
-            var future = domesticTradeCalendarFetchService.fetchDomesticTradeCalendarByDateRangeAsync(request);
-            adminFetchTaskDao.markRunning(leaf.taskUuid, OffsetDateTime.now());
-
-            future.whenComplete((response, ex) -> {
-                if (ex != null) {
-                    log.error("Admin fetch task failed taskUuid={} taskName=trade_calendar", leaf.taskUuid, ex);
-                    markTaskFailure(leaf.taskUuid, -1, ex.getMessage());
-                    return;
-                }
-                int fetched = response.getFetchedItemsCount();
-                if ("success".equalsIgnoreCase(response.getStatus())) {
-                    markTaskSuccess(leaf.taskUuid, fetched);
-                } else {
-                    markTaskFailure(leaf.taskUuid, fetched, response.getStatus());
-                }
-            });
-        } else {
-            if (!rateLimitingService.tryAcquire("task")) {
-                markTaskFailure(leaf.taskUuid, -1, "Too many task creation requests");
-                return;
-            }
-            fetchTaskStatusService.registerTask(leaf.taskUuid, leaf.taskName, leaf.taskSubType);
-            try {
-                rabbitTemplate.convertAndSend(
-                        TaskProducerRabbitConfig.FETCH_EXCHANGE,
-                        taskProducerRabbitConfig.fetchTaskRoutingKey(),
-                        leaf.dispatchPayload
-                );
-                adminFetchTaskDao.markRunning(leaf.taskUuid, OffsetDateTime.now());
-            } catch (Exception e) {
-                log.error("Failed to dispatch leaf task to rabbitmq taskUuid={}", leaf.taskUuid, e);
-                fetchTaskStatusService.markFailure(leaf.taskUuid, leaf.taskName, leaf.taskSubType, -1, e.getMessage());
-                markTaskFailure(leaf.taskUuid, -1, e.getMessage());
-            }
+            return 5000;
         }
     }
 
-    private void markTaskSuccess(String taskUuid, int fetchedItemsCount) {
-        OffsetDateTime now = OffsetDateTime.now();
-        adminFetchTaskDao.markSuccess(taskUuid, fetchedItemsCount, now, now);
-        counterService.refreshJobCountersByTaskUuid(taskUuid);
-    }
-
-    private void markTaskFailure(String taskUuid, int fetchedItemsCount, String message) {
-        OffsetDateTime now = OffsetDateTime.now();
-        adminFetchTaskDao.markFailure(taskUuid, fetchedItemsCount, message, now, now);
-        counterService.refreshJobCountersByTaskUuid(taskUuid);
+    private static void addError(List<FetchParamValidationError> errors, FetchParamValidationError error, int maxErrors) {
+        if (errors == null || error == null) {
+            return;
+        }
+        if (errors.size() >= maxErrors) {
+            return;
+        }
+        if (!errors.contains(error)) {
+            errors.add(error);
+        }
     }
 
     // ==================== 内部类 ====================

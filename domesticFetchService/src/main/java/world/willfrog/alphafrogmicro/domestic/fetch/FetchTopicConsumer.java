@@ -13,6 +13,7 @@ import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.stereotype.Service;
 import com.alibaba.ttl.threadpool.TtlExecutors;
 import org.springframework.beans.factory.annotation.Value;
+import world.willfrog.alphafrogmicro.common.lane.LaneQueueNames;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.DomesticFetchRabbitConfig;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagAnnouncementFetchJob;
@@ -22,10 +23,20 @@ import world.willfrog.alphafrogmicro.domestic.fetch.tiingo.TiingoFetchParams;
 import world.willfrog.alphafrogmicro.domestic.fetch.tiingo.TiingoUsMarketFetchJob;
 import world.willfrog.alphafrogmicro.domestic.idl.*;
 
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig;
+import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchSettings;
+import world.willfrog.alphafrogmicro.common.fetchcontrol.FetchErrorCategory;
 
 /**
  * RabbitMQ 抓取任务消费端。
@@ -50,14 +61,70 @@ public class FetchTopicConsumer {
     private final RabbitTemplate rabbitTemplate;
     private final FetchTaskParamResolver paramResolver;
     private final TushareRequestTraceService traceService;
+    private final FetchTaskLeaseManager leaseManager;
+    private final FetchAttemptHeartbeatDao attemptDao;
+    private final AdminFetchConfig adminFetchConfig;
 
     @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
     private String trafficScopeId;
 
     // 异步任务执行线程池
     private ExecutorService taskExecutor;
-    // 跟踪正在执行的任务，便于任务完成后清理
+    // 跟踪正在执行的任务（taskUuid -> 可中断的 Future；finally 用 remove(taskUuid, future) 防覆盖）
     private final ConcurrentHashMap<String, Future<?>> runningTasks = new ConcurrentHashMap<>();
+    // 维护调度（续租约、心跳写回、取消标志轮询、运行时长看护）按 runKey 索引的运行态
+    private final ConcurrentHashMap<String, RunningTask> runningRunStates = new ConcurrentHashMap<>();
+    private final AtomicLong runSequence = new AtomicLong();
+
+    // 共享的租约/心跳/取消维护调度线程
+    private ScheduledExecutorService maintenanceScheduler;
+
+    /** 支持的任务名称 -> 允许的子类型；空集合表示不限子类型。 */
+    private static final Map<String, Set<Integer>> SUPPORTED_TASK_SUBTYPES = new HashMap<>();
+
+    static {
+        SUPPORTED_TASK_SUBTYPES.put("index_info", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("index_quote", Set.of(1, 2, 3));
+        SUPPORTED_TASK_SUBTYPES.put("index_weight", Set.of(1, 3, 4));
+        SUPPORTED_TASK_SUBTYPES.put("index_daily_basic", Set.of(1, 2, 3));
+        SUPPORTED_TASK_SUBTYPES.put("sw_industry_classify", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("sw_industry_member", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("sw_industry_daily", Set.of(1, 2, 3));
+        SUPPORTED_TASK_SUBTYPES.put("ci_index_member", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("ci_industry_daily", Set.of(1, 2, 3));
+        SUPPORTED_TASK_SUBTYPES.put("fund_info", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("fund_nav", Set.of(1, 2));
+        SUPPORTED_TASK_SUBTYPES.put("fund_portfolio", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("fund_company", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("fund_manager", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("fund_share", Set.of(1, 3));
+        SUPPORTED_TASK_SUBTYPES.put("etf_share_size", Set.of(1, 3));
+        SUPPORTED_TASK_SUBTYPES.put("etf_basic", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("etf_daily", Set.of(1, 2));
+        SUPPORTED_TASK_SUBTYPES.put("etf_adj", Set.of(2));
+        SUPPORTED_TASK_SUBTYPES.put("trade_calendar", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_info", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_daily", Set.of(1, 3));
+        SUPPORTED_TASK_SUBTYPES.put("stock_quote", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_income", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_balancesheet", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_cashflow", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_forecast", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_express", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_report_rc", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_moneyflow", Set.of(1, 3));
+        SUPPORTED_TASK_SUBTYPES.put("stock_top10_holders", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stock_share_float", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("daily_basic", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("adj_factor", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("cb_daily", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("stk_ah_comparison", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("fina_indicator", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("rag_ann_fetch", Set.of());
+        SUPPORTED_TASK_SUBTYPES.put("rag_report_fetch", Set.of());
+        SUPPORTED_TASK_SUBTYPES.put("tiingo_us_window1", Set.of(1));
+        SUPPORTED_TASK_SUBTYPES.put("tiingo_us_window2", Set.of(1));
+    }
 
     public FetchTopicConsumer(DomesticIndexFetchServiceImpl domesticIndexFetchService,
                               DomesticFundFetchServiceImpl domesticFundFetchService,
@@ -68,7 +135,10 @@ public class FetchTopicConsumer {
                               TiingoUsMarketFetchJob tiingoUsMarketFetchJob,
                               RabbitTemplate rabbitTemplate,
                               FetchTaskParamResolver paramResolver,
-                              TushareRequestTraceService traceService) {
+                              TushareRequestTraceService traceService,
+                              FetchTaskLeaseManager leaseManager,
+                              FetchAttemptHeartbeatDao attemptDao,
+                              AdminFetchConfig adminFetchConfig) {
         this.domesticIndexFetchService = domesticIndexFetchService;
         this.domesticFundFetchService = domesticFundFetchService;
         this.domesticStockFetchService = domesticStockFetchService;
@@ -79,6 +149,9 @@ public class FetchTopicConsumer {
         this.rabbitTemplate = rabbitTemplate;
         this.paramResolver = paramResolver;
         this.traceService = traceService;
+        this.leaseManager = leaseManager;
+        this.attemptDao = attemptDao;
+        this.adminFetchConfig = adminFetchConfig;
     }
 
     @PostConstruct
@@ -98,11 +171,21 @@ public class FetchTopicConsumer {
         );
         ExecutorService ttl = TtlExecutors.getTtlExecutorService(raw);
         this.taskExecutor = ttl == null ? raw : ttl;
+
+        this.maintenanceScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "fetch-task-maintenance");
+            t.setDaemon(true);
+            return t;
+        });
+        this.maintenanceScheduler.scheduleWithFixedDelay(this::maintenanceTick, 1000, 1000, TimeUnit.MILLISECONDS);
         log.info("Fetch task executor initialized");
     }
 
     @PreDestroy
     public void shutdown() {
+        if (maintenanceScheduler != null) {
+            maintenanceScheduler.shutdownNow();
+        }
         if (taskExecutor != null && !taskExecutor.isShutdown()) {
             log.info("Shutting down fetch task executor...");
             taskExecutor.shutdown();
@@ -118,16 +201,20 @@ public class FetchTopicConsumer {
 
     /**
      * RabbitMQ 监听入口。收到消息后立刻 ACK，然后把实际处理逻辑提交到线程池。
-     * 这样可以避免单条任务执行时间过长导致 RabbitMQ 消费者超时。
+     * <p>提交的是 {@link FutureTask}（ThreadPoolExecutor 返回的可中断 Future），
+     * 这样强制取消时 {@code future.cancel(true)} 能真正中断执行线程；旧实现的
+     * {@code CompletableFuture.runAsync} 的 cancel(true) 不会中断线程。</p>
      */
     @RabbitListener(queues = "#{@fetchTaskQueue.name}")
     public void listenFetchTask(String message,
                                 Channel channel,
                                 @Header(AmqpHeaders.DELIVERY_TAG) long tag){
-        log.debug("Received fetch task: {}", message);
+        if (log.isDebugEnabled()) {
+            log.debug("Received fetch task: {}", FetchRedaction.redactAndTruncate(message, 2000));
+        }
 
         String taskUuid = null;
-        
+
         try {
             JSONObject rawMessageJSON = JSONObject.parseObject(message);
             if (rawMessageJSON == null) {
@@ -136,27 +223,36 @@ public class FetchTopicConsumer {
                 return;
             }
             taskUuid = rawMessageJSON.getString("task_uuid");
-            
+            String attemptUuid = blankToNull(rawMessageJSON.getString("attempt_uuid"));
+            Integer attemptNo = rawMessageJSON.getInteger("attempt_no");
+            boolean legacy = attemptUuid == null;
+
             // 立即确认消息，避免 RabbitMQ 超时
             channel.basicAck(tag, false);
-            
-            // 提交异步任务
+
             final String finalTaskUuid = taskUuid;
-            CompletableFuture<Void> future = CompletableFuture.runAsync(
-                    () -> processFetchTask(message, finalTaskUuid), taskExecutor);
-            
+            String runKey;
+            if (attemptUuid != null) {
+                runKey = attemptUuid;
+            } else {
+                runKey = (taskUuid != null ? taskUuid : "anon") + "#legacy#" + runSequence.incrementAndGet();
+            }
+            RunningTask run = new RunningTask(taskUuid, attemptUuid, attemptNo, legacy, runKey);
+            FutureTask<Void> future = new FutureTask<>(() -> {
+                try {
+                    processFetchTask(message, finalTaskUuid, run);
+                } catch (Throwable t) {
+                    // processFetchTask 内部已 catch Throwable 并做清理；这里兜底记录极端情况
+                    log.error("Fetch task [{}] terminated with uncaught throwable {}: {}", finalTaskUuid,
+                            t.getClass().getSimpleName(), FetchRedaction.redact(t.getMessage()));
+                }
+                return null;
+            });
+            run.future = future;
             if (taskUuid != null) {
                 runningTasks.put(taskUuid, future);
-                // processFetchTask 只捕获 Exception；Error 类型的可抛对象（链接错误等）
-                // 会绕过 catch 直接进入 future，若不在此记录将完全无日志，只能看到 success=false。
-                future.whenComplete((result, ex) -> {
-                    runningTasks.remove(finalTaskUuid);
-                    if (ex != null) {
-                        log.error("Fetch task [{}] terminated with uncaught throwable", finalTaskUuid, ex);
-                    }
-                });
             }
-            
+            taskExecutor.execute(future);
         } catch (Exception e) {
             log.error("Failed to process fetch task message", e);
             try {
@@ -166,15 +262,178 @@ public class FetchTopicConsumer {
             }
         }
     }
+
+    /**
+     * 共享维护调度：每秒检查一遍正在运行的任务。
+     * <ul>
+     *   <li>运行时长超过 max_runtime_seconds：标记超时并取消（中断）执行线程；</li>
+     *   <li>新尝试：轮询 Redis 取消标志（FORCE 中断线程，GRACEFUL 设置取消标志）、
+     *       按 lease_renew_interval_seconds 用 Lua 安全续租、按 heartbeat_writeback_interval_seconds
+     *       写回尝试行 heartbeat_at。</li>
+     * </ul>
+     * 任何单个任务的异常都只记日志，不影响其他任务。
+     */
+    private void maintenanceTick() {
+        try {
+            if (runningRunStates.isEmpty()) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            AdminFetchSettings settings = currentSettings();
+            int leaseTtlSeconds = Math.max(1, (int) settings.leaseTtlSeconds());
+            int renewIntervalSeconds = Math.max(1, (int) settings.leaseRenewIntervalSeconds());
+            int heartbeatIntervalSeconds = Math.max(1, (int) settings.heartbeatWritebackIntervalSeconds());
+            for (RunningTask run : runningRunStates.values()) {
+                FetchTaskContext ctx = run.context;
+                if (ctx == null || !run.started) {
+                    continue;
+                }
+                try {
+                    long maxRuntimeMillis = ctx.getLimits().maxRuntimeSeconds() * 1000L;
+                    if (!ctx.isRuntimeExceeded() && ctx.getElapsedMillis() > maxRuntimeMillis) {
+                        log.warn("Fetch task [{}] exceeded max_runtime_seconds={}, interrupting",
+                                run.taskUuid, ctx.getLimits().maxRuntimeSeconds());
+                        ctx.markRuntimeExceeded();
+                        run.interrupt();
+                        continue;
+                    }
+                    if (run.legacy) {
+                        continue;
+                    }
+                    // 取消标志轮询（约 1 秒一次）
+                    if (now >= run.nextCancelPollAt) {
+                        run.nextCancelPollAt = now + 1000L;
+                        String flag = leaseManager.readCancelFlag(run.taskUuid);
+                        if (FetchTaskLeaseManager.CANCEL_MODE_FORCE.equals(flag)) {
+                            if (!ctx.isForceCancel()) {
+                                log.info("Fetch task [{}] attempt [{}] attemptNo={} received FORCE cancel",
+                                        run.taskUuid, run.attemptUuid, run.attemptNo);
+                            }
+                            ctx.markCancelRequested(true);
+                            run.interrupt();
+                        } else if (FetchTaskLeaseManager.CANCEL_MODE_GRACEFUL.equals(flag)) {
+                            if (!ctx.isCancelRequested()) {
+                                log.info("Fetch task [{}] attempt [{}] attemptNo={} received GRACEFUL cancel",
+                                        run.taskUuid, run.attemptUuid, run.attemptNo);
+                            }
+                            ctx.markCancelRequested(false);
+                        }
+                    }
+                    // 续租约
+                    if (now >= run.nextLeaseRenewAt) {
+                        long expiresAt = leaseManager.renewLease(run.taskUuid, run.attemptUuid, run.attemptNo,
+                                leaseTtlSeconds);
+                        if (expiresAt > 0) {
+                            run.leaseExpiresAt = expiresAt;
+                            run.nextLeaseRenewAt = now + renewIntervalSeconds * 1000L;
+                        } else if (expiresAt == FetchTaskLeaseManager.RENEW_FAILED_REDIS_ERROR) {
+                            // Redis 暂时异常：不立刻自杀，下一轮（1 秒后）重试；期间若租约真被接手会被 W3 判过期
+                            run.nextLeaseRenewAt = now + 1000L;
+                            log.warn("Fetch task [{}] attempt [{}] attemptNo={} lease renew hit Redis error, will retry, reason=redis_error",
+                                    run.taskUuid, run.attemptUuid, run.attemptNo);
+                        } else {
+                            log.warn("Fetch task [{}] attempt [{}] attemptNo={} lease is no longer owned (lost or taken over), cancelling self, reason=lease_lost_or_taken_over",
+                                    run.taskUuid, run.attemptUuid, run.attemptNo);
+                            ctx.markLeaseLost("lease lost or taken over");
+                            run.interrupt();
+                        }
+                    }
+                    // 心跳时间写回尝试行：写回被拒时只记日志；租约过期导致的拒绝由 DAO 补写一次拒绝事件
+                    if (now >= run.nextHeartbeatAt) {
+                        OffsetDateTime hb = OffsetDateTime.now();
+                        try {
+                            FetchAttemptHeartbeatDao.HeartbeatWriteResult result =
+                                    attemptDao.writeHeartbeatOrReject(run.taskUuid, run.attemptUuid,
+                                            run.attemptNo, hb);
+                            if (result.updated()) {
+                                run.lastHeartbeatAt = hb.toInstant().toEpochMilli();
+                            } else {
+                                log.warn("心跳写回被拒绝：taskUuid={} attemptUuid={} attemptNo={} reason={} attemptStatus={} rejectionEventRecorded={}",
+                                        result.taskUuid(), result.attemptUuid(), result.attemptNo(),
+                                        result.reason(), result.attemptStatus(), result.rejectionEventRecorded());
+                            }
+                        } catch (Exception e) {
+                            log.warn("Fetch task [{}] attempt [{}] attemptNo={} heartbeat writeback failed: {}",
+                                    run.taskUuid, run.attemptUuid, run.attemptNo, e.getMessage());
+                        }
+                        run.nextHeartbeatAt = now + heartbeatIntervalSeconds * 1000L;
+                    }
+                } catch (Exception e) {
+                    log.warn("Maintenance tick error for task [{}]: {}", run.taskUuid, e.getMessage());
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("Fetch task maintenance tick failed: {}", t.getMessage());
+        }
+    }
+
+    private AdminFetchSettings currentSettings() {
+        if (adminFetchConfig == null) {
+            return AdminFetchSettings.defaults();
+        }
+        try {
+            AdminFetchSettings current = adminFetchConfig.current();
+            return current != null ? current : AdminFetchSettings.defaults();
+        } catch (Exception e) {
+            log.warn("读取 admin-fetch 配置失败，使用默认值: {}", e.getMessage());
+            return AdminFetchSettings.defaults();
+        }
+    }
+
+    /** 运行中的单个任务执行态（供维护线程读取/中断）。 */
+    private static final class RunningTask {
+        final String taskUuid;
+        final String attemptUuid;
+        final Integer attemptNo;
+        final boolean legacy;
+        final String runKey;
+        volatile Future<?> future;
+        volatile FetchTaskContext context;
+        volatile boolean started;
+        volatile long leaseExpiresAt;
+        volatile long lastHeartbeatAt;
+        volatile long nextLeaseRenewAt;
+        volatile long nextHeartbeatAt;
+        volatile long nextCancelPollAt;
+
+        RunningTask(String taskUuid, String attemptUuid, Integer attemptNo, boolean legacy, String runKey) {
+            this.taskUuid = taskUuid;
+            this.attemptUuid = attemptUuid;
+            this.attemptNo = attemptNo;
+            this.legacy = legacy;
+            this.runKey = runKey;
+        }
+
+        void markStarted() {
+            this.started = true;
+        }
+
+        void interrupt() {
+            Future<?> f = this.future;
+            if (f != null) {
+                f.cancel(true);
+            }
+        }
+    }
     
     /**
      * 实际处理抓取任务的逻辑（在独立线程中执行）。
-     * 根据 task_name + task_sub_type 路由到对应的 Dubbo 服务或本地 Job。
+     * 根据 task_name + task_sub_type 路由到对应的服务或本地 Job。
+     * <p>新模型消息（带 attempt_uuid）：先检查取消标志，写租约、条件更新尝试行 PENDING→RUNNING、
+     * 发送 started 消息，再执行并上报 result（含完成情况、错误详情、超限详情、租约/心跳时间）。
+     * 旧格式消息（无 attempt_uuid）：不写租约/尝试、不发 started、只发旧结果字段，
+     * 但仍按当前配置的默认上限执行资源检查。</p>
      */
-    private void processFetchTask(String message, String taskUuid) {
+    private void processFetchTask(String message, String taskUuid, RunningTask run) {
         String taskName = null;
         Integer taskSubTypeValue = null;
         boolean success = false;
+        boolean persistTrace = false;
+        boolean leaseWritten = false;
+        FetchTaskContext ctx = null;
+        final String attemptUuid = run.attemptUuid;
+        final Integer attemptNo = run.attemptNo;
+        final boolean legacy = run.legacy;
 
         try {
             traceService.start(taskUuid);
@@ -189,24 +448,99 @@ public class FetchTopicConsumer {
             taskName = rawMessageJSON.getString("task_name");
             taskSubTypeValue = rawMessageJSON.getInteger("task_sub_type");
             int taskSubType = rawMessageJSON.getIntValue("task_sub_type");
-            JSONObject taskParams = rawMessageJSON.getJSONObject("task_params");
+            Map<String, Object> taskParams = asMap(rawMessageJSON.getJSONObject("task_params"));
             if (taskParams == null) {
-                taskParams = new JSONObject();
+                taskParams = new LinkedHashMap<>();
             }
+            Map<String, Object> resolvedParams = asMap(rawMessageJSON.getJSONObject("resolved_params"));
+            AdminFetchSettings settings = currentSettings();
+            FetchTaskLimits limits = FetchTaskLimits.from(rawMessageJSON.getJSONObject("limits"), settings);
 
-            int result;
+            final String cancelLookupTaskUuid = taskUuid;
+            ctx = new FetchTaskContext(taskUuid, taskName, attemptUuid, attemptNo,
+                    blankToNull(rawMessageJSON.getString("job_uuid")),
+                    limits,
+                    attemptUuid != null ? () -> leaseManager.readCancelFlag(cancelLookupTaskUuid) : null);
+            run.context = ctx;
+            FetchTaskContext.set(ctx);
 
             if (taskName == null) {
                 // 该分支此前完全不落日志，排查时只能看到 success=false，无法区分原因。
                 log.warn("Fetch task [{}] rejected: missing task_name, received keys={}",
                         taskUuid, rawMessageJSON.keySet());
-                result = -2;
-                sendTaskResult(taskUuid, null, taskSubTypeValue, result, "Missing task_name");
+                Outcome outcome = failureOutcome(ctx, null, FetchErrorCategory.MISSING_REQUIRED_PARAM,
+                        "Missing task_name", null, null, null, null, false);
+                outcome.legacyFetched = -2;
+                outcome.legacyMessage = "Missing task_name";
+                sendOutcome(taskUuid, null, taskSubTypeValue, run, ctx, outcome);
                 return;
             }
 
-            // 统一按 JSON Catalog 解析参数（提取默认值、类型转换）
-            Map<String, Object> p = paramResolver.resolve(taskName, taskSubType, taskParams);
+            // 统一按 JSON Catalog 解析参数：优先用控制面已校验的 resolved_params，没有时解析并按定义校验
+            Map<String, Object> p = paramResolver.resolveForExecution(taskName, taskSubType, taskParams, resolvedParams);
+            ctx.setRequestParamsSummary(FetchRedaction.summarizeParams(p,
+                    Math.max(1, settings.requestParamsSummaryMaxChars())));
+            validateTaskSupported(taskName, taskSubType);
+
+            if (!legacy) {
+                // 开始前检查取消标志：已取消则不再执行、不发 started，直接报 cancelled
+                String cancelFlag = leaseManager.readCancelFlag(taskUuid);
+                if (cancelFlag != null) {
+                    log.info("Fetch task [{}] attempt [{}] attemptNo={} cancelled before start (flag={})",
+                            taskUuid, attemptUuid, attemptNo, cancelFlag);
+                    Outcome outcome = cancelledBeforeStartOutcome(ctx);
+                    sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
+                    return;
+                }
+                int leaseTtlSeconds = Math.max(1, (int) settings.leaseTtlSeconds());
+                long expiresAt = leaseManager.writeLease(taskUuid, attemptUuid, attemptNo, leaseTtlSeconds);
+                if (expiresAt <= 0) {
+                    Outcome outcome = failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
+                            "写入任务租约失败（Redis 不可用）", null, null, null, null, false);
+                    sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
+                    return;
+                }
+                leaseWritten = true;
+                run.leaseExpiresAt = expiresAt;
+
+                OffsetDateTime nowOdt = OffsetDateTime.now();
+                int rows;
+                try {
+                    rows = attemptDao.markStarted(attemptUuid, nowOdt);
+                } catch (Exception dbEx) {
+                    log.error("Failed to mark attempt [{}] as RUNNING for task [{}]", attemptUuid, taskUuid, dbEx);
+                    Outcome outcome = failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
+                            "更新尝试状态失败: " + dbEx.getMessage(), null, null, null, null, false);
+                    sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
+                    return;
+                }
+                if (rows == 0) {
+                    // 尝试已被取消、派发超时判失败或换成了新尝试：不执行、不发结果，清理自己刚写的租约
+                    log.warn("迟到/重复开始被拒绝：taskUuid={} attemptUuid={} attemptNo={} reason=attempt_not_pending（尝试已不在 PENDING，可能已取消、派发超时或已换新尝试）",
+                            taskUuid, attemptUuid, attemptNo);
+                    leaseManager.deleteLeaseIfOwned(taskUuid, attemptUuid);
+                    leaseWritten = false;
+                    return;
+                }
+                long nowMs = System.currentTimeMillis();
+                run.lastHeartbeatAt = nowMs;
+                int renewInterval = Math.max(1, (int) settings.leaseRenewIntervalSeconds());
+                int heartbeatInterval = Math.max(1, (int) settings.heartbeatWritebackIntervalSeconds());
+                run.nextLeaseRenewAt = nowMs + renewInterval * 1000L;
+                run.nextHeartbeatAt = nowMs + heartbeatInterval * 1000L;
+                run.nextCancelPollAt = nowMs;
+                run.markStarted();
+                runningRunStates.put(run.runKey, run);
+                sendStartedMessage(taskUuid, taskName, taskSubTypeValue, attemptUuid, attemptNo,
+                        run.leaseExpiresAt, run.lastHeartbeatAt);
+            } else {
+                // 旧格式消息没有租约/心跳/取消标志，只做运行时长看护
+                run.markStarted();
+                runningRunStates.put(run.runKey, run);
+            }
+
+            FetchLimitGuard.checkpoint();
+            int result;
 
             switch (taskName) {
                 case "index_info":
@@ -890,8 +1224,11 @@ public class FetchTopicConsumer {
                     break;
                 }
                 case "rag_report_fetch": {
-                    JSONArray indArr = taskParams.getJSONArray("industries");
-                    List<String> industries = indArr != null ? indArr.toJavaList(String.class) : List.of();
+                    Object indRaw = p.get("industries");
+                    if (indRaw == null) {
+                        indRaw = taskParams.get("industries");
+                    }
+                    List<String> industries = toStringList(indRaw);
                     int offsetParam = num(p, "offset");
                     int limitParam = num(p, "limit");
                     int pageLimit = limitParam > 0 ? limitParam : RagResearchReportFetchJob.DEFAULT_PAGE_LIMIT;
@@ -921,30 +1258,585 @@ public class FetchTopicConsumer {
                     result = -2;
                     break;
             }
+            FetchLimitGuard.recordFinalItems(result);
             log.info("Task [{}] result: {}", taskUuid, result);
+            Outcome outcome;
             if (result < 0) {
-                String failMsg = "Task execution failed with result code " + result;
-                sendTaskResult(taskUuid, taskName, taskSubTypeValue, result, failMsg);
-                success = false;
+                outcome = failureFromResultCode(ctx, taskName, result);
+                outcome.legacyMessage = "Task execution failed with result code " + result;
             } else {
-                sendTaskResult(taskUuid, taskName, taskSubTypeValue, result, null);
+                outcome = successOutcome(result);
                 success = true;
             }
-        } catch (Exception e) {
-            log.error("Failed to execute task [{}]: {}", taskUuid, message, e);
+            persistTrace = outcome.persistTrace;
+            sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
+        } catch (LimitExceededException e) {
+            log.warn("Task [{}] terminated by limit: {}", taskUuid, e.getMessage());
+            Outcome outcome = timeoutOutcome(ctx, taskName, e);
+            persistTrace = outcome.persistTrace;
             if (taskUuid != null && !taskUuid.isBlank()) {
-                sendTaskResult(taskUuid, taskName, taskSubTypeValue, -1, e.getMessage());
+                sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
+            }
+        } catch (TaskCancelledException e) {
+            Outcome outcome;
+            if (ctx != null && ctx.isLeaseLost()) {
+                // 租约丢失或被其他尝试接管：按瞬时失败上报，让控制面按重试规则处理；
+                // 若该尝试已被控制面判为失败/取消，控制面会按过期结果丢弃。
+                log.warn("Task [{}] attempt [{}] attemptNo={} stopped because lease was lost: reason={}",
+                        taskUuid, attemptUuid, attemptNo, e.getMessage());
+                String reason = ctx.getCancelReason() != null ? ctx.getCancelReason() : e.getMessage();
+                outcome = failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
+                        "任务租约丢失（可能被其他执行程序接管）: " + reason,
+                        null, null, null, reason, false);
+            } else {
+                log.info("Task [{}] cancelled: {}", taskUuid, e.getMessage());
+                outcome = cancelledOutcome(ctx, taskName, e);
+            }
+            if (taskUuid != null && !taskUuid.isBlank()) {
+                sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
+            }
+        } catch (FetchTaskValidationException e) {
+            log.warn("Task [{}] parameter validation failed: {}", taskUuid, FetchRedaction.redact(e.getMessage()));
+            Outcome outcome = validationOutcome(ctx, taskName, e);
+            if (taskUuid != null && !taskUuid.isBlank()) {
+                sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
+            }
+        } catch (Exception e) {
+            log.error("Failed to execute task [{}]: {}: {}", taskUuid, e.getClass().getSimpleName(),
+                    FetchRedaction.redact(e.getMessage()));
+            Outcome outcome = failureFromException(ctx, taskName, e);
+            persistTrace = outcome.persistTrace;
+            if (taskUuid != null && !taskUuid.isBlank()) {
+                sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
+            }
+        } catch (Throwable t) {
+            log.error("Fetch task [{}] terminated with uncaught throwable {}: {}", taskUuid,
+                    t.getClass().getSimpleName(), FetchRedaction.redact(t.getMessage()));
+            Outcome outcome = failureOutcome(ctx, taskName, FetchErrorCategory.UNEXPECTED_EXTERNAL_RESPONSE,
+                    "执行异常: " + t.getClass().getSimpleName() + ": " + t.getMessage(),
+                    null, null, null, t.getMessage(), false);
+            persistTrace = outcome.persistTrace;
+            if (taskUuid != null && !taskUuid.isBlank()) {
+                sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
             }
         } finally {
+            FetchTaskContext.set(null);
+            runningRunStates.remove(run.runKey, run);
+            Future<?> ownFuture = run.future;
+            if (ownFuture != null) {
+                if (run.taskUuid != null) {
+                    runningTasks.remove(run.taskUuid, ownFuture);
+                } else if (taskUuid != null) {
+                    runningTasks.remove(taskUuid, ownFuture);
+                }
+            }
+            if (leaseWritten && attemptUuid != null && taskUuid != null) {
+                leaseManager.deleteLeaseIfOwned(taskUuid, attemptUuid);
+            }
             if (taskUuid != null) {
-                if (!success) {
+                if (persistTrace) {
                     traceService.persistOnFailure(taskUuid);
                 }
                 traceService.clear();
-                runningTasks.remove(taskUuid);
             }
+            FetchTaskContext.clear();
+            // 清理本线程可能残留的中断标记，避免影响线程池里的下一个任务
+            Thread.interrupted();
             log.info("Task [{}] execution completed, success={}", taskUuid, success);
         }
+    }
+
+    // ==================== 结果封装与上报 ====================
+
+    /** 一次任务执行的最终结论。 */
+    private static final class Outcome {
+        String status;
+        int fetchedItemsCount;
+        String completionStatus;
+        String message;
+        JSONObject errorDetail;
+        JSONObject limitDetail;
+        boolean persistTrace;
+        /** 旧格式结果消息使用的 fetched_items_count（失败时沿用旧约定：负数）。 */
+        Integer legacyFetched;
+        /** 旧格式结果消息使用的 message。 */
+        String legacyMessage;
+    }
+
+    private Outcome successOutcome(int fetchedItemsCount) {
+        Outcome o = new Outcome();
+        o.status = "success";
+        o.fetchedItemsCount = Math.max(0, fetchedItemsCount);
+        o.completionStatus = "COMPLETE";
+        o.persistTrace = false;
+        return o;
+    }
+
+    private Outcome failureOutcome(FetchTaskContext ctx, String taskName,
+                                   FetchErrorCategory category, String summary,
+                                   String dataSource, String apiName,
+                                   String upstreamErrorCode, String upstreamErrorMessage,
+                                   boolean suspectDefinition) {
+        Outcome o = new Outcome();
+        int fetched = fetchedItemsOf(ctx);
+        long now = System.currentTimeMillis();
+        String ds = dataSource != null ? dataSource : dataSourceFor(ctx, taskName);
+        String api = apiName != null ? apiName : apiNameFor(ctx);
+        o.status = "failure";
+        o.fetchedItemsCount = fetched;
+        o.completionStatus = fetched > 0 ? "PARTIAL" : "NONE";
+        o.message = summary;
+        o.errorDetail = errorDetail(category, summary, ds, api,
+                paramsSummaryFor(ctx), upstreamErrorCode, upstreamErrorMessage, now,
+                attemptNoFor(ctx), suspectDefinition);
+        o.persistTrace = true;
+        return o;
+    }
+
+    private Outcome failureFromUpstream(FetchTaskContext ctx, String taskName, FetchUpstreamError err) {
+        FetchErrorClassifier.Classification classification = FetchErrorClassifier.classify(err);
+        String summary = FetchErrorClassifier.summarize(err);
+        int fetched = fetchedItemsOf(ctx);
+        String ds = err.getDataSource() != null ? err.getDataSource() : dataSourceFor(ctx, taskName);
+        String api = err.getApiName() != null ? err.getApiName() : apiNameFor(ctx);
+        String paramsSummary = err.getRequestParamsSummary() != null
+                ? err.getRequestParamsSummary() : paramsSummaryFor(ctx);
+        String upstreamErrorMessage = err.getUpstreamErrorMessage();
+        if ((upstreamErrorMessage == null || upstreamErrorMessage.isBlank()) && err.getHttpStatus() != null) {
+            upstreamErrorMessage = "HTTP " + err.getHttpStatus();
+        }
+        long occurredAt = err.getOccurredAt() > 0 ? err.getOccurredAt() : System.currentTimeMillis();
+        Outcome o = new Outcome();
+        o.status = "failure";
+        o.fetchedItemsCount = fetched;
+        o.completionStatus = fetched > 0 ? "PARTIAL" : "NONE";
+        o.message = summary;
+        o.errorDetail = errorDetail(
+                classification.category(), summary, ds, api, paramsSummary,
+                err.getUpstreamErrorCode(), upstreamErrorMessage, occurredAt,
+                attemptNoFor(ctx), classification.suspectDefinition());
+        o.persistTrace = true;
+        return o;
+    }
+
+    /**
+     * 服务方法返回负结果码（-1/-2/-3/-4）时的归类：
+     * 有上游错误记录按上游错误归类；没有时按结果码含义归类。
+     */
+    private Outcome failureFromResultCode(FetchTaskContext ctx, String taskName, int result) {
+        FetchUpstreamError upstreamError = ctx != null ? ctx.getLastUpstreamError() : null;
+        if (upstreamError != null) {
+            Outcome o = failureFromUpstream(ctx, taskName, upstreamError);
+            o.legacyFetched = result;
+            return o;
+        }
+        switch (result) {
+            case -2:
+                return failureOutcome(ctx, taskName, FetchErrorCategory.UNEXPECTED_EXTERNAL_RESPONSE,
+                        "上游响应缺少 data 字段（结果码 -2）", null, null, null, null, true);
+            case -3:
+                return failureOutcome(ctx, taskName, FetchErrorCategory.UNEXPECTED_EXTERNAL_RESPONSE,
+                        "上游响应缺少 fields 或 items（结果码 -3）", null, null, null, null, true);
+            case -4:
+                return failureOutcome(ctx, taskName, FetchErrorCategory.UNEXPECTED_EXTERNAL_RESPONSE,
+                        "上游返回非零错误码（结果码 -4）", null, null, null, null, true);
+            default:
+                return failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
+                        "任务执行失败（结果码 " + result + "）", null, null, null, null, false);
+        }
+    }
+
+    private Outcome failureFromException(FetchTaskContext ctx, String taskName, Exception e) {
+        // 先判断是否是取消/超时/中断引起的异常
+        if (ctx != null && ctx.isRuntimeExceeded()) {
+            long actual = Math.max(ctx.getElapsedSecondsCeil(), (long) ctx.getLimits().maxRuntimeSeconds() + 1L);
+            return timeoutOutcome(ctx, taskName,
+                    new LimitExceededException(LimitExceededException.MAX_RUNTIME_SECONDS,
+                            actual, ctx.getLimits().maxRuntimeSeconds()));
+        }
+        if (ctx != null && ctx.isLeaseLost()) {
+            String reason = ctx.getCancelReason() != null ? ctx.getCancelReason() : "lease lost";
+            return failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
+                    "任务租约丢失（可能被其他执行程序接管）: " + reason,
+                    null, null, null, reason, false);
+        }
+        if (ctx != null && ctx.isCancelRequested()) {
+            String reason = ctx.getCancelReason() != null ? ctx.getCancelReason() : "cancelled by admin";
+            return cancelledOutcome(ctx, taskName, new TaskCancelledException(reason, ctx.isForceCancel()));
+        }
+        if (e instanceof InterruptedException
+                || (e instanceof java.io.InterruptedIOException && Thread.currentThread().isInterrupted())) {
+            return cancelledOutcome(ctx, taskName, new TaskCancelledException("interrupted", true));
+        }
+        if (ctx != null && ctx.hasUpstreamError()) {
+            return failureFromUpstream(ctx, taskName, ctx.getLastUpstreamError());
+        }
+        if (e instanceof UpstreamRequestFailedException) {
+            return failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
+                    "上游请求失败: " + e.getMessage(), null, null, null, e.getMessage(), false);
+        }
+        String type = e.getClass().getSimpleName();
+        String msg = e.getMessage() == null ? type : type + ": " + e.getMessage();
+        if (e instanceof IllegalArgumentException) {
+            return failureOutcome(ctx, taskName, FetchErrorCategory.INVALID_PARAM,
+                    msg, null, null, null, e.getMessage(), false);
+        }
+        if (e instanceof java.io.IOException || e instanceof java.util.concurrent.TimeoutException) {
+            return failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
+                    "网络异常: " + msg, null, null, null, e.getMessage(), false);
+        }
+        return failureOutcome(ctx, taskName, FetchErrorCategory.UNEXPECTED_EXTERNAL_RESPONSE,
+                "执行异常: " + msg, null, null, null, e.getMessage(), false);
+    }
+
+    private Outcome timeoutOutcome(FetchTaskContext ctx, String taskName, LimitExceededException e) {
+        Outcome o = new Outcome();
+        int fetched = fetchedItemsOf(ctx);
+        long now = System.currentTimeMillis();
+        String summary = "超过资源上限 " + e.getLimitName() + "：实际 " + e.getActualValue()
+                + "，上限 " + e.getLimitValue();
+        String ds = dataSourceFor(ctx, taskName);
+        String api = apiNameFor(ctx);
+        JSONObject limit = new JSONObject();
+        limit.put("limitName", e.getLimitName());
+        limit.put("actualValue", e.getActualValue());
+        limit.put("limitValue", e.getLimitValue());
+        o.status = "timeout";
+        o.fetchedItemsCount = fetched;
+        o.completionStatus = fetched > 0 ? "PARTIAL" : "NONE";
+        o.message = summary;
+        o.limitDetail = limit;
+        o.errorDetail = errorDetail(FetchErrorCategory.LIMIT_EXCEEDED, summary,
+                ds, api, paramsSummaryFor(ctx), null, null, now, attemptNoFor(ctx), false);
+        o.persistTrace = true;
+        return o;
+    }
+
+    private Outcome cancelledOutcome(FetchTaskContext ctx, String taskName, TaskCancelledException e) {
+        Outcome o = new Outcome();
+        int fetched = fetchedItemsOf(ctx);
+        long now = System.currentTimeMillis();
+        String reason = e.getMessage() == null || e.getMessage().isBlank() ? "cancelled" : e.getMessage();
+        String summary = "任务被取消: " + reason;
+        // FetchErrorCategory 没有“已取消”取值：取消结果的 error_summary 提供说明，error_category 留空
+        o.status = "cancelled";
+        o.fetchedItemsCount = fetched;
+        o.completionStatus = fetched > 0 ? "PARTIAL" : "NONE";
+        o.message = summary;
+        o.errorDetail = errorDetail(null, summary,
+                dataSourceFor(ctx, taskName), apiNameFor(ctx), paramsSummaryFor(ctx),
+                null, null, now, attemptNoFor(ctx), false);
+        o.persistTrace = false;
+        return o;
+    }
+
+    private Outcome cancelledBeforeStartOutcome(FetchTaskContext ctx) {
+        Outcome o = new Outcome();
+        long now = System.currentTimeMillis();
+        String summary = "cancelled before start";
+        o.status = "cancelled";
+        o.fetchedItemsCount = 0;
+        o.completionStatus = "NONE";
+        o.message = summary;
+        o.errorDetail = errorDetail(null, summary,
+                dataSourceFor(ctx, ctx != null ? ctx.getTaskName() : null), null,
+                paramsSummaryFor(ctx), null, null, now, attemptNoFor(ctx), false);
+        o.persistTrace = false;
+        return o;
+    }
+
+    private Outcome validationOutcome(FetchTaskContext ctx, String taskName, FetchTaskValidationException e) {
+        Outcome o = new Outcome();
+        long now = System.currentTimeMillis();
+        String summary = e.getMessage() == null ? "参数校验失败" : e.getMessage();
+        o.status = "failure";
+        o.fetchedItemsCount = 0;
+        o.completionStatus = "NONE";
+        o.message = summary;
+        o.errorDetail = errorDetail(e.getCategory(), summary,
+                defaultDataSource(taskName), null, paramsSummaryFor(ctx),
+                null, null, now, attemptNoFor(ctx), false);
+        o.persistTrace = false;
+        return o;
+    }
+
+    /** 构造 error_detail：三个文本长度上限从 admin-fetch 当前配置读取，先脱敏后截断。 */
+    private JSONObject errorDetail(FetchErrorCategory category, String errorSummary, String dataSource,
+                                   String apiName, String requestParamsSummary, String upstreamErrorCode,
+                                   String upstreamErrorMessage, long occurredAt, Integer attemptNo,
+                                   boolean suspectDefinition) {
+        return FetchErrorClassifier.buildErrorDetail(category, errorSummary, dataSource, apiName,
+                requestParamsSummary, upstreamErrorCode, upstreamErrorMessage, occurredAt, attemptNo,
+                suspectDefinition, currentSettings());
+    }
+
+    private int fetchedItemsOf(FetchTaskContext ctx) {
+        if (ctx == null) {
+            return 0;
+        }
+        long items = ctx.getItems();
+        return items > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) Math.max(0L, items);
+    }
+
+    private Integer attemptNoFor(FetchTaskContext ctx) {
+        return ctx != null ? ctx.getAttemptNo() : null;
+    }
+
+    private String dataSourceFor(FetchTaskContext ctx, String taskName) {
+        if (ctx != null && ctx.getLastDataSource() != null) {
+            return ctx.getLastDataSource();
+        }
+        return defaultDataSource(taskName);
+    }
+
+    private String defaultDataSource(String taskName) {
+        if (taskName == null) {
+            return null;
+        }
+        if (taskName.startsWith("tiingo")) {
+            return "tiingo";
+        }
+        if (taskName.startsWith("rag_")) {
+            return "rag";
+        }
+        return "tushare";
+    }
+
+    private String apiNameFor(FetchTaskContext ctx) {
+        return ctx != null ? ctx.getLastApiName() : null;
+    }
+
+    private String paramsSummaryFor(FetchTaskContext ctx) {
+        if (ctx == null) {
+            return null;
+        }
+        return ctx.getLastRequestParamsSummary() != null
+                ? ctx.getLastRequestParamsSummary() : ctx.getRequestParamsSummary();
+    }
+
+    private void validateTaskSupported(String taskName, int taskSubType) {
+        Set<Integer> allowed = SUPPORTED_TASK_SUBTYPES.get(taskName);
+        if (allowed == null) {
+            throw new FetchTaskValidationException(FetchErrorCategory.INVALID_PARAM, "task_name",
+                    "不支持的任务名称: " + taskName);
+        }
+        if (!allowed.isEmpty() && !allowed.contains(taskSubType)) {
+            throw new FetchTaskValidationException(FetchErrorCategory.INVALID_PARAM, "task_sub_type",
+                    "任务 " + taskName + " 不支持子类型 task_sub_type=" + taskSubType);
+        }
+    }
+
+    private void sendOutcome(String taskUuid, String taskName, Integer taskSubType,
+                             RunningTask run, FetchTaskContext ctx, Outcome outcome) {
+        if (taskUuid == null || taskUuid.isBlank()) {
+            if (log.isDebugEnabled()) {
+                log.debug("Skip sending task result because task_uuid is blank");
+            }
+            return;
+        }
+        if (run == null || run.legacy || run.attemptUuid == null) {
+            sendLegacyResult(taskUuid, taskName, taskSubType, outcome, ctx);
+        } else {
+            Outcome effective = applyLateCancelCheck(taskUuid, taskName, ctx, outcome);
+            sendNewResult(taskUuid, taskName, taskSubType, run, ctx, effective);
+        }
+    }
+
+    /**
+     * 发送 result 前再核对一次取消标志：任务已跑完但取消标志已经写入时，晚到的结果按
+     * cancelled 上报，避免覆盖控制面已经写入的取消状态；但已写入的数据必须保留——
+     * 保留实际已取条数 fetchedItemsCount，条数大于 0 时完成情况记 PARTIAL，等于 0 才记 NONE。
+     * 结果状态本来就是 cancelled 时保留原结论（正常取消可以带 PARTIAL 条数）。
+     */
+    private Outcome applyLateCancelCheck(String taskUuid, String taskName, FetchTaskContext ctx, Outcome outcome) {
+        if (outcome == null || "cancelled".equals(outcome.status)) {
+            return outcome;
+        }
+        String flag;
+        try {
+            flag = leaseManager.readCancelFlag(taskUuid);
+        } catch (Exception e) {
+            flag = null;
+        }
+        if (flag == null) {
+            return outcome;
+        }
+        int fetched = Math.max(0, outcome.fetchedItemsCount);
+        String completion = fetched > 0 ? "PARTIAL" : "NONE";
+        log.info("Fetch task [{}] attempt [{}] attemptNo={} cancel flag detected before sending result (flag={}), report cancelled with fetchedItemsCount={} completionStatus={}",
+                taskUuid, ctx != null ? ctx.getAttemptUuid() : null,
+                ctx != null ? ctx.getAttemptNo() : null, flag, fetched, completion);
+        Outcome late = new Outcome();
+        long now = System.currentTimeMillis();
+        String summary = "任务结束时检测到取消标志（" + flag + "），晚到结果按已取消上报，已写入条数予以保留";
+        late.status = "cancelled";
+        late.fetchedItemsCount = fetched;
+        late.completionStatus = completion;
+        late.message = summary;
+        late.errorDetail = errorDetail(null, summary,
+                dataSourceFor(ctx, taskName), apiNameFor(ctx), paramsSummaryFor(ctx),
+                null, null, now, attemptNoFor(ctx), false);
+        late.persistTrace = false;
+        return late;
+    }
+
+    /** 旧格式结果消息：字段与旧实现保持一致（无 attempt/完成情况/错误详情）。 */
+    private void sendLegacyResult(String taskUuid, String taskName, Integer taskSubType,
+                                  Outcome outcome, FetchTaskContext ctx) {
+        String status;
+        int fetched;
+        String message;
+        if ("success".equals(outcome.status)) {
+            status = "success";
+            fetched = outcome.fetchedItemsCount;
+            message = null;
+        } else {
+            status = "failure";
+            fetched = outcome.legacyFetched != null ? outcome.legacyFetched : -1;
+            message = outcome.legacyMessage != null ? outcome.legacyMessage : outcome.message;
+        }
+        JSONObject payload = new JSONObject();
+        payload.put("task_uuid", taskUuid);
+        payload.put("task_name", taskName);
+        payload.put("task_sub_type", taskSubType);
+        payload.put("fetched_items_count", fetched);
+        payload.put("status", status);
+        if (message != null && !message.isBlank()) {
+            payload.put("message", truncateMessage(message, ctx));
+        }
+        payload.put("updated_at", System.currentTimeMillis());
+        sendResultPayload(taskUuid, payload);
+    }
+
+    /** 新模型结果消息：追加 attempt/completion_status/error_detail/limit_detail/租约与心跳时间字段。 */
+    private void sendNewResult(String taskUuid, String taskName, Integer taskSubType,
+                               RunningTask run, FetchTaskContext ctx, Outcome outcome) {
+        JSONObject payload = new JSONObject();
+        payload.put("event", "result");
+        payload.put("task_uuid", taskUuid);
+        payload.put("task_name", taskName);
+        payload.put("task_sub_type", taskSubType);
+        payload.put("attempt_uuid", run.attemptUuid);
+        if (run.attemptNo != null) {
+            payload.put("attempt_no", run.attemptNo);
+        }
+        payload.put("status", outcome.status);
+        payload.put("fetched_items_count", outcome.fetchedItemsCount);
+        payload.put("completion_status", outcome.completionStatus);
+        if (outcome.message != null && !outcome.message.isBlank()) {
+            payload.put("message", truncateMessage(outcome.message, ctx));
+        }
+        if (outcome.errorDetail != null) {
+            payload.put("error_detail", outcome.errorDetail);
+        }
+        if (outcome.limitDetail != null) {
+            payload.put("limit_detail", outcome.limitDetail);
+        }
+        if (run.leaseExpiresAt > 0) {
+            payload.put("lease_expires_at", run.leaseExpiresAt);
+        }
+        if (run.lastHeartbeatAt > 0) {
+            payload.put("heartbeat_at", run.lastHeartbeatAt);
+        }
+        payload.put("updated_at", System.currentTimeMillis());
+        sendResultPayload(taskUuid, payload);
+    }
+
+    private String truncateMessage(String message, FetchTaskContext ctx) {
+        int maxChars = ctx != null ? ctx.getLimits().logMaxChars() : 8000;
+        return FetchRedaction.redactAndTruncate(message, maxChars);
+    }
+
+    /** 发送任务开始消息（event=started）。 */
+    private void sendStartedMessage(String taskUuid, String taskName, Integer taskSubType,
+                                    String attemptUuid, Integer attemptNo,
+                                    long leaseExpiresAt, long heartbeatAt) {
+        if (taskUuid == null || taskUuid.isBlank()) {
+            return;
+        }
+        JSONObject payload = new JSONObject();
+        payload.put("event", "started");
+        payload.put("task_uuid", taskUuid);
+        payload.put("task_name", taskName);
+        payload.put("task_sub_type", taskSubType);
+        payload.put("attempt_uuid", attemptUuid);
+        if (attemptNo != null) {
+            payload.put("attempt_no", attemptNo);
+        }
+        payload.put("status", "running");
+        payload.put("lease_expires_at", leaseExpiresAt);
+        payload.put("heartbeat_at", heartbeatAt);
+        payload.put("updated_at", System.currentTimeMillis());
+        sendResultPayload(taskUuid, payload);
+    }
+
+    /** 通过 RabbitMQ 发送任务/尝试事件（started/result）到结果交换机。 */
+    private void sendResultPayload(String taskUuid, JSONObject payload) {
+        // 结果交换机保持共用；结果路由键与任务队列一样按流量范围隔离，避免候选泳道的结果被主实例旧消费者抢走。
+        String routingKey = LaneQueueNames.qualify(
+                DomesticFetchRabbitConfig.FETCH_RESULT_ROUTING_KEY, trafficScopeId);
+        try {
+            if (log.isDebugEnabled()) {
+                log.debug("Sending fetch task message exchange={} routingKey={} payload={}",
+                        DomesticFetchRabbitConfig.FETCH_RESULT_EXCHANGE,
+                        routingKey,
+                        payload.toJSONString());
+            }
+            rabbitTemplate.convertAndSend(
+                    DomesticFetchRabbitConfig.FETCH_RESULT_EXCHANGE,
+                    routingKey,
+                    payload.toJSONString());
+        } catch (Exception e) {
+            log.error("Failed to send fetch task result for {}", taskUuid, e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> asMap(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (entry.getKey() != null) {
+                    out.put(String.valueOf(entry.getKey()), entry.getValue());
+                }
+            }
+            return out;
+        }
+        return null;
+    }
+
+    private String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    private List<String> toStringList(Object raw) {
+        if (raw == null) {
+            return List.of();
+        }
+        if (raw instanceof JSONArray arr) {
+            return arr.toJavaList(String.class);
+        }
+        if (raw instanceof Collection<?> collection) {
+            List<String> out = new ArrayList<>();
+            for (Object item : collection) {
+                if (item != null) {
+                    out.add(item.toString());
+                }
+            }
+            return out;
+        }
+        String text = raw.toString().trim();
+        if (text.isEmpty()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        for (String part : text.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                out.add(trimmed);
+            }
+        }
+        return out;
     }
 
     /** 将 yyyyMMdd 字符串或已有的 long/Number 转换为毫秒时间戳。解析失败时记录警告并返回 0L。 */
@@ -1000,41 +1892,4 @@ public class FetchTopicConsumer {
         return 0;
     }
 
-    /** 通过 RabbitMQ 发送任务执行结果，供 frontend 或其他服务消费并更新数据库状态 */
-    private void sendTaskResult(String taskUuid,
-                                String taskName,
-                                Integer taskSubType,
-                                int fetchedItemsCount,
-                                String message) {
-        if (taskUuid == null || taskUuid.isBlank()) {
-            if (log.isDebugEnabled()) {
-                log.debug("Skip sending task result because task_uuid is blank");
-            }
-            return;
-        }
-        JSONObject payload = new JSONObject();
-        payload.put("task_uuid", taskUuid);
-        payload.put("task_name", taskName);
-        payload.put("task_sub_type", taskSubType);
-        payload.put("fetched_items_count", fetchedItemsCount);
-        payload.put("status", fetchedItemsCount >= 0 ? "success" : "failure");
-        if (message != null && !message.isBlank()) {
-            payload.put("message", message);
-        }
-        payload.put("updated_at", System.currentTimeMillis());
-        try {
-            if (log.isDebugEnabled()) {
-                log.debug("Sending fetch task result exchange={} routingKey={} payload={}",
-                        DomesticFetchRabbitConfig.FETCH_RESULT_EXCHANGE,
-                        DomesticFetchRabbitConfig.FETCH_RESULT_ROUTING_KEY,
-                        payload.toJSONString());
-            }
-            rabbitTemplate.convertAndSend(
-                    DomesticFetchRabbitConfig.FETCH_RESULT_EXCHANGE,
-                    DomesticFetchRabbitConfig.FETCH_RESULT_ROUTING_KEY,
-                    payload.toJSONString());
-        } catch (Exception e) {
-            log.error("Failed to send fetch task result for {}", taskUuid, e);
-        }
-    }
 }

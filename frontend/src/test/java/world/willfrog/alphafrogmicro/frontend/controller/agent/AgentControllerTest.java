@@ -67,6 +67,7 @@ import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCreditGateway;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTracePartsService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTimelineMergeService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
+import world.willfrog.alphafrogmicro.frontend.service.audit.AdminOperationAuditService;
 
 import java.math.BigDecimal;
 import java.io.ByteArrayInputStream;
@@ -85,6 +86,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -237,6 +239,31 @@ class AgentControllerTest {
         ArgumentCaptor<world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest> captor =
                 ArgumentCaptor.forClass(world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest.class);
         verify(agentDubboService).createRun(captor.capture());
+    }
+
+    @Test
+    void create_shouldReturnSystemErrorWhenAuditWriteFailsAfterSuccess() {
+        AdminOperationAuditService auditService = mock(AdminOperationAuditService.class);
+        ReflectionTestUtils.setField(controller, "adminOperationAuditService", auditService);
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder()
+                        .setId("run-new")
+                        .setStatus("RUN_RECEIVED")
+                        .build()
+        );
+        doThrow(new RuntimeException("audit write failed"))
+                .when(auditService)
+                .recordAgentAction(any(), any(), any(), any(), any(), any());
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.SYSTEM_ERROR.getCode(), response.getCode());
+        assertEquals(AdminOperationAuditService.AUDIT_WRITE_FAILED_AFTER_SUCCESS, response.getMessage());
+        assertNull(response.getData());
+        verify(agentDubboService).createRun(any());
     }
 
     @Test

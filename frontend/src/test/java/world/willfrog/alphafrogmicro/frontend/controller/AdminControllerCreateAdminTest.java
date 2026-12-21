@@ -1,7 +1,9 @@
 package world.willfrog.alphafrogmicro.frontend.controller;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -26,6 +28,9 @@ import world.willfrog.alphafrogmicro.admin.idl.AdminCreateRequest;
 import world.willfrog.alphafrogmicro.admin.idl.AdminService;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
+import world.willfrog.alphafrogmicro.frontend.service.AdminConsoleAccess;
+import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityManager;
@@ -52,13 +57,16 @@ class AdminControllerCreateAdminTest {
     private AdminService adminService;
     @Mock
     private UserCapabilityResolver userCapabilityResolver;
+    @Mock
+    private AdminUserAccessService adminUserAccessService;
 
     private AdminController controller;
 
     @BeforeEach
     void setUp() {
-        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager, userCapabilityResolver);
+        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager, userCapabilityResolver, adminUserAccessService);
         ReflectionTestUtils.setField(controller, "adminService", adminService);
+        stubAdminAccess();
     }
 
     @Test
@@ -66,7 +74,7 @@ class AdminControllerCreateAdminTest {
         ResponseEntity<String> response = controller.create(null, createBody(STRONG_PASSWORD));
 
         assertEquals(403, response.getStatusCode().value());
-        assertEquals("Forbidden", response.getBody());
+        assertTrue(response.getBody().contains("\"errorCode\":\"FORBIDDEN\""));
         verify(adminService, never()).createAdmin(any());
     }
 
@@ -83,7 +91,7 @@ class AdminControllerCreateAdminTest {
         ResponseEntity<String> response = controller.create(authentication, createBody(STRONG_PASSWORD));
 
         assertEquals(403, response.getStatusCode().value());
-        assertEquals("Forbidden", response.getBody());
+        assertTrue(response.getBody().contains("\"errorCode\":\"FORBIDDEN\""));
         verify(adminService, never()).createAdmin(any());
     }
 
@@ -126,6 +134,29 @@ class AdminControllerCreateAdminTest {
         assertEquals(STRONG_PASSWORD, request.getPassword());
         assertEquals("second-admin@example.com", request.getEmail());
         assertEquals(TEST_MAGIC_PASSWORD, request.getMagicPassword());
+    }
+
+    private void stubAdminAccess() {
+        lenient().when(adminUserAccessService.isActiveAdmin(any())).thenAnswer(invocation -> {
+            Authentication authentication = invocation.getArgument(0);
+            if (authentication == null || !authentication.isAuthenticated()) {
+                return false;
+            }
+            List<User> users = userDao.getUserByUsername(authentication.getName());
+            if (users == null || users.isEmpty()) {
+                return false;
+            }
+            Integer userType = users.get(0).getUserType();
+            return userType != null && userType == 1127;
+        });
+        lenient().when(adminUserAccessService.requireAdminWrite(any())).thenAnswer(invocation -> {
+            Authentication authentication = invocation.getArgument(0);
+            if (!Boolean.TRUE.equals(adminUserAccessService.isActiveAdmin(authentication))) {
+                throw AdminAccessDeniedException.forbidden();
+            }
+            User user = userDao.getUserByUsername(authentication.getName()).get(0);
+            return new AdminConsoleAccess(user, "internal_admin", List.of("fetch_task"), true, false);
+        });
     }
 
     private Authentication adminAuthentication() {

@@ -170,6 +170,9 @@ public class AgentLlmProperties {
         private PythonWorkspace pythonWorkspace = new PythonWorkspace();
         private Workspace workspace = new Workspace();
         private Dataset dataset = new Dataset();
+        /** 运行轨迹长期留存的四项热配置与清理停用开关；整份快照随 agent-llm.json 热刷新。 */
+        @JsonAlias({"run-trace", "run_trace"})
+        private RunTrace runTrace = new RunTrace();
 
         public CallRawContent getCallRawContent() {
             return callRawContent;
@@ -201,6 +204,118 @@ public class AgentLlmProperties {
 
         public void setDataset(Dataset dataset) {
             this.dataset = dataset == null ? new Dataset() : dataset;
+        }
+
+        public RunTrace getRunTrace() {
+            return runTrace;
+        }
+
+        public void setRunTrace(RunTrace runTrace) {
+            this.runTrace = runTrace == null ? new RunTrace() : runTrace;
+        }
+    }
+
+    /**
+     * 运行轨迹长期留存的热配置段，对应 agent-llm.json 里的 {@code agent.runTrace}。
+     *
+     * <p>字段全部可空：没写时由 {@code AgentRunTraceSettings} 回退到默认值。调用方每次使用都从
+     * {@code AgentLlmLocalConfigLoader.current()} 取当前快照，因此 Nacos 改值后下一次写入或清理就生效，
+     * 已写入行的到期时间不重算。</p>
+     */
+    public static class RunTrace {
+        /** 保留天数，默认 180；写入每条记录时按当时热值计算 expires_at。 */
+        @JsonAlias({"retention-days", "retention_days"})
+        private Integer retentionDays;
+        /** 模型输出正文截断开关与字数；默认关闭，字数仅在开关打开且大于 0 时生效。 */
+        @JsonAlias({"model-output", "model_output"})
+        private ModelOutput modelOutput = new ModelOutput();
+        /** 原始请求响应字数上限，默认 1572864；只作用于长期明细写入服务。 */
+        @JsonAlias({"raw-http-max-chars", "raw_http_max_chars"})
+        private Integer rawHttpMaxChars;
+        /** 工具输出字数上限，默认 100000；只作用于长期明细写入服务。 */
+        @JsonAlias({"tool-output-max-chars", "tool_output_max_chars"})
+        private Integer toolOutputMaxChars;
+        /** 清理任务停用开关；默认开启（true），热读，每次执行前读取。 */
+        private Cleanup cleanup = new Cleanup();
+
+        public Integer getRetentionDays() {
+            return retentionDays;
+        }
+
+        public void setRetentionDays(Integer retentionDays) {
+            this.retentionDays = retentionDays;
+        }
+
+        public ModelOutput getModelOutput() {
+            return modelOutput;
+        }
+
+        public void setModelOutput(ModelOutput modelOutput) {
+            this.modelOutput = modelOutput == null ? new ModelOutput() : modelOutput;
+        }
+
+        public Integer getRawHttpMaxChars() {
+            return rawHttpMaxChars;
+        }
+
+        public void setRawHttpMaxChars(Integer rawHttpMaxChars) {
+            this.rawHttpMaxChars = rawHttpMaxChars;
+        }
+
+        public Integer getToolOutputMaxChars() {
+            return toolOutputMaxChars;
+        }
+
+        public void setToolOutputMaxChars(Integer toolOutputMaxChars) {
+            this.toolOutputMaxChars = toolOutputMaxChars;
+        }
+
+        public Cleanup getCleanup() {
+            return cleanup;
+        }
+
+        public void setCleanup(Cleanup cleanup) {
+            this.cleanup = cleanup == null ? new Cleanup() : cleanup;
+        }
+    }
+
+    /** 模型输出正文长期留存的截断配置。 */
+    public static class ModelOutput {
+        /** 是否启用截断，默认 false（保存完整原文）。 */
+        @JsonAlias({"truncate-enabled", "truncate_enabled"})
+        private Boolean truncateEnabled;
+        /** 截断字数，默认 0；仅开关打开且大于 0 时生效。 */
+        @JsonAlias({"max-chars", "max_chars"})
+        private Integer maxChars;
+
+        public Boolean getTruncateEnabled() {
+            return truncateEnabled;
+        }
+
+        public void setTruncateEnabled(Boolean truncateEnabled) {
+            this.truncateEnabled = truncateEnabled;
+        }
+
+        public Integer getMaxChars() {
+            return maxChars;
+        }
+
+        public void setMaxChars(Integer maxChars) {
+            this.maxChars = maxChars;
+        }
+    }
+
+    /** 运行轨迹到期清理的运维开关。 */
+    public static class Cleanup {
+        /** 是否允许清理，默认 true；停用后到期数据不删除，重新打开后下一次扫描继续。 */
+        private Boolean enabled;
+
+        public Boolean getEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(Boolean enabled) {
+            this.enabled = enabled;
         }
     }
 

@@ -100,6 +100,9 @@ public class SecurityConfig {
                         // 保证未登录可以访问 /admin/login。创建管理员不在这里放行，未登录请求由下面的 /admin/** 要求认证。
                         .requestMatchers(AntPathRequestMatcher.antMatcher("/admin/login"))
                         .permitAll()
+                        .requestMatchers(AntPathRequestMatcher.antMatcher("/admin/console/login"))
+                        .permitAll()
+                        .requestMatchers("/admin/console/**").authenticated()
                         .requestMatchers("/admin/**").authenticated()
                         .requestMatchers("/auth/**").authenticated()
                         .requestMatchers("/api/auth/**").authenticated()

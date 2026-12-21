@@ -10,6 +10,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
+import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AdminArchiveStream;
 import world.willfrog.alphafrogmicro.frontend.service.agent.ArchiveProxyLog;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveOssUnavailableException;
@@ -20,6 +21,8 @@ import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.*;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
+import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityManager;
@@ -50,6 +53,7 @@ public class AdminController {
     private final UserDao userDao;
     private final AuthObservabilityManager authObservabilityManager;
     private final UserCapabilityResolver userCapabilityResolver;
+    private final AdminUserAccessService adminUserAccessService;
 
     @DubboReference
     private AdminService adminService;
@@ -60,7 +64,7 @@ public class AdminController {
     @PostMapping("/login")
     public ResponseEntity<String> login(@RequestBody Map<String, Object> loginRequest) {
         if (!rateLimitingService.tryAcquire("auth")) {
-            return ResponseEntity.status(429).body("Too many login attempts, please try again later");
+            return loginError(429, "RATE_LIMITED", "Too many login attempts, please try again later");
         }
 
         String username;
@@ -69,14 +73,14 @@ public class AdminController {
             username = (String) loginRequest.get("username");
             password = (String) loginRequest.get("password");
         } catch (Exception e) {
-            return ResponseEntity.badRequest().body("Invalid request body format");
+            return loginError(400, "INVALID_REQUEST", "Invalid request body format");
         }
 
         if (username == null || username.trim().isEmpty() || password == null || password.trim().isEmpty()) {
-            return ResponseEntity.badRequest().body("Username and password are required");
+            return loginError(400, "INVALID_REQUEST", "Username and password are required");
         }
         if (authService.checkIfLoggedIn(username)) {
-            return ResponseEntity.badRequest().body("User already logged in");
+            return loginError(400, "USER_ALREADY_LOGGED_IN", "User already logged in");
         }
 
         AdminLoginResponse response = adminService.validateAdminLogin(
@@ -86,7 +90,7 @@ public class AdminController {
                         .build()
         );
         if (!response.getValid()) {
-            return ResponseEntity.badRequest().body(response.getMessage());
+            return loginError(400, loginErrorCode(response.getMessage()), response.getMessage());
         }
 
         authService.markAsLoggedIn(username);
@@ -96,16 +100,16 @@ public class AdminController {
         } catch (AuthService.SessionStoreUnavailableException e) {
             log.error("Admin login session store unavailable: {}", username, e);
             authService.clearOnlineMark(username);
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body("登录状态服务暂时不可用，请稍后重试");
+            return loginError(503, "AUTH_STORE_UNAVAILABLE", "登录状态服务暂时不可用，请稍后重试");
         }
     }
 
     @PostMapping("/create")
     public ResponseEntity<String> create(Authentication authentication,
                                          @RequestBody Map<String, Object> createRequest) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body("Forbidden");
+        ResponseEntity<String> denied = denyWriteString(authentication);
+        if (denied != null) {
+            return denied;
         }
         if (!rateLimitingService.tryAcquire("auth")) {
             return ResponseEntity.status(429).body("Too many attempts, please try again later");
@@ -141,8 +145,9 @@ public class AdminController {
     @PostMapping("/delete")
     public ResponseEntity<String> delete(Authentication authentication,
                                          @RequestBody Map<String, Object> deleteRequest) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body("Forbidden");
+        ResponseEntity<String> denied = denyWriteString(authentication);
+        if (denied != null) {
+            return denied;
         }
 
         String magicPassword;
@@ -181,8 +186,9 @@ public class AdminController {
     @PostMapping("/invite-codes")
     public ResponseEntity<Map<String, Object>> createInviteCode(Authentication authentication,
                                                                 @RequestBody(required = false) Map<String, Object> request) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).build();
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         Integer expiresInHours = null;
         if (request != null && request.get("expiresInHours") instanceof Number hours) {
@@ -199,9 +205,11 @@ public class AdminController {
     }
 
     @GetMapping("/overall")
-    public ResponseEntity<Map<String, Long>> overall(Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).build();
+    public ResponseEntity<?> overall(Authentication authentication) {
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        if (denied != null) {
+            return denied;
         }
 
         AdminOverallResponse response = adminService.getAdminOverall(AdminOverallRequest.newBuilder().build());
@@ -221,8 +229,10 @@ public class AdminController {
                                                     @RequestParam(required = false) String userId,
                                                     @RequestParam(required = false, defaultValue = "1") Integer page,
                                                     @RequestParam(required = false, defaultValue = "20") Integer pageSize) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_COST_AUDIT);
+        if (denied != null) {
+            return denied;
         }
 
         ListCreditApplicationsResponse response = adminService.listCreditApplications(
@@ -252,8 +262,10 @@ public class AdminController {
     @GetMapping("/credit-applications/{applicationId}")
     public ResponseEntity<?> getCreditApplication(Authentication authentication,
                                                   @PathVariable String applicationId) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_COST_AUDIT);
+        if (denied != null) {
+            return denied;
         }
         GetCreditApplicationResponse response = adminService.getCreditApplication(
                 GetCreditApplicationRequest.newBuilder()
@@ -307,8 +319,10 @@ public class AdminController {
                                               @RequestParam(required = false) String sourceId,
                                               @RequestParam(required = false, defaultValue = "1") Integer page,
                                               @RequestParam(required = false, defaultValue = "20") Integer pageSize) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_COST_AUDIT);
+        if (denied != null) {
+            return denied;
         }
         ListCreditLedgerResponse response = adminService.listCreditLedger(
                 ListCreditLedgerRequest.newBuilder()
@@ -353,8 +367,10 @@ public class AdminController {
                                        @RequestParam(required = false) String status,
                                        @RequestParam(required = false, defaultValue = "1") Integer page,
                                        @RequestParam(required = false, defaultValue = "20") Integer pageSize) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        if (denied != null) {
+            return denied;
         }
         ListUsersResponse response = adminService.listUsers(
                 ListUsersRequest.newBuilder()
@@ -382,8 +398,9 @@ public class AdminController {
     public ResponseEntity<?> updateUserRole(Authentication authentication,
                                             @PathVariable String userId,
                                             @RequestBody Map<String, Object> requestBody) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         Long userIdLong;
         try {
@@ -434,8 +451,9 @@ public class AdminController {
     public ResponseEntity<?> updateUserStatus(Authentication authentication,
                                               @PathVariable String userId,
                                               @RequestBody Map<String, Object> requestBody) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         String targetStatus = requestBody == null ? "" : nvl(requestBody.get("targetStatus"));
         String reason = requestBody == null ? "" : nvl(requestBody.get("reason"));
@@ -498,8 +516,9 @@ public class AdminController {
                                                        String idempotencyKey,
                                                        Map<String, Object> requestBody,
                                                        boolean approve) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             return ResponseEntity.badRequest().body(Map.of("error", "Idempotency-Key is required"));
@@ -643,8 +662,9 @@ public class AdminController {
     @PostMapping("/debug/auth-observability/enable")
     public ResponseEntity<?> enableAuthObservability(Authentication authentication,
                                                     @RequestBody Map<String, Object> request) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         User adminUser = authService.getUserByUsername(authentication.getName());
         String operator = adminUser == null || adminUser.getUserId() == null
@@ -681,8 +701,9 @@ public class AdminController {
     @PostMapping("/debug/auth-observability/disable")
     public ResponseEntity<?> disableAuthObservability(Authentication authentication,
                                                      @RequestBody(required = false) Map<String, Object> request) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         String debugSessionId = request == null ? null : nvl(request.get("debugSessionId"));
         boolean disabled = authObservabilityManager.disable(debugSessionId, "ADMIN_DISABLED");
@@ -691,8 +712,10 @@ public class AdminController {
 
     @GetMapping("/debug/auth-observability/status")
     public ResponseEntity<?> authObservabilityStatus(Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        if (denied != null) {
+            return denied;
         }
         return ResponseEntity.ok(authObservabilityManager.buildStatus());
     }
@@ -723,8 +746,10 @@ public class AdminController {
                                            @RequestParam(required = false, defaultValue = "1") Integer page,
                                            @RequestParam(required = false, defaultValue = "20") Integer pageSize,
                                            @RequestParam(required = false, defaultValue = "30") Integer days) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
+        if (denied != null) {
+            return denied;
         }
         ListAdminAgentRunsResponse response = adminService.listAgentRuns(
                 ListAdminAgentRunsRequest.newBuilder()
@@ -752,8 +777,10 @@ public class AdminController {
     @GetMapping("/agent-runs/{runId}")
     public ResponseEntity<?> getAgentRun(Authentication authentication,
                                          @PathVariable String runId) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
+        if (denied != null) {
+            return denied;
         }
         GetAdminAgentRunResponse response = adminService.getAgentRun(
                 GetAdminAgentRunRequest.newBuilder()
@@ -848,8 +875,9 @@ public class AdminController {
     public ResponseEntity<?> stopAgentRun(Authentication authentication,
                                           @PathVariable String runId,
                                           @RequestBody(required = false) Map<String, Object> requestBody) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         User adminUser = authService.getUserByUsername(authentication.getName());
         String operatorId = adminUser == null || adminUser.getUserId() == null ? "" : String.valueOf(adminUser.getUserId());
@@ -876,8 +904,10 @@ public class AdminController {
 
     @GetMapping("/system-config")
     public ResponseEntity<?> getSystemConfig(Authentication authentication) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyReadMap(
+                authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        if (denied != null) {
+            return denied;
         }
         GetSystemConfigResponse response = adminService.getSystemConfig(
                 GetSystemConfigRequest.newBuilder().build()
@@ -897,8 +927,9 @@ public class AdminController {
     @PutMapping("/system-config")
     public ResponseEntity<?> updateSystemConfig(Authentication authentication,
                                                 @RequestBody Map<String, Object> requestBody) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         String key = requestBody == null ? "" : nvl(requestBody.get("key"));
         String value = requestBody == null ? "" : nvl(requestBody.get("value"));
@@ -931,8 +962,9 @@ public class AdminController {
                                               @PathVariable String userId,
                                               @RequestHeader("Idempotency-Key") String idempotencyKey,
                                               @RequestBody Map<String, Object> requestBody) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             return ResponseEntity.badRequest().body(Map.of("error", "Idempotency-Key is required"));
@@ -978,8 +1010,9 @@ public class AdminController {
     public ResponseEntity<?> addUserCredit(Authentication authentication,
                                            @RequestHeader("Idempotency-Key") String idempotencyKey,
                                            @RequestBody Map<String, Object> requestBody) {
-        if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        ResponseEntity<Map<String, Object>> denied = denyWriteMap(authentication);
+        if (denied != null) {
+            return denied;
         }
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             return ResponseEntity.badRequest().body(Map.of("error", "Idempotency-Key is required"));
@@ -1062,21 +1095,71 @@ public class AdminController {
     }
 
     private boolean isAdmin(Authentication authentication) {
-        if (authentication == null || !authentication.isAuthenticated()) {
-            return false;
+        return adminUserAccessService.isActiveAdmin(authentication);
+    }
+
+    private ResponseEntity<String> denyWriteString(Authentication authentication) {
+        try {
+            adminUserAccessService.requireAdminWrite(authentication);
+            return null;
+        } catch (AdminAccessDeniedException e) {
+            return ResponseEntity.status(e.status()).body(toErrorJson(e));
         }
-        String username = authentication.getName();
-        List<User> users = userDao.getUserByUsername(username);
-        if (users.isEmpty()) {
-            return false;
+    }
+
+    private ResponseEntity<Map<String, Object>> denyWriteMap(Authentication authentication) {
+        try {
+            adminUserAccessService.requireAdminWrite(authentication);
+            return null;
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
-        User user = users.get(0);
-        Integer userType = user.getUserType();
-        if (userType == null || userType != ADMIN_USER_TYPE) {
-            return false;
+    }
+
+    private ResponseEntity<Map<String, Object>> denyReadMap(Authentication authentication, String section) {
+        try {
+            adminUserAccessService.requireConsoleRead(authentication, section);
+            return null;
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
-        String status = user.getStatus();
-        return status == null || status.isBlank() || STATUS_ACTIVE.equalsIgnoreCase(status);
+    }
+
+    private ResponseEntity<String> loginError(int status, String errorCode, String message) {
+        return ResponseEntity.status(status).body(toErrorJson(errorCode, message));
+    }
+
+    private static String loginErrorCode(String message) {
+        if (message == null) {
+            return "INVALID_REQUEST";
+        }
+        return switch (message) {
+            case "User already logged in" -> "USER_ALREADY_LOGGED_IN";
+            case "Admin account not found" -> "ADMIN_NOT_FOUND";
+            case "Account is not an admin" -> "NOT_ADMIN";
+            case "Admin account is disabled" -> "ACCOUNT_DISABLED";
+            case "Invalid credentials" -> "INVALID_CREDENTIALS";
+            default -> "INVALID_REQUEST";
+        };
+    }
+
+    private String toErrorJson(AdminAccessDeniedException e) {
+        return toErrorJson(e.errorCode(), e.getMessage());
+    }
+
+    private String toErrorJson(String errorCode, String message) {
+        try {
+            Map<String, Object> body = new HashMap<>();
+            body.put("error", message == null ? "" : message);
+            body.put("errorCode", errorCode == null ? "INTERNAL_ERROR" : errorCode);
+            return OUTBOUND_JSON.writeValueAsString(body);
+        } catch (Exception e) {
+            return "{\"error\":\"Forbidden\",\"errorCode\":\"FORBIDDEN\"}";
+        }
+    }
+
+    private ResponseEntity<?> forbiddenJson() {
+        return ResponseEntity.status(403).body(Map.of("error", "Forbidden", "errorCode", "FORBIDDEN"));
     }
 
     private String nvl(Object value) {

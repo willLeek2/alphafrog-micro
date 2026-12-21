@@ -156,6 +156,8 @@ public class UserCapabilityResolver {
                 .allowContextOverride(allowContext)
                 .allowCustomProvider(allowProvider)
                 .allowAdminDiagnostics(allowAdmin)
+                .adminConsoleSections(template == null ? List.of() : template.adminConsoleSections())
+                .allowAdminWrite(template != null && template.allowAdminWrite())
                 .build();
     }
 
@@ -178,8 +180,20 @@ public class UserCapabilityResolver {
         return laneId != null && catalog.testCaptureLlmLaneIds.contains(laneId);
     }
 
+    /**
+     * 管理员身份仍以 {@code user_type == 1127} 为准。缺 {@code role_key}、未知角色或历史默认
+     * {@code general_research} 一律按 {@code internal_admin} 解析，避免落到普通投研角色。
+     * 库里的 {@code internal_admin} / {@code internal_admin_readonly} 用于能力细分。
+     */
     private String resolveRoleKey(User user, Catalog catalog) {
         if (user != null && user.getUserType() != null && user.getUserType() == UserCapabilities.ADMIN_USER_TYPE) {
+            String stored = user.getRoleKey();
+            if (UserCapabilities.INTERNAL_ADMIN_READONLY_ROLE_KEY.equals(stored)
+                    || UserCapabilities.INTERNAL_ADMIN_ROLE_KEY.equals(stored)) {
+                if (catalog.roles.containsKey(stored)) {
+                    return stored;
+                }
+            }
             return UserCapabilities.INTERNAL_ADMIN_ROLE_KEY;
         }
         String roleKey = user == null ? null : user.getRoleKey();
@@ -323,6 +337,12 @@ public class UserCapabilityResolver {
                         ? RoleCapabilityDefaults.DEFAULT_RETRIEVAL_SOURCES
                         : existing.allowedRetrievalSources();
             }
+            List<String> adminConsoleSections = readOptionalStringList(node, "adminConsoleSections");
+            if (adminConsoleSections == null) {
+                adminConsoleSections = existing == null ? List.of() : existing.adminConsoleSections();
+            }
+            boolean allowAdminWrite = Boolean.TRUE.equals(readBooleanOrDefault(node, "allowAdminWrite",
+                    existing == null ? Boolean.FALSE : existing.allowAdminWrite()));
             return new RoleCapabilityDefaults.RoleTemplate(
                     displayName,
                     tier,
@@ -343,7 +363,9 @@ public class UserCapabilityResolver {
                     readBooleanOrDefault(node, "allowAdminDiagnostics",
                             existing == null ? fallbackDebug : existing.allowAdminDiagnostics()),
                     allowedSearchSources,
-                    allowedRetrievalSources
+                    allowedRetrievalSources,
+                    adminConsoleSections,
+                    allowAdminWrite
             );
         }
 

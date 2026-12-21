@@ -17,6 +17,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.dao.user.UserInviteCodeDao;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.config.JwtConfig;
 import world.willfrog.alphafrogmicro.frontend.model.AuthErrorCodes;
 import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityManager;
@@ -257,6 +258,19 @@ class AuthServiceSessionTest {
                 ReflectionTestUtils.invokeMethod(authService, "mapDuplicateConstraint", emailmaster));
         assertEquals(Integer.valueOf(AuthService.RESULT_EMAIL_EXISTS),
                 ReflectionTestUtils.invokeMethod(authService, "mapDuplicateConstraint", emailKey));
+    }
+
+    @Test
+    void emptyStatusIsNotActive() {
+        User empty = new User();
+        empty.setStatus("");
+        assertFalse(authService.isUserActive(empty));
+        User missing = new User();
+        missing.setStatus(null);
+        assertFalse(authService.isUserActive(missing));
+        User active = new User();
+        active.setStatus("ACTIVE");
+        assertTrue(authService.isUserActive(active));
     }
 
     private Claims claims(String token) {

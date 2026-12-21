@@ -21,10 +21,13 @@ import world.willfrog.agent.platform.finance.FinanceMethodResolverClient.ErrorKi
 import world.willfrog.agent.platform.finance.FinanceMethodResolverClient.Ok;
 import world.willfrog.agent.platform.finance.FinanceMethodResolverClient.ResolverResult;
 import world.willfrog.agent.platform.finance.FinanceMethodResolverClient.TechnicalError;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,13 +36,22 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -557,6 +569,199 @@ class FinanceMethodResolverModelServiceTest {
                                 && "resolver-model".equals(map.get("resolver_model"))
                                 && "openai-compatible".equals(map.get("resolver_provider"))),
                 any());
+    }
+
+    // ── 运行轨迹长期留存：Finance 补记分支成功写入、去重、异常隔离 ──
+
+    @Test
+    void resolve_shouldWriteTraceDetailOnceInFallbackBranchWithRecordedTraceIdAndPrompt() {
+        AgentContext.setRunId("run-fin-trace");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        when(model.chat(anyList())).thenReturn(jsonResponseWithThinking(VALID_JSON, "先想一下"));
+        when(observabilityService.recordLlmCall(
+                eq("run-fin-trace"), eq(FinanceMethodResolverModelService.STAGE),
+                any(), anyLong(), anyLong(), anyLong(), eq("https://example.com/v1"), eq("resolver-model"),
+                isNull(), any(), eq(VALID_JSON))).thenReturn("trace-fin-1");
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        service.setTraceDetailWriter(writer);
+
+        OffsetDateTime before = OffsetDateTime.now();
+        ResolverResult result;
+        try (AgentRunTraceTestSupport.LogCapture capture =
+                     new AgentRunTraceTestSupport.LogCapture(FinanceMethodResolverModelService.class.getName())) {
+            result = service.resolve("my query", "my context", "catalog-text");
+            assertTrue(capture.messages().stream().anyMatch(m -> m.contains("RAW_HTTP 降级为缺失")),
+                    capture.messages().toString());
+        }
+        OffsetDateTime after = OffsetDateTime.now();
+
+        assertInstanceOf(Ok.class, result);
+        ArgumentCaptor<OffsetDateTime> occurredCaptor = ArgumentCaptor.forClass(OffsetDateTime.class);
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> reasoningCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> outputCaptor = ArgumentCaptor.forClass(String.class);
+        verify(writer, times(1)).writeModelCall(
+                eq("run-fin-trace"), eq("trace-fin-1"), occurredCaptor.capture(), promptCaptor.capture(),
+                reasoningCaptor.capture(), outputCaptor.capture(), isNull());
+        assertNotNull(occurredCaptor.getValue());
+        assertFalse(occurredCaptor.getValue().isBefore(before.minusSeconds(1)));
+        assertFalse(occurredCaptor.getValue().isAfter(after.plusSeconds(1)));
+        String prompt = promptCaptor.getValue();
+        assertTrue(prompt.contains("\"role\":\"system\""), prompt);
+        assertTrue(prompt.contains("You are a financial method resolver."), prompt);
+        assertTrue(prompt.contains("catalog-text"), prompt);
+        assertTrue(prompt.contains("\"role\":\"user\""), prompt);
+        assertTrue(prompt.contains("my query"), prompt);
+        assertTrue(prompt.contains("my context"), prompt);
+        assertEquals("先想一下", reasoningCaptor.getValue());
+        assertEquals(VALID_JSON, outputCaptor.getValue());
+        assertEquals(1L, service.rawHttpDegradedCount());
+    }
+
+    @Test
+    void resolve_shouldNotWriteTraceDetailWhenProviderTraceAlreadyRecorded() {
+        AgentContext.setRunId("run-fin-enrich");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        when(model.chat(anyList())).thenAnswer(invocation -> {
+            AgentContext.setLastRecordedLlmTraceId("provider-trace-1");
+            return jsonResponseWithThinking(VALID_JSON, "provider-thinking");
+        });
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        service.setTraceDetailWriter(writer);
+
+        ResolverResult result = service.resolve("my query", null, "catalog-text");
+
+        assertInstanceOf(Ok.class, result);
+        verify(observabilityService).enrichLlmTrace(eq("run-fin-enrich"), eq("provider-trace-1"),
+                isNull(), eq(VALID_JSON), any());
+        verify(observabilityService, never()).recordLlmCall(anyString(), anyString(), any(), anyLong(), anyLong(),
+                anyLong(), anyString(), anyString(), any(), any(), anyString());
+        verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0L, service.rawHttpDegradedCount());
+    }
+
+    @Test
+    void resolve_shouldNotWriteTraceDetailWhenProviderLongTermAlreadyWritten() {
+        AgentContext.setRunId("run-fin-marker");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        when(model.chat(anyList())).thenAnswer(invocation -> {
+            // 模拟 OpenRouter/DashScope 入口成功路径已尝试写长期明细，但 observability 未记录 trace 的边界情况。
+            ModelCallTraceHooks.markProviderTraceWritten();
+            return jsonResponseWithThinking(VALID_JSON, null);
+        });
+        when(observabilityService.recordLlmCall(anyString(), anyString(), any(), anyLong(), anyLong(), anyLong(),
+                anyString(), anyString(), isNull(), any(), anyString())).thenReturn("trace-fin-fallback");
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        service.setTraceDetailWriter(writer);
+
+        ResolverResult result = service.resolve("my query", null, "catalog-text");
+
+        assertInstanceOf(Ok.class, result);
+        verify(observabilityService).recordLlmCall(anyString(), eq(FinanceMethodResolverModelService.STAGE), any(),
+                anyLong(), anyLong(), anyLong(), eq("https://example.com/v1"), eq("resolver-model"), isNull(),
+                any(), eq(VALID_JSON));
+        verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0L, service.rawHttpDegradedCount());
+    }
+
+    @Test
+    void resolve_shouldReturnOkWhenTraceDetailWriterThrows() {
+        AgentContext.setRunId("run-fin-writer-error");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        when(model.chat(anyList())).thenReturn(jsonResponse(VALID_JSON));
+        when(observabilityService.recordLlmCall(anyString(), anyString(), any(), anyLong(), anyLong(), anyLong(),
+                anyString(), anyString(), isNull(), any(), anyString())).thenReturn("trace-fin-error");
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        doThrow(new RuntimeException("writer boom")).when(writer)
+                .writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        service.setTraceDetailWriter(writer);
+
+        ResolverResult result = service.resolve("my query", null, "catalog-text");
+
+        assertInstanceOf(Ok.class, result);
+        verify(writer, times(1)).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void resolve_shouldNotWriteTraceDetailWhenModelFails() {
+        AgentContext.setRunId("run-fin-fail");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        when(model.chat(anyList())).thenThrow(new IllegalStateException("boom"));
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        service.setTraceDetailWriter(writer);
+
+        ResolverResult result = service.resolve("my query", null, "catalog-text");
+
+        assertInstanceOf(TechnicalError.class, result);
+        verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0L, service.rawHttpDegradedCount());
+    }
+
+    @Test
+    void resolve_shouldRethrowBlockedBeforeAnyTraceDetailWrite() {
+        AgentContext.setRunId("run-fin-blocked");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        ModelSendBlockedException blocked = new ModelSendBlockedException(
+                ModelSendBlocked.PROMPT_UNREADABLE, "提示词不可读");
+        when(model.chat(anyList())).thenThrow(blocked);
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        service.setTraceDetailWriter(writer);
+
+        ModelSendBlockedException thrown = assertThrows(ModelSendBlockedException.class,
+                () -> service.resolve("my query", null, "catalog-text"));
+
+        assertSame(blocked, thrown);
+        verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0L, service.rawHttpDegradedCount());
+    }
+
+    @Test
+    void resolve_shouldRethrowBlockedWhenTraceDetailWriterThrowsError() {
+        AgentContext.setRunId("run-fin-blocked-writer-error");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        ModelSendBlockedException blocked = new ModelSendBlockedException(
+                ModelSendBlocked.PROMPT_UNREADABLE, "提示词不可读");
+        when(model.chat(anyList())).thenThrow(blocked);
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        // 本用例模型调用已抛阻断异常，写入服务不会被调用；用 lenient 桩模拟“写入服务一旦被调用就会抛 Error”，
+        // 断言阻断异常仍优先原样抛出且写入确实未发生。
+        lenient().doThrow(new OutOfMemoryError("simulated")).when(writer)
+                .writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        service.setTraceDetailWriter(writer);
+
+        ModelSendBlockedException thrown = assertThrows(ModelSendBlockedException.class,
+                () -> service.resolve("my query", null, "catalog-text"));
+
+        assertSame(blocked, thrown);
+        verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0L, service.rawHttpDegradedCount());
+    }
+
+    @Test
+    void resolve_shouldSkipTraceDetailWhenRunIdBlankAndLogWarning() {
+        FinanceMethodResolverModelService service = serviceWithModel();
+        // 夹具在构造服务时可能补默认 runId；构造后再清空，模拟真正缺失运行上下文的场景。
+        AgentContext.clear();
+        when(model.chat(anyList())).thenReturn(jsonResponse(VALID_JSON));
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        service.setTraceDetailWriter(writer);
+
+        try (AgentRunTraceTestSupport.LogCapture capture =
+                     new AgentRunTraceTestSupport.LogCapture(FinanceMethodResolverModelService.class.getName())) {
+            ResolverResult result = service.resolve("my query", null, "catalog-text");
+
+            assertInstanceOf(Ok.class, result);
+            assertTrue(capture.messages().stream().anyMatch(m -> m.contains("runId 为空")),
+                    capture.messages().toString());
+        }
+        verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        verify(observabilityService, never()).recordLlmCall(anyString(), anyString(), any(), anyLong(), anyLong(),
+                anyLong(), anyString(), anyString(), any(), any(), anyString());
+    }
+
+    private ChatResponse jsonResponseWithThinking(String text, String thinking) {
+        AiMessage message = AiMessage.builder().text(text).thinking(thinking).build();
+        return ChatResponse.builder().aiMessage(message).build();
     }
 
     private void presetOuterContext() {

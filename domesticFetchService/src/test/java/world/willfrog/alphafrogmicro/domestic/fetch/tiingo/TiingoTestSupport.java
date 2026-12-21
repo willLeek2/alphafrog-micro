@@ -53,6 +53,7 @@ final class TiingoTestSupport {
         return RestClient.builder()
                 .baseUrl(server.url("/").toString())
                 .requestFactory(factory)
+                .requestInterceptor(TiingoClient.requestLoggingInterceptor())
                 .build();
     }
 

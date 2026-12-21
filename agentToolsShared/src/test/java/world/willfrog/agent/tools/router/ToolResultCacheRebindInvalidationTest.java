@@ -141,6 +141,8 @@ class ToolResultCacheRebindInvalidationTest {
         assertTrue(outcome.getResult().contains("raw_new"), "必须返回 rebind 后的结果");
         assertTrue(outcome.getCacheMeta().isHit(), "成功 rebind 仍是 cache hit");
         assertFalse(loaderCalled.get(), "rebind 成功时绝不回源");
+        assertTrue(outcome.isObservabilityCompressed(), "压缩缓存命中必须标记压缩信封");
+        assertEquals("raw_new", outcome.getObservabilityRawRef(), "rawRef 取 rebind 后信封里的值");
         verify(redisTemplate, never()).delete(anyString());
     }
 
@@ -161,6 +163,7 @@ class ToolResultCacheRebindInvalidationTest {
 
         assertTrue(outcome.getCacheMeta().isHit());
         assertFalse(loaderCalled.get());
+        assertFalse(outcome.isObservabilityCompressed(), "普通缓存命中不是压缩信封");
         verify(compactionService, never()).rebindForCacheHit(anyString(), any(RawPayloadLocator.class));
         verify(redisTemplate, never()).delete(anyString());
     }

@@ -115,6 +115,8 @@ import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCreditGateway;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTracePartsService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTimelineMergeService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
+import world.willfrog.alphafrogmicro.common.pojo.agent.AdminOperationActions;
+import world.willfrog.alphafrogmicro.frontend.service.audit.AdminOperationAuditService;
 
 import java.util.Optional;
 
@@ -161,6 +163,9 @@ public class AgentController {
 
     @Autowired(required = false)
     private WorkspaceArchiveWebService workspaceArchiveWebService;
+
+    @Autowired(required = false)
+    private AdminOperationAuditService adminOperationAuditService;
 
     private AgentDubboService resolveService() {
         return agentDubboServiceLangchain;
@@ -326,14 +331,29 @@ public class AgentController {
                             .setWorkspaceRestoreLogicalWorkspaceId(
                                     nvl(request.workspaceRestoreLogicalWorkspaceId()))
                             .build());
+            String auditError = recordAgentAudit(
+                    caller.user(),
+                    AdminOperationActions.RUN_START,
+                    AdminOperationActions.TARGET_AGENT_RUN,
+                    run.getId(),
+                    AdminOperationActions.RESULT_SUCCESS);
+            if (auditError != null) {
+                return ResponseWrapper.systemError(auditError);
+            }
             return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (AgentPermissionDeniedException e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.RUN_START,
+                    AdminOperationActions.TARGET_AGENT_RUN, "", AdminOperationActions.RESULT_DENIED);
             throw e;
         } catch (AgentSourceInvalidException e) {
             throw e;
         } catch (RpcException e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.RUN_START,
+                    AdminOperationActions.TARGET_AGENT_RUN, "", AdminOperationActions.RESULT_FAILED);
             return handleRpcError(e, "创建 agent run");
         } catch (Exception e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.RUN_START,
+                    AdminOperationActions.TARGET_AGENT_RUN, "", AdminOperationActions.RESULT_FAILED);
             return handleError(e, "创建 agent run");
         }
     }
@@ -1683,6 +1703,15 @@ public class AgentController {
             ExportAgentRunResponse resp = resolveService().exportRun(
                     ExportAgentRunRequest.newBuilder().setUserId(userId).setId(runId).setFormat(nvl(format)).build()
             );
+            String auditError = recordAgentAudit(
+                    caller.user(),
+                    AdminOperationActions.EXPORT_DATA,
+                    AdminOperationActions.TARGET_EXPORT,
+                    resp.getExportId(),
+                    AdminOperationActions.RESULT_SUCCESS);
+            if (auditError != null) {
+                return ResponseWrapper.systemError(auditError);
+            }
             return ResponseWrapper.success(new AgentExportResponse(
                     resp.getExportId(),
                     resp.getStatus(),
@@ -1690,8 +1719,12 @@ public class AgentController {
                     emptyToNull(resp.getMessage())
             ));
         } catch (RpcException e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.EXPORT_DATA,
+                    AdminOperationActions.TARGET_EXPORT, runId, AdminOperationActions.RESULT_FAILED);
             return handleRpcError(e, "导出 agent run");
         } catch (Exception e) {
+            recordAgentAudit(caller.user(), AdminOperationActions.EXPORT_DATA,
+                    AdminOperationActions.TARGET_EXPORT, runId, AdminOperationActions.RESULT_FAILED);
             return handleError(e, "导出 agent run");
         }
     }
@@ -2595,5 +2628,25 @@ public class AgentController {
             return null;
         }
         return value;
+    }
+
+    /**
+     * 编排侧调用结束后写人工操作审计。业务已成功但插入失败时返回给调用方的提示文案；
+     * 其他结果的写入失败只记日志，不改变已经返回的业务错误。
+     */
+    private String recordAgentAudit(User user, String action, String targetType, String targetId, String result) {
+        if (adminOperationAuditService == null) {
+            return null;
+        }
+        try {
+            adminOperationAuditService.recordAgentAction(user, action, targetType, targetId, result, Map.of());
+            return null;
+        } catch (Exception e) {
+            log.error("写入人工操作审计失败 action={} targetId={} result={}", action, targetId, result, e);
+            if (AdminOperationActions.RESULT_SUCCESS.equals(result)) {
+                return AdminOperationAuditService.AUDIT_WRITE_FAILED_AFTER_SUCCESS;
+            }
+            return null;
+        }
     }
 }

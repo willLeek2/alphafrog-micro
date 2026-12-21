@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.AgentRunTraceDetailMapper">
+
+    <!--
+        写入事务开头的本地超时配置：lock_timeout=5s、statement_timeout=30s。
+        set_config 第三个参数 true 表示只对当前事务有效，事务结束后自动恢复；
+        必须先于可能等待锁的 acquireRunWriteLock 执行，避免同运行并发写入无限等待。
+        set_config 返回文本，用 SELECT 1 包一层，MyBatis 才能按整数读取。
+    -->
+    <select id="setLocalLockTimeout" resultType="int">
+        SELECT 1
+        FROM (SELECT set_config('lock_timeout', '5s', true) AS lock_timeout_setting,
+                     set_config('statement_timeout', '30s', true) AS statement_timeout_setting) AS local_timeouts
+    </select>
+
+    <!--
+        事务级咨询锁：同一运行编号的写入在事务内串行化，事务结束自动释放。
+        pg_advisory_xact_lock 返回 void，用 SELECT 1 包一层，MyBatis 才能按整数读取。
+    -->
+    <select id="acquireRunWriteLock" resultType="int">
+        SELECT 1
+        FROM (SELECT pg_advisory_xact_lock(#{lockKey})) AS lock_acquired
+    </select>
+
+    <!-- 同一运行内某个调用编号是否已有行：命中 (run_id, trace_id) 唯一约束最左前缀。 -->
+    <select id="countByRunIdAndTraceId" resultType="int">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_trace_detail
+        WHERE run_id = #{runId}
+          AND trace_id = #{traceId}
+    </select>
+
+    <!-- 批量幂等写入：一次逻辑调用的全部内容与分片在同一事务内提交；items 必须非空。 -->
+    <insert id="insertIgnoreBatch">
+        INSERT INTO alphafrog_agent_run_trace_detail
+        (run_id, call_seq, trace_id, content_type, chunk_no, chunk_total, content,
+         content_truncated, occurred_at, expires_at, created_at)
+        VALUES
+        <foreach collection="items" item="item" separator=",">
+            (#{item.runId}, #{item.callSeq}, #{item.traceId}, #{item.contentType},
+             COALESCE(#{item.chunkNo}, 0), COALESCE(#{item.chunkTotal}, 1), #{item.content},
+             COALESCE(#{item.contentTruncated}, FALSE), #{item.occurredAt}, #{item.expiresAt},
+             COALESCE(#{item.createdAt}, CURRENT_TIMESTAMP))
+        </foreach>
+        ON CONFLICT (run_id, trace_id, content_type, chunk_no) DO NOTHING
+    </insert>
+
+    <!-- 同一运行内某个调用序号是否已被占用：写入事务内核对重号，撞号由外层循环事务外换号。 -->
+    <select id="countByRunIdAndCallSeq" resultType="int">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_trace_detail
+        WHERE run_id = #{runId}
+          AND call_seq = #{callSeq}
+    </select>
+</mapper>

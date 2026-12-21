@@ -280,7 +280,7 @@ public class AuthService {
         }
         String status = user.getStatus();
         if (status == null || status.isBlank()) {
-            return true;
+            return false;
         }
         return STATUS_ACTIVE.equalsIgnoreCase(status.trim());
     }

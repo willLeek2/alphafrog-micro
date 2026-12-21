@@ -16,6 +16,7 @@ public final class UserCapabilities {
     public static final int ADMIN_USER_TYPE = 1127;
     public static final String DEFAULT_ROLE_KEY = "general_research";
     public static final String INTERNAL_ADMIN_ROLE_KEY = "internal_admin";
+    public static final String INTERNAL_ADMIN_READONLY_ROLE_KEY = "internal_admin_readonly";
 
     private final String roleKey;
     private final String roleDisplayName;
@@ -35,6 +36,8 @@ public final class UserCapabilities {
     private final boolean allowContextOverride;
     private final boolean allowCustomProvider;
     private final boolean allowAdminDiagnostics;
+    private final List<String> adminConsoleSections;
+    private final boolean allowAdminWrite;
 
     private UserCapabilities(Builder builder) {
         this.roleKey = builder.roleKey;
@@ -55,6 +58,8 @@ public final class UserCapabilities {
         this.allowContextOverride = builder.allowContextOverride;
         this.allowCustomProvider = builder.allowCustomProvider;
         this.allowAdminDiagnostics = builder.allowAdminDiagnostics;
+        this.adminConsoleSections = List.copyOf(builder.adminConsoleSections);
+        this.allowAdminWrite = builder.allowAdminWrite;
     }
 
     public String roleKey() {
@@ -127,6 +132,14 @@ public final class UserCapabilities {
 
     public boolean allowAdminDiagnostics() {
         return allowAdminDiagnostics;
+    }
+
+    public List<String> adminConsoleSections() {
+        return adminConsoleSections;
+    }
+
+    public boolean allowAdminWrite() {
+        return allowAdminWrite;
     }
 
     public int budgetFor(String toolName) {
@@ -208,6 +221,8 @@ public final class UserCapabilities {
         data.put("allowContextOverride", allowContextOverride);
         data.put("allowCustomProvider", allowCustomProvider);
         data.put("allowAdminDiagnostics", allowAdminDiagnostics);
+        data.put("adminConsoleSections", new ArrayList<>(adminConsoleSections));
+        data.put("allowAdminWrite", allowAdminWrite);
         return data;
     }
 
@@ -234,6 +249,8 @@ public final class UserCapabilities {
         private boolean allowContextOverride;
         private boolean allowCustomProvider;
         private boolean allowAdminDiagnostics;
+        private List<String> adminConsoleSections = List.of();
+        private boolean allowAdminWrite;
 
         public Builder roleKey(String roleKey) {
             this.roleKey = Objects.requireNonNull(roleKey);
@@ -322,6 +339,18 @@ public final class UserCapabilities {
 
         public Builder allowAdminDiagnostics(boolean allowAdminDiagnostics) {
             this.allowAdminDiagnostics = allowAdminDiagnostics;
+            return this;
+        }
+
+        public Builder adminConsoleSections(List<String> adminConsoleSections) {
+            this.adminConsoleSections = adminConsoleSections == null
+                    ? new ArrayList<>()
+                    : new ArrayList<>(adminConsoleSections);
+            return this;
+        }
+
+        public Builder allowAdminWrite(boolean allowAdminWrite) {
+            this.allowAdminWrite = allowAdminWrite;
             return this;
         }
 
