@@ -11,6 +11,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.display.CredentialRedactor;
+import world.willfrog.agent.platform.display.DisplayTextTruncator;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.rag.RagObservabilityBuilder;
 
@@ -915,6 +917,34 @@ public class AgentRunObservabilityService {
                                long cacheTtlRemainingMs,
                                long estimatedSavedDurationMs,
                                String errorMessage) {
+        recordToolCall(runId, phase, toolName, params, output, durationMs, success,
+                cacheEligible, cacheHit, cacheKey, cacheSource, cacheTtlRemainingMs,
+                estimatedSavedDurationMs, errorMessage, null, null);
+    }
+
+    /**
+     * 记录一次工具调用，并附带面向页面的中文短名与单行摘要。
+     *
+     * @param toolDisplayName 中文短名（可为 null，历史工具或扩展工具未登记时缺省）
+     * @param displaySummary  单行中文摘要（可为 null）
+     * @return 写入的轨迹 ID（与 tool_call_id 对齐，用于详情查询与异步摘要刷新）
+     */
+    public String recordToolCall(String runId,
+                                 String phase,
+                                 String toolName,
+                                 Map<String, Object> params,
+                                 String output,
+                                 long durationMs,
+                                 boolean success,
+                                 boolean cacheEligible,
+                                 boolean cacheHit,
+                                 String cacheKey,
+                                 String cacheSource,
+                                 long cacheTtlRemainingMs,
+                                 long estimatedSavedDurationMs,
+                                 String errorMessage,
+                                 String toolDisplayName,
+                                 String displaySummary) {
         if (log.isDebugEnabled()) {
             log.debug("OBS_TOOL runId={} phase={} tool={} durationMs={} success={} cacheEligible={} cacheHit={} cacheSource={}",
                     runId, normalizePhase(phase), nvl(toolName), clampDuration(durationMs), success,
@@ -947,6 +977,7 @@ public class AgentRunObservabilityService {
             payload.put("error", trim(errorMessage, 500));
             debugFileWriter.write("OBS_TOOL", payload);
         }
+        String[] recordedTraceId = new String[]{null};
         mutate(runId, state -> {
             // 累加 run 级工具调用计数与缓存命中率
             state.getSummary().setToolCalls(state.getSummary().getToolCalls() + 1);
@@ -965,7 +996,7 @@ public class AgentRunObservabilityService {
                 }
             }
             // append ToolTrace 到 diagnostics.toolTraces 列表（无容量上限，靠 trim 截断单条文本控制大小）
-            appendToolTrace(
+            recordedTraceId[0] = appendToolTrace(
                     state.getDiagnostics(),
                     runId,
                     phase,
@@ -980,9 +1011,146 @@ public class AgentRunObservabilityService {
                     cacheSource,
                     cacheTtlRemainingMs,
                     estimatedSavedDurationMs,
-                    errorMessage
+                    errorMessage,
+                    toolDisplayName,
+                    displaySummary
             );
         });
+        return recordedTraceId[0];
+    }
+
+    /**
+     * 异步工具轨迹的归属信息。由终态事件发布方从等待成员组或工具锚点显式传入，
+     * 不在后台终态接收线程读取 {@link AgentContext} 的线程本地值。
+     */
+    public record AsyncToolTraceAttribution(String todoId,
+                                            Integer todoSequence,
+                                            Integer planGeneration,
+                                            Integer nodeAttempt,
+                                            Integer segmentSequence,
+                                            Integer modelTurn) {
+    }
+
+    /**
+     * 异步工具终态到达时按 tool_call_id 写入或更新展示字段。
+     *
+     * <p>同步工具在 {@link #recordToolCall} 追加轨迹；异步工具（例如 executePython 转后台）在
+     * 等待成员终态到达前没有同步结果，因此这里按同一 traceId 做幂等更新：已有轨迹只刷新短名、
+     * 摘要和状态；没有轨迹时补一条最小轨迹，并把这次调用计入工具调用计数与所属 phase 的指标，
+     * 保证轨迹条数与运行摘要里的工具调用次数一致；重复终态命中已有轨迹时不再重复累加。</p>
+     *
+     * @return 写入的轨迹 ID；输入不完整时返回 null
+     */
+    public String upsertAsyncToolSummary(String runId,
+                                         String toolCallId,
+                                         String toolName,
+                                         boolean success,
+                                         long durationMs,
+                                         String toolDisplayName,
+                                         String displaySummary,
+                                         AsyncToolTraceAttribution attribution) {
+        if (runId == null || runId.isBlank() || toolCallId == null || toolCallId.isBlank()) {
+            return null;
+        }
+        // 与同步工具轨迹保持一致：phase 经过固定枚举归一后落到 tool_execution，stage 为节点执行阶段。
+        String phase = PHASE_TOOL_EXECUTION;
+        String stage = "todo_execution";
+        String todoId = attribution == null ? "" : nvl(attribution.todoId());
+        Integer todoSequence = attribution == null ? null : attribution.todoSequence();
+        mutate(runId, state -> {
+            Diagnostics diagnostics = state.getDiagnostics();
+            if (diagnostics == null) {
+                return;
+            }
+            if (diagnostics.getToolTraces() == null) {
+                diagnostics.setToolTraces(new ArrayList<>());
+            }
+            String safeDisplayName = trimToNull(toolDisplayName, 64);
+            String safeSummary = trimToNull(displaySummary, 512);
+            for (ToolTrace trace : diagnostics.getToolTraces()) {
+                if (trace != null && toolCallId.equals(trace.getTraceId())) {
+                    if (safeDisplayName != null) {
+                        trace.setToolDisplayName(safeDisplayName);
+                    }
+                    if (safeSummary != null) {
+                        trace.setDisplaySummary(safeSummary);
+                    }
+                    boolean previousSuccess = trace.isSuccess();
+                    trace.setSuccess(success);
+                    if (previousSuccess != success) {
+                        PhaseMetrics metrics = phaseMetrics(state, trace.getPhase());
+                        metrics.setErrorCount(Math.max(0,
+                                metrics.getErrorCount() + (success ? -1 : 1)));
+                    }
+                    if (durationMs >= 0) {
+                        long previousDuration = trace.getDurationMs();
+                        long nextDuration = clampDuration(durationMs);
+                        if (nextDuration != previousDuration) {
+                            PhaseMetrics metrics = phaseMetrics(state, trace.getPhase());
+                            metrics.setDurationMs(Math.max(0L,
+                                    metrics.getDurationMs() - previousDuration + nextDuration));
+                            trace.setDurationMs(nextDuration);
+                        }
+                    }
+                    return;
+                }
+            }
+            ToolTrace trace = new ToolTrace();
+            trace.setTraceId(toolCallId);
+            trace.setTime(OffsetDateTime.now().toString());
+            trace.setRunId(runId);
+            trace.setPhase(phase);
+            trace.setStage(stage);
+            trace.setTodoId(todoId);
+            trace.setTodoSequence(todoSequence);
+            trace.setToolName(nvl(toolName));
+            trace.setToolDisplayName(safeDisplayName);
+            trace.setDisplaySummary(safeSummary);
+            trace.setSuccess(success);
+            trace.setDurationMs(clampDuration(durationMs));
+            trace.setDetailBlobStored(false);
+            diagnostics.getToolTraces().add(trace);
+
+            // 只有补最小轨迹时累加一次计数；已有轨迹的刷新与重复终态都不再累加。
+            state.getSummary().setToolCalls(state.getSummary().getToolCalls() + 1);
+            PhaseMetrics phaseMetrics = phaseMetrics(state, phase);
+            phaseMetrics.setCount(phaseMetrics.getCount() + 1);
+            phaseMetrics.setToolCalls(phaseMetrics.getToolCalls() + 1);
+            phaseMetrics.setDurationMs(phaseMetrics.getDurationMs() + clampDuration(durationMs));
+            if (!success) {
+                phaseMetrics.setErrorCount(phaseMetrics.getErrorCount() + 1);
+            }
+            diagnostics.setLastTool(nvl(toolName));
+        });
+        return toolCallId;
+    }
+
+    /**
+     * 异步润色完成后更新某条工具轨迹的摘要。只更新展示摘要，不触碰原始参数和输出。
+     *
+     * @return 是否找到并更新了对应轨迹
+     */
+    public boolean updateToolDisplaySummary(String runId, String traceId, String displaySummary) {
+        if (runId == null || runId.isBlank() || traceId == null || traceId.isBlank()) {
+            return false;
+        }
+        String safeSummary = trimToNull(CredentialRedactor.scrub(displaySummary), 512);
+        if (safeSummary == null) {
+            return false;
+        }
+        boolean[] updated = new boolean[]{false};
+        mutate(runId, state -> {
+            if (state.getDiagnostics() == null || state.getDiagnostics().getToolTraces() == null) {
+                return;
+            }
+            for (ToolTrace trace : state.getDiagnostics().getToolTraces()) {
+                if (trace != null && traceId.equals(trace.getTraceId())) {
+                    trace.setDisplaySummary(safeSummary);
+                    updated[0] = true;
+                }
+            }
+        });
+        return updated[0];
     }
 
     /**
@@ -1762,6 +1930,18 @@ public class AgentRunObservabilityService {
         return text.substring(0, maxChars);
     }
 
+    /** 与 {@link #trim} 相同，但 null、空白或截断后为空时返回 null，避免用空串覆盖已有展示字段。 */
+    private String trimToNull(String value, int maxChars) {
+        if (value == null) {
+            return null;
+        }
+        String text = value.isBlank() ? "" : value;
+        if (text.isEmpty()) {
+            return null;
+        }
+        return text.length() <= maxChars ? text : DisplayTextTruncator.boundUtf16(text, maxChars);
+    }
+
     /** null -> 空字符串。 */
     private String nvl(String value) {
         return value == null ? "" : value;
@@ -2112,7 +2292,7 @@ public class AgentRunObservabilityService {
      * <p>从 {@link AgentContext} 取出 todo/stage/sub-agent 关联字段一并写入 trace，
      * 用于前端按 todo 维度聚合展示。输出文本受 {@link #toolTraceOutputLimit()} 截断。</p>
      */
-    private void appendToolTrace(Diagnostics diagnostics,
+    private String appendToolTrace(Diagnostics diagnostics,
                                  String runId,
                                  String phase,
                                  String toolName,
@@ -2126,9 +2306,11 @@ public class AgentRunObservabilityService {
                                  String cacheSource,
                                  long cacheTtlRemainingMs,
                                  long estimatedSavedDurationMs,
-                                 String errorMessage) {
+                                 String errorMessage,
+                                 String toolDisplayName,
+                                 String displaySummary) {
         if (diagnostics == null) {
-            return;
+            return null;
         }
         if (diagnostics.getToolTraces() == null) {
             diagnostics.setToolTraces(new ArrayList<>());
@@ -2144,6 +2326,8 @@ public class AgentRunObservabilityService {
         trace.setSubAgentStepIndex(AgentContext.getSubAgentStepIndex());
         trace.setPythonRefineAttempt(AgentContext.getPythonRefineAttempt());
         trace.setToolName(nvl(toolName));
+        trace.setToolDisplayName(trimToNull(toolDisplayName, 64));
+        trace.setDisplaySummary(trimToNull(displaySummary, 512));
         trace.setParams(sanitizeRequestSnapshot(params));
         trace.setSuccess(success);
         trace.setDurationMs(clampDuration(durationMs));
@@ -2160,6 +2344,7 @@ public class AgentRunObservabilityService {
         trace.setDecisionExcerpt(trim(AgentContext.getDecisionExcerpt(), 1000));
         finalizeToolTraceForPersistence(runId, trace);
         diagnostics.getToolTraces().add(trace);
+        return trace.getTraceId();
     }
     
     /**
@@ -2757,6 +2942,10 @@ public class AgentRunObservabilityService {
         private Integer pythonRefineAttempt;
         /** 工具名 */
         private String toolName;
+        /** 工具中文短名（面向页面展示；不随 6 小时清理抹除） */
+        private String toolDisplayName;
+        /** 工具单行中文摘要（面向页面展示；不随 6 小时清理抹除） */
+        private String displaySummary;
         /** 工具参数（已 sanitize） */
         private Map<String, Object> params;
         /** 是否成功 */

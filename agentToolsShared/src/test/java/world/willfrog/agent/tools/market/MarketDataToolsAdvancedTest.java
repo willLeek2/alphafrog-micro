@@ -10,8 +10,10 @@ import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
-import world.willfrog.alphafrogmicro.common.pojo.domestic.index.SwIndustryMember;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMemberItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersResponse;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexService;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexWeightByTsCodeAndDateRangeRequest;
@@ -50,7 +52,7 @@ class MarketDataToolsAdvancedTest {
     private MarketDataTools tools;
     private DomesticStockService stockService;
     private DomesticIndexService indexService;
-    private SwIndustryMemberDao swIndustryMemberDao;
+    private OnExchangeIndexCalendarService indexCalendarService;
     private AgentLlmLocalConfigLoader localConfigLoader;
 
     @TempDir
@@ -79,26 +81,28 @@ class MarketDataToolsAdvancedTest {
         ReflectionTestUtils.setField(tools, "domesticStockService", stockService);
         indexService = mock(DomesticIndexService.class);
         ReflectionTestUtils.setField(tools, "domesticIndexService", indexService);
-        swIndustryMemberDao = mock(SwIndustryMemberDao.class);
-        ReflectionTestUtils.setField(tools, "swIndustryMemberDao", swIndustryMemberDao);
+        indexCalendarService = mock(OnExchangeIndexCalendarService.class);
+        ReflectionTestUtils.setField(tools, "indexCalendarService", indexCalendarService);
         localConfigLoader = mock(AgentLlmLocalConfigLoader.class);
         ReflectionTestUtils.setField(tools, "localConfigLoader", localConfigLoader);
     }
 
     @Test
     void getStockSwIndustryInfo_shouldReturnL1L2L3ForSingleTsCode() throws Exception {
-        SwIndustryMember member = new SwIndustryMember();
-        member.setL1Code("430000");
-        member.setL1Name("金融");
-        member.setL2Code("430100");
-        member.setL2Name("银行");
-        member.setL3Code("430101");
-        member.setL3Name("国有大型银行");
-        member.setTsCode("000001.SZ");
-        member.setName("平安银行");
-        member.setInDate(20240101L);
-        member.setIsNew("Y");
-        when(swIndustryMemberDao.getByTsCode("000001.SZ")).thenReturn(List.of(member));
+        SwIndustryMemberItem member = SwIndustryMemberItem.newBuilder()
+                .setL1Code("430000")
+                .setL1Name("金融")
+                .setL2Code("430100")
+                .setL2Name("银行")
+                .setL3Code("430101")
+                .setL3Name("国有大型银行")
+                .setTsCode("000001.SZ")
+                .setName("平安银行")
+                .setInDate(20240101L)
+                .setIsNew("Y")
+                .build();
+        when(indexCalendarService.getSwIndustryMembers(any())).thenReturn(
+                SwIndustryMembersResponse.newBuilder().addItems(member).build());
 
         String response = tools.getStockSwIndustryInfo("000001.SZ");
         Map<String, Object> root = objectMapper.readValue(response, new TypeReference<>() {});
@@ -116,8 +120,8 @@ class MarketDataToolsAdvancedTest {
 
     @Test
     void getStockSwIndustryInfo_shouldSupportBatch() throws Exception {
-        when(swIndustryMemberDao.getByTsCode("000001.SZ")).thenReturn(List.of());
-        when(swIndustryMemberDao.getByTsCode("600519.SH")).thenReturn(List.of());
+        when(indexCalendarService.getSwIndustryMembers(any()))
+                .thenReturn(SwIndustryMembersResponse.getDefaultInstance());
 
         String response = tools.getStockSwIndustryInfo("000001.SZ|600519.SH");
         Map<String, Object> root = objectMapper.readValue(response, new TypeReference<>() {});
@@ -129,7 +133,7 @@ class MarketDataToolsAdvancedTest {
 
     @Test
     void getExchangeAssetDaily_advanced_indexComponent_shouldFetchConstituentDailies() throws Exception {
-        ReflectionTestUtils.setField(tools, "swIndustryMemberDao", null);
+        ReflectionTestUtils.setField(tools, "indexCalendarService", null);
         when(indexService.getDomesticIndexWeightByTsCodeAndDateRange(argThat(this::matchesIndexWeightRequest)))
                 .thenReturn(DomesticIndexWeightByTsCodeAndDateRangeResponse.newBuilder()
                         .addItems(indexWeightItem("000300.SH", "000001.SZ", "20240115", 5.0))
@@ -168,17 +172,20 @@ class MarketDataToolsAdvancedTest {
     @Test
     void getExchangeAssetDaily_advanced_swIndustryL3_shouldFetchConstituentDailies() throws Exception {
         ReflectionTestUtils.setField(tools, "domesticIndexService", null);
-        SwIndustryMember member = new SwIndustryMember();
-        member.setL1Code("430000");
-        member.setL1Name("金融");
-        member.setL2Code("430100");
-        member.setL2Name("银行");
-        member.setL3Code("430101");
-        member.setL3Name("国有大型银行");
-        member.setTsCode("000001.SZ");
-        member.setName("平安银行");
-        member.setIsNew("Y");
-        when(swIndustryMemberDao.getByL3Code("430101")).thenReturn(List.of(member));
+        SwIndustryMemberItem member = SwIndustryMemberItem.newBuilder()
+                .setL1Code("430000")
+                .setL1Name("金融")
+                .setL2Code("430100")
+                .setL2Name("银行")
+                .setL3Code("430101")
+                .setL3Name("国有大型银行")
+                .setTsCode("000001.SZ")
+                .setName("平安银行")
+                .setIsNew("Y")
+                .build();
+        when(indexCalendarService.getSwIndustryMembers(argThat(request ->
+                "430101".equals(request.getIndustryCode()) && "L3".equals(request.getLevel()))))
+                .thenReturn(SwIndustryMembersResponse.newBuilder().addItems(member).build());
 
         DomesticStockDailyItem item = DomesticStockDailyItem.newBuilder()
                 .setTsCode("000001.SZ").setTradeDate(20240102L)
@@ -202,8 +209,8 @@ class MarketDataToolsAdvancedTest {
     }
 
     @Test
-    void getExchangeAssetDaily_advanced_swIndustry_shouldRequireIndustryDao() throws Exception {
-        ReflectionTestUtils.setField(tools, "swIndustryMemberDao", null);
+    void getExchangeAssetDaily_advanced_swIndustry_shouldRequireIndustryService() throws Exception {
+        ReflectionTestUtils.setField(tools, "indexCalendarService", null);
         String advancedQuery = """
                 {"asset_type":"stock","conditions":[{"type":"sw_industry_l3_component","industry_code":"430101"}]}
                 """;
@@ -309,7 +316,7 @@ class MarketDataToolsAdvancedTest {
         );
         ReflectionTestUtils.setField(toolsWithWriter, "domesticStockService", stockService);
         ReflectionTestUtils.setField(toolsWithWriter, "domesticIndexService", indexService);
-        ReflectionTestUtils.setField(toolsWithWriter, "swIndustryMemberDao", swIndustryMemberDao);
+        ReflectionTestUtils.setField(toolsWithWriter, "indexCalendarService", indexCalendarService);
         ReflectionTestUtils.setField(toolsWithWriter, "localConfigLoader", localConfigLoader);
 
         when(indexService.getDomesticIndexWeightByTsCodeAndDateRange(argThat(this::matchesIndexWeightRequest)))
@@ -419,7 +426,7 @@ class MarketDataToolsAdvancedTest {
                 datasetWriter, datasetRegistry, null, null, new AgentLlmProperties(), objectMapper);
         ReflectionTestUtils.setField(toolsWithWriter, "domesticStockService", stockService);
         ReflectionTestUtils.setField(toolsWithWriter, "domesticIndexService", indexService);
-        ReflectionTestUtils.setField(toolsWithWriter, "swIndustryMemberDao", swIndustryMemberDao);
+        ReflectionTestUtils.setField(toolsWithWriter, "indexCalendarService", indexCalendarService);
         ReflectionTestUtils.setField(toolsWithWriter, "localConfigLoader", localConfigLoader);
         stubSingleConstituentIndex();
 
@@ -452,7 +459,7 @@ class MarketDataToolsAdvancedTest {
                 datasetWriter, datasetRegistry, null, null, new AgentLlmProperties(), objectMapper);
         ReflectionTestUtils.setField(toolsWithWriter, "domesticStockService", stockService);
         ReflectionTestUtils.setField(toolsWithWriter, "domesticIndexService", indexService);
-        ReflectionTestUtils.setField(toolsWithWriter, "swIndustryMemberDao", swIndustryMemberDao);
+        ReflectionTestUtils.setField(toolsWithWriter, "indexCalendarService", indexCalendarService);
         ReflectionTestUtils.setField(toolsWithWriter, "localConfigLoader", localConfigLoader);
         return toolsWithWriter;
     }

@@ -8,4 +8,7 @@ import java.util.List;
  */
 public interface RunWorkspaceDeletionCoordinator {
     void sealFindAndDelete(List<String> runIds);
+
+    /** 只读判断该 Run 是否创建过带最后活动时间的本地工作区。 */
+    boolean hasCreatedLocalWorkspace(String runId);
 }

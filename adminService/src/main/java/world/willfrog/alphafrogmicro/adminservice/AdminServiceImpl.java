@@ -215,6 +215,7 @@ public class AdminServiceImpl extends AdminServiceImplBase {
         user.setUserLevel(0);
         user.setCredit(0);
         user.setStatus(STATUS_ACTIVE);
+        user.setRoleKey("internal_admin");
 
         try {
             int result = userDao.insertUser(user);
@@ -1042,7 +1043,7 @@ public class AdminServiceImpl extends AdminServiceImplBase {
     private String normalizeUserStatus(String status) {
         String normalized = nvl(status).trim().toUpperCase(Locale.ROOT);
         if (normalized.isBlank()) {
-            return STATUS_ACTIVE;
+            return STATUS_DISABLED;
         }
         return normalized;
     }

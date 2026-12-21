@@ -5,6 +5,10 @@ import com.alibaba.fastjson.JSONObject;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import world.willfrog.alphafrogmicro.domestic.fetch.FetchLimitGuard;
+import world.willfrog.alphafrogmicro.domestic.fetch.LimitExceededException;
+import world.willfrog.alphafrogmicro.domestic.fetch.TaskCancelledException;
+import world.willfrog.alphafrogmicro.domestic.fetch.UpstreamRequestFailedException;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.FetchJobsConfig;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.TuShareRequestUtils;
 
@@ -69,11 +73,15 @@ public class RagResearchReportFetchJob {
         int total = 0;
         LocalDate segStart = start;
         while (!segStart.isAfter(end)) {
+            FetchLimitGuard.checkpoint();
             LocalDate segEnd = segStart.withDayOfMonth(segStart.lengthOfMonth());
             if (segEnd.isAfter(end)) segEnd = end;
             try {
                 total += fetchSegmentFull(segStart.format(DATE_FMT), segEnd.format(DATE_FMT), indName);
             } catch (Exception e) {
+                if (propagateFailure(e)) {
+                    rethrow(e);
+                }
                 log.error("[RagResearchReportFetchJob] 分段抓取失败 {}-{} ind={}: {}",
                         segStart.format(DATE_FMT), segEnd.format(DATE_FMT), indName, e.getMessage(), e);
             }
@@ -95,6 +103,7 @@ public class RagResearchReportFetchJob {
         }
         int total = 0;
         for (String indName : industries) {
+            FetchLimitGuard.checkpoint();
             total += fetchRange(startDate, endDate, indName);
         }
         return total;
@@ -115,6 +124,7 @@ public class RagResearchReportFetchJob {
         }
         int total = 0;
         for (String indName : industries) {
+            FetchLimitGuard.checkpoint();
             total += fetchRange(startDate, endDate, indName, offset, limit);
         }
         return total;
@@ -133,11 +143,15 @@ public class RagResearchReportFetchJob {
         int total = 0;
         LocalDate segStart = start;
         while (!segStart.isAfter(end)) {
+            FetchLimitGuard.checkpoint();
             LocalDate segEnd = segStart.withDayOfMonth(segStart.lengthOfMonth());
             if (segEnd.isAfter(end)) segEnd = end;
             try {
                 total += fetchSegmentOnce(segStart.format(DATE_FMT), segEnd.format(DATE_FMT), indName, offset, limit);
             } catch (Exception e) {
+                if (propagateFailure(e)) {
+                    rethrow(e);
+                }
                 log.error("[RagResearchReportFetchJob] 分段抓取失败 {}-{} ind={}: {}",
                         segStart.format(DATE_FMT), segEnd.format(DATE_FMT), indName, e.getMessage(), e);
             }
@@ -154,6 +168,7 @@ public class RagResearchReportFetchJob {
         int totalInserted = 0;
 
         while (true) {
+            FetchLimitGuard.checkpoint();
             Map<String, Object> params = new LinkedHashMap<>();
             params.put("api_name", API_NAME);
             Map<String, Object> apiParams = new LinkedHashMap<>();
@@ -169,32 +184,44 @@ public class RagResearchReportFetchJob {
 
             JSONObject resp = tuShareRequestUtils.createTusharePostRequest(params);
             if (resp == null) {
+                if (FetchLimitGuard.hasContext()) {
+                    throw new UpstreamRequestFailedException(
+                            "研报抓取请求失败 start=" + startDate + " end=" + endDate + " offset=" + offset);
+                }
                 log.warn("[RagResearchReportFetchJob] 响应为空 {}-{} ind={} offset={}",
                         startDate, endDate, indName, offset);
                 break;
             }
             Integer code = resp.getInteger("code");
             if (code == null || code != 0) {
+                if (FetchLimitGuard.hasContext()) {
+                    throw new UpstreamRequestFailedException(
+                            "研报抓取 API 返回错误 start=" + startDate + " code=" + code + " msg=" + resp.getString("msg"));
+                }
                 log.warn("[RagResearchReportFetchJob] API 错误 {}-{} ind={}: code={}, msg={}",
                         startDate, endDate, indName, code, resp.getString("msg"));
                 break;
             }
             JSONObject data = resp.getJSONObject("data");
-            if (data == null) break;
+            if (data == null) {
+                if (FetchLimitGuard.hasContext()) {
+                    throw new UpstreamRequestFailedException(
+                            "研报抓取响应缺少 data 字段 start=" + startDate + " end=" + endDate + " offset=" + offset);
+                }
+                break;
+            }
             JSONArray items = data.getJSONArray("items");
             if (items == null || items.isEmpty()) break;
 
             int inserted = researchReportDao.batchUpsert(buildRecords(items));
             totalInserted += inserted;
+            FetchLimitGuard.addItems(inserted);
             log.info("[RagResearchReportFetchJob] {}-{} ind={} offset={} fetched={} inserted={}",
                     startDate, endDate, indName, offset, items.size(), inserted);
 
             if (items.size() < DEFAULT_PAGE_LIMIT) break;
             offset += items.size();
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (!FetchLimitGuard.sleepMillis(500)) {
                 break;
             }
         }
@@ -221,27 +248,61 @@ public class RagResearchReportFetchJob {
         params.put("params", apiParams);
         params.put("fields", FIELDS);
 
+        FetchLimitGuard.checkpoint();
         JSONObject resp = tuShareRequestUtils.createTusharePostRequest(params);
         if (resp == null) {
+            if (FetchLimitGuard.hasContext()) {
+                throw new UpstreamRequestFailedException(
+                        "研报抓取请求失败 start=" + startDate + " end=" + endDate + " offset=" + offset);
+            }
             log.warn("[RagResearchReportFetchJob] 响应为空 {}-{} ind={} offset={}",
                     startDate, endDate, indName, offset);
             return 0;
         }
         Integer code = resp.getInteger("code");
         if (code == null || code != 0) {
+            if (FetchLimitGuard.hasContext()) {
+                throw new UpstreamRequestFailedException(
+                        "研报抓取 API 返回错误 start=" + startDate + " code=" + code + " msg=" + resp.getString("msg"));
+            }
             log.warn("[RagResearchReportFetchJob] API 错误 {}-{} ind={}: code={}, msg={}",
                     startDate, endDate, indName, code, resp.getString("msg"));
             return 0;
         }
         JSONObject data = resp.getJSONObject("data");
-        if (data == null) return 0;
+        if (data == null) {
+            if (FetchLimitGuard.hasContext()) {
+                throw new UpstreamRequestFailedException(
+                        "研报抓取响应缺少 data 字段 start=" + startDate + " end=" + endDate + " offset=" + offset);
+            }
+            return 0;
+        }
         JSONArray items = data.getJSONArray("items");
         if (items == null || items.isEmpty()) return 0;
 
         int inserted = researchReportDao.batchUpsert(buildRecords(items));
+        FetchLimitGuard.addItems(inserted);
         log.info("[RagResearchReportFetchJob] {}-{} ind={} offset={} limit={} fetched={} inserted={}",
                 startDate, endDate, indName, offset, limit, items.size(), inserted);
         return inserted;
+    }
+
+    /**
+     * 队列任务上下文里，分段抓取的异常必须向上冒泡（否则会被当成“部分成功”吞掉）；
+     * 定时任务没有上下文时保持原来的“记日志、跳过这个分段”行为。
+     */
+    private boolean propagateFailure(Exception e) {
+        return FetchLimitGuard.hasContext()
+                || e instanceof TaskCancelledException
+                || e instanceof LimitExceededException
+                || e instanceof UpstreamRequestFailedException;
+    }
+
+    private void rethrow(Exception e) {
+        if (e instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        throw new UpstreamRequestFailedException("研报抓取失败: " + e.getMessage(), e);
     }
 
     private List<List<String>> buildRecords(JSONArray items) {

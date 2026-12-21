@@ -14,14 +14,28 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StressTestProperties;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.display.RuleBasedToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryContext;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryResult;
+import world.willfrog.agent.platform.display.ToolSummaryRefinerCoordinator;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.platform.dataanalysis.ExternalToolJobPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
+import world.willfrog.agent.platform.service.AgentRunTraceDetailWriter;
+import world.willfrog.agent.platform.service.ToolTraceDetailIdContext;
+import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
+import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
 import world.willfrog.agent.platform.artifact.RawPayloadLocator;
+import world.willfrog.agent.platform.artifact.ToolOutputReadResult;
+import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
@@ -42,6 +56,8 @@ import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import java.util.function.Supplier;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -176,6 +192,12 @@ public class ToolRouter {
     @Autowired(required = false)
     private ToolWeightedLimitService toolWeightedLimitService;
 
+    @Autowired(required = false)
+    private PerToolCallBudgetStore perToolCallBudgetStore;
+
+    @Autowired(required = false)
+    private AgentRunMapper agentRunMapper;
+
     /**
      * 014-data-04 promoteDatasetToPlatform 工具实现。可选注入（@Autowired(required = false)），
      * 与上面几个可选依赖同理：不改构造签名（既有 new ToolRouter 调用点不受影响）；Bean 不在
@@ -186,6 +208,34 @@ public class ToolRouter {
 
     @Autowired(required = false)
     private ToolRouterPromptPreparation promptPreparation;
+
+    /** 工具中文短名与单行摘要生成器；未注入时退回纯规则实现。 */
+    @Autowired(required = false)
+    private ToolDisplaySummaryGenerator toolDisplaySummaryGenerator;
+
+    /** 异步摘要润色协调器；默认开关关闭时不产生任何后台调用。 */
+    @Autowired(required = false)
+    private ToolSummaryRefinerCoordinator toolSummaryRefinerCoordinator;
+
+    /**
+     * 运行轨迹长期留存写入服务；可选注入，纯单元测试上下文缺失时跳过长期明细写入。
+     * 它只负责非阻塞入队，压缩工具输出的 rawRef 原文读取在后台写入线程执行。
+     */
+    @Autowired(required = false)
+    private AgentRunTraceDetailWriter runTraceDetailWriter;
+
+    /**
+     * 工具输出 rawRef 读取服务；可选注入，只在后台写入线程的读取回调里通过显式
+     * runId/userId 调用，绝不在调用线程按 rawRef 读原文。
+     */
+    @Autowired(required = false)
+    private ToolOutputRefService toolOutputRefService;
+
+    /** rawRef 原文分页读取的绝对轮次上限，防止异常实现导致死循环（读到所需字符数即提前停止）。 */
+    private static final int MAX_RAW_OUTPUT_READ_PAGES = 10_000;
+
+    private static final ToolDisplaySummaryGenerator FALLBACK_SUMMARY_GENERATOR =
+            new RuleBasedToolDisplaySummaryGenerator();
 
     /**
      * 工具调用主入口：执行预算检查、故障注入、缓存路由、观测记录的完整流程。
@@ -227,7 +277,8 @@ public class ToolRouter {
         // 按指定概率随机返回失败，用于观察 ReAct 重试与降级是否正常工作
         if (stressTestProperties.getToolFailureRate() > 0 && Math.random() < stressTestProperties.getToolFailureRate()) {
             String errorResult = invocationError(toolName, "Simulated failure for stress test");
-            recordObservability(toolName, params, errorResult, 0, false, null);
+            // 压测注入失败没有调用真实工具，仅保留现有观测/结果/防重计数，不写运行轨迹长期明细。
+            recordObservability(toolName, params, params, errorResult, 0, false, null, false, null, false);
             getOrCreateToolCallTimer(nvl(toolName)).record(0, TimeUnit.MILLISECONDS);
             // 压测注入失败没有调用真实工具，防重计数不算这次。
             return ToolInvocationResult.builder()
@@ -284,6 +335,21 @@ public class ToolRouter {
         long weightLimitWaitMillis = weightLease
                 .map(ToolWeightedLimitService.WeightLease::waitMillis)
                 .orElse(0L);
+
+        PerToolCallBudgetStore.Decision perToolDecision = consumePerTool(toolName);
+        if (perToolDecision == PerToolCallBudgetStore.Decision.EXCEEDED) {
+            weightLease.ifPresent(ToolWeightedLimitService.WeightLease::release);
+            String errorResult = toolCallBudgetExceeded(toolName);
+            return ToolInvocationResult.builder()
+                    .output(errorResult)
+                    .success(false)
+                    .durationMs(weightLimitWaitMillis)
+                    .cacheMeta(null)
+                    .executed(false)
+                    .weightLimitWaitMillis(weightLimitWaitMillis)
+                    .build();
+        }
+        boolean consumedPerTool = perToolDecision == PerToolCallBudgetStore.Decision.CONFIRMED;
 
         try {
         Map<String, Object> originalParams = params == null ? Map.of() : new LinkedHashMap<>(params);
@@ -347,7 +413,8 @@ public class ToolRouter {
             observed = new LinkedHashMap<>(actualParams == null ? Map.of() : actualParams);
         }
         observed.put("weightLimitWaitMillis", weightLimitWaitMillis);
-        recordObservability(toolName, observed, observabilityResult, durationMs, success, cacheMeta);
+        recordObservability(toolName, observed, originalParams, observabilityResult, durationMs, success, cacheMeta,
+                cached.isObservabilityCompressed(), cached.getObservabilityRawRef(), true);
 
         // 按 toolName 分桶上报耗时指标
         getOrCreateToolCallTimer(nvl(toolName)).record(durationMs, TimeUnit.MILLISECONDS);
@@ -359,12 +426,17 @@ public class ToolRouter {
                 durationMs,
                 toolResultCacheService.toPayload(cacheMeta),
                 preview(result));
+        boolean executed = !isUnexecutedResult(result);
+        if (consumedPerTool && !executed) {
+            releasePerTool(toolName);
+        }
         return ToolInvocationResult.builder()
                 .output(result)
+                .observabilityOutput(observabilityResult)
                 .success(success)
                 .durationMs(durationMs)
                 .cacheMeta(cacheMeta)
-                .executed(!isUnexecutedResult(result))
+                .executed(executed)
                 .build();
         } finally {
             weightLease.ifPresent(ToolWeightedLimitService.WeightLease::release);
@@ -558,6 +630,15 @@ public class ToolRouter {
          * 也方便后续新增别名时只改一个地方。
          */
         long startedAt = System.currentTimeMillis();
+        PerToolCallBudgetStore.Decision perToolDecision = consumePerTool(toolName);
+        if (perToolDecision == PerToolCallBudgetStore.Decision.EXCEEDED) {
+            return ToolResultCacheService.ToolExecutionOutcome.builder()
+                    .result(toolCallBudgetExceeded(toolName))
+                    .durationMs(0)
+                    .success(false)
+                    .build();
+        }
+        boolean consumedPerTool = perToolDecision == PerToolCallBudgetStore.Decision.CONFIRMED;
         String result;
         try {
             // 能力校验：searchWeb 必须显式开启 webSearch 能力，否则返回不可用响应
@@ -575,11 +656,25 @@ public class ToolRouter {
                                 "category", ToolFailureCategory.UNSUPPORTED.name()
                         )
                 ));
-                return ToolResultCacheService.ToolExecutionOutcome.builder()
-                        .result(result)
-                        .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
-                        .success(false)
-                        .build();
+                return unexecutedDirectOutcome(toolName, result, startedAt, consumedPerTool);
+            }
+            // 能力校验：知识库检索工具必须同时满足「智能检索已开启」且「至少选中一个知识库来源」，
+            // 否则模型强行调用时直接拒绝，不访问外部资讯服务。
+            if (("ragSearch".equals(toolName) || "loadDocument".equals(toolName))
+                    && (!AgentContext.isSmartRetrievalEnabled()
+                    || AgentContext.getRetrievalSources().isEmpty())) {
+                result = writeJson(Map.of(
+                        "ok", false,
+                        "tool", toolName,
+                        "data", Map.of(),
+                        "error", Map.of(
+                                "code", "CAPABILITY_DISABLED",
+                                "message", "smartRetrieval is disabled for this run or no retrieval sources are selected",
+                                "details", Map.of(),
+                                "category", ToolFailureCategory.UNSUPPORTED.name()
+                        )
+                ));
+                return unexecutedDirectOutcome(toolName, result, startedAt, consumedPerTool);
             }
             // 统一入口负责兼容参数别名（ts_code/code 等），工具实现层只接收标准参数。
             result = switch (toolName) {
@@ -720,6 +815,13 @@ public class ToolRouter {
                         str(params.get("timeRangeEnd"), params.get("time_range_end"), params.get("arg7")),
                         toIntWithDefault(5, params.get("maxResults"), params.get("max_results"), params.get("arg8"))
                 );
+                case "getUsMarketNews" -> searchTools.getUsMarketNews(
+                        str(params.get("tickers"), params.get("arg0")),
+                        str(params.get("tags"), params.get("arg1")),
+                        dateStr(params.get("startDate"), params.get("start_date"), params.get("arg2")),
+                        dateStr(params.get("endDate"), params.get("end_date"), params.get("arg3")),
+                        toIntOrNull(params.get("limit"), params.get("arg4"))
+                );
                 case "resolveFinanceMethods" -> financeMethodTools.resolveFinanceMethods(
                         str(params.get("query"), params.get("arg0")),
                         str(params.get("context"), params.get("arg1"))
@@ -801,10 +903,25 @@ public class ToolRouter {
                     AgentContext.getRunId(), nvl(toolName), nvl(e.getMessage()));
             result = invocationError(toolName, e.getMessage());
         }
+        if (consumedPerTool && isUnexecutedResult(result)) {
+            releasePerTool(toolName);
+        }
         return ToolResultCacheService.ToolExecutionOutcome.builder()
                 .result(result)
                 .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
                 .success(isToolSuccess(result))
+                .build();
+    }
+
+    private ToolResultCacheService.ToolExecutionOutcome unexecutedDirectOutcome(
+            String toolName, String result, long startedAt, boolean consumedPerTool) {
+        if (consumedPerTool) {
+            releasePerTool(toolName);
+        }
+        return ToolResultCacheService.ToolExecutionOutcome.builder()
+                .result(result)
+                .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
+                .success(false)
                 .build();
     }
 
@@ -1033,18 +1150,50 @@ public class ToolRouter {
      * {@link AgentContext}。这样同一次工具调用的 SSE event 与 observability trace 可以对齐；
      * 后续前端调用 {@code /tool-calls/{toolCallId}/detail} 时才能命中同一条安全详情。</p>
      */
+    private static ToolDisplaySummaryResult generateSummarySafely(ToolDisplaySummaryGenerator generator,
+                                                                  ToolDisplaySummaryContext context) {
+        if (generator == null) {
+            return null;
+        }
+        try {
+            return generator.generate(context);
+        } catch (RuntimeException e) {
+            log.warn("工具展示摘要生成失败，已回退规则摘要: tool={}, error={}", context.toolName(), e.getMessage());
+            return null;
+        }
+    }
+
     private void recordObservability(String toolName,
                                      Map<String, Object> params,
+                                     Map<String, Object> originalParams,
                                      String result,
                                      long durationMs,
                                      boolean success,
-                                     ToolResultCacheService.CacheMeta cacheMeta) {
+                                     ToolResultCacheService.CacheMeta cacheMeta,
+                                     boolean compressedOutput,
+                                     String compressedRawRef,
+                                     boolean traceDetailAllowed) {
         String runId = AgentContext.getRunId();
         if (runId == null || runId.isBlank()) {
             return;
         }
         String phase = AgentContext.getPhase();
-        observabilityService.recordToolCall(
+        String displayName = AgentToolRegistry.displayName(toolName);
+        ToolDisplaySummaryGenerator generator = toolDisplaySummaryGenerator != null
+                ? toolDisplaySummaryGenerator : FALLBACK_SUMMARY_GENERATOR;
+        ToolDisplaySummaryContext summaryContext = ToolDisplaySummaryContext.forFinish(
+                toolName, displayName, params, result, success, false, false,
+                null, null, durationMs);
+        ToolDisplaySummaryResult summary = generateSummarySafely(generator, summaryContext);
+        if (summary == null) {
+            summary = generateSummarySafely(FALLBACK_SUMMARY_GENERATOR, summaryContext);
+        }
+        if (summary == null) {
+            summary = new ToolDisplaySummaryResult(displayName, null);
+        }
+        String effectiveDisplayName = summary.displayName() != null
+                ? summary.displayName() : displayName;
+        String traceId = observabilityService.recordToolCall(
                 runId,
                 phase,
                 toolName,
@@ -1058,8 +1207,129 @@ public class ToolRouter {
                 cacheMeta == null ? "" : cacheMeta.getSource(),
                 cacheMeta == null ? -1L : cacheMeta.getTtlRemainingMs(),
                 cacheMeta == null ? 0L : cacheMeta.getEstimatedSavedDurationMs(),
-                success ? null : result
+                success ? null : result,
+                effectiveDisplayName,
+                summary.displaySummary()
         );
+        // 实际执行的工具调用（成功或失败结果）写入运行轨迹长期明细：
+        // TOOL_PARAMS 取原始入参副本（不含观测诊断附加字段，也不受工具后续修改参数 Map 影响），
+        // TOOL_OUTPUT 取完整观测原文或错误文本；被拒绝且未执行的四类路径不会走到这里，
+        // 压测注入假失败只模拟失败、没有调用真实工具，也不写长期明细。
+        if (traceDetailAllowed) {
+            writeToolCallTraceDetail(runId, traceId, toolName, originalParams, result,
+                    compressedOutput, compressedRawRef);
+        }
+        if (traceId != null && toolSummaryRefinerCoordinator != null) {
+            toolSummaryRefinerCoordinator.refineAsync(runId, traceId, summaryContext, summary);
+        }
+    }
+
+    /**
+     * 把一次实际执行的同步工具调用写入长期明细。
+     *
+     * <p>调用线程只序列化原始参数、构造压缩输出引用并非阻塞入队；被测缓存命中且结果曾被压缩时，
+     * 不在调用线程按 rawRef 读原文，而是把压缩信封、rawRef 与只在后台写入线程执行的读取回调交给
+     * {@link AgentRunTraceDetailWriter.ToolOutputSource#ofCompressed}。写入服务内部异常不改变工具返回。</p>
+     *
+     * <p>长期明细的 {@code trace_id} 优先取 {@link ToolTraceDetailIdContext} 当前线程装上的稳定编号
+     * （双池内联工具路径用来避免合成编号跨回合重号），没有时装回传入的原 {@code traceId}。</p>
+     */
+    private void writeToolCallTraceDetail(String runId,
+                                          String traceId,
+                                          String toolName,
+                                          Map<String, Object> originalParams,
+                                          String observabilityResult,
+                                          boolean compressedOutput,
+                                          String compressedRawRef) {
+        AgentRunTraceDetailWriter writer = runTraceDetailWriter;
+        if (writer == null) {
+            return;
+        }
+        try {
+            // 双池内联同步工具在派发层装上的稳定长期编号只替换长期明细的 trace_id；
+            // 观测轨迹、SSE 事件、缓存与其他幂等键仍使用 recordObservability 得到的原 traceId。
+            String stableTraceDetailId = ToolTraceDetailIdContext.current();
+            String detailTraceId = stableTraceDetailId == null || stableTraceDetailId.isBlank()
+                    ? traceId : stableTraceDetailId;
+            if (detailTraceId == null || detailTraceId.isBlank()) {
+                return;
+            }
+            String paramsJson = serializeToolParams(originalParams);
+            OffsetDateTime occurredAt = OffsetDateTime.now(ZoneOffset.UTC);
+            if (compressedOutput) {
+                String envelope = observabilityResult == null ? "" : observabilityResult;
+                String rawRef = compressedRawRef == null ? "" : compressedRawRef;
+                String userId = AgentContext.getUserId();
+                AgentRunTraceDetailWriter.RawToolOutputReader reader = rawRef.isBlank()
+                        ? null
+                        : maxChars -> readRawToolOutput(runId, userId, rawRef, maxChars);
+                writer.writeToolCall(runId, detailTraceId, occurredAt, paramsJson,
+                        AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, rawRef, reader));
+            } else {
+                writer.writeToolCallText(runId, detailTraceId, occurredAt, paramsJson, observabilityResult);
+            }
+        } catch (Throwable t) {
+            log.warn("工具调用长期明细写入失败，保留工具返回与现有轨迹: runId={} tool={} error={}",
+                    runId, nvl(toolName), t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 把原始工具参数 Map 序列化为 JSON 文本；解析失败时 ToolRouterToolExecutor 已包装成
+     * {@code {"raw": 原始字符串}}，这里再兜底一次循环引用等序列化异常。
+     */
+    private String serializeToolParams(Map<String, Object> params) {
+        Map<String, Object> value = params == null ? Map.of() : params;
+        try {
+            return objectMapper.writeValueAsString(value);
+        } catch (Exception e) {
+            try {
+                return objectMapper.writeValueAsString(Map.of("raw", String.valueOf(value)));
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+    }
+
+    /**
+     * 在后台写入线程按 rawRef 有界读取工具输出原文：最多读取 {@code maxChars} 个字符，
+     * 累计内容长度达到上限即停止翻页，不把远大于配置上限的原文全部读完。
+     *
+     * <p>使用显式 runId/userId 重载，不依赖 {@link AgentContext} 线程态；ToolOutputRefService
+     * 的单次读取长度受 reread 上限约束，这里按 nextOffset 分页读取，遇到 {@code hasMore=false}
+     * 或读够上限即停止。{@code maxChars <= 0} 时按读完处理。返回内容可能略多于
+     * {@code maxChars}，交由写入服务按配置上限统一截断并设置截断标记。读取失败、为空或服务缺失
+     * 都会抛出异常或返回空串，由写入服务保存压缩信封、标记截断并记录降级计数。</p>
+     */
+    private String readRawToolOutput(String runId, String userId, String rawRef, int maxChars) throws Exception {
+        ToolOutputRefService refService = toolOutputRefService;
+        if (refService == null) {
+            throw new IllegalStateException("工具输出原文读取服务不可用");
+        }
+        StringBuilder out = new StringBuilder();
+        int offset = 0;
+        for (int page = 0; page < MAX_RAW_OUTPUT_READ_PAGES; page++) {
+            ToolOutputReadResult read = refService.read(runId, userId, rawRef, offset, 0, null);
+            if (read == null) {
+                throw new IllegalStateException("工具输出原文读取结果为空");
+            }
+            String content = read.getContent();
+            if (content != null) {
+                out.append(content);
+            }
+            if (maxChars > 0 && out.length() >= maxChars) {
+                return out.toString();
+            }
+            if (!read.isHasMore()) {
+                return out.toString();
+            }
+            int nextOffset = read.getNextOffset();
+            if (nextOffset <= offset) {
+                throw new IllegalStateException("工具输出原文分页偏移未前进");
+            }
+            offset = nextOffset;
+        }
+        throw new IllegalStateException("工具输出原文分页轮次超过上限");
     }
 
     /**
@@ -1080,10 +1350,66 @@ public class ToolRouter {
         }
     }
 
+    private PerToolCallBudgetStore.Decision consumePerTool(String toolName) {
+        if (perToolCallBudgetStore == null || agentRunMapper == null || toolName == null) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        String runId = AgentContext.getRunId();
+        if (runId == null || runId.isBlank()) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        AgentRun run = agentRunMapper.findById(runId);
+        if (run == null) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        Map<String, Object> ext = RunCapabilitySnapshot.parseExt(run.getExt(), objectMapper);
+        if (!RunCapabilitySnapshot.appliesPerToolBudget(ext)) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        String rootRunId = RunCapabilitySnapshot.rootRunId(ext, runId);
+        int turnGeneration = RunCapabilitySnapshot.turnGeneration(ext);
+        int limit = RunCapabilitySnapshot.budgetFor(ext, toolName);
+        String operation = RunCapabilitySnapshot.operationId(
+                rootRunId, turnGeneration, toolName, AgentContext.getToolCallId());
+        return perToolCallBudgetStore.tryConsume(rootRunId, turnGeneration, toolName, operation, limit);
+    }
+
+    private void releasePerTool(String toolName) {
+        if (perToolCallBudgetStore == null || agentRunMapper == null || toolName == null) {
+            return;
+        }
+        String runId = AgentContext.getRunId();
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        AgentRun run = agentRunMapper.findById(runId);
+        if (run == null) {
+            return;
+        }
+        Map<String, Object> ext = RunCapabilitySnapshot.parseExt(run.getExt(), objectMapper);
+        String rootRunId = RunCapabilitySnapshot.rootRunId(ext, runId);
+        int turnGeneration = RunCapabilitySnapshot.turnGeneration(ext);
+        String operation = RunCapabilitySnapshot.operationId(
+                rootRunId, turnGeneration, toolName, AgentContext.getToolCallId());
+        perToolCallBudgetStore.release(rootRunId, turnGeneration, toolName, operation);
+    }
+
+    private String toolCallBudgetExceeded(String toolName) {
+        return writeJson(Map.of(
+                "ok", false,
+                "tool", nvl(toolName),
+                "data", Map.of(),
+                "error", Map.of(
+                        "code", UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED,
+                        "message", "本轮该工具的调用次数已经用完",
+                        "details", Map.of("tool", nvl(toolName)),
+                        "category", ToolFailureCategory.RATE_LIMITED_OR_CAPACITY.name()
+                )
+        ));
+    }
+
     /**
      * 结果信封表示这次调用没有执行工具，防重计数不算。
-     * 当前包括能力关闭（{@code CAPABILITY_DISABLED}）和行情只读库不可用（{@code MARKET_DB_UNAVAILABLE}）。
-     * 这两个错误码只在工具没有执行时返回。
      */
     private boolean isUnexecutedResult(String result) {
         if (result == null || result.isBlank()) {
@@ -1092,7 +1418,10 @@ public class ToolRouter {
         try {
             JsonNode node = objectMapper.readTree(result);
             String code = node.path("error").path("code").asText();
-            return "CAPABILITY_DISABLED".equals(code) || "MARKET_DB_UNAVAILABLE".equals(code);
+            return "CAPABILITY_DISABLED".equals(code)
+                    || "MARKET_DB_UNAVAILABLE".equals(code)
+                    || UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED.equals(code)
+                    || UserCapabilities.TOOL_PERMISSION_DENIED.equals(code);
         } catch (Exception e) {
             return false;
         }
@@ -1245,6 +1574,11 @@ public class ToolRouter {
     public static class ToolInvocationResult {
         /** 工具输出的标准响应 JSON 字符串 */
         private String output;
+        /**
+         * 观测与展示摘要使用的未压缩原文。输出超过截断阈值时 output 是交给模型的压缩信封，
+         * 这里保留压缩前的原始结果，让事件摘要与轨迹摘要使用同一份输入；未设置时退回 output。
+         */
+        private String observabilityOutput;
         /** 是否成功（根据响应顶层 ok 字段判定） */
         private boolean success;
         /** 本次调用耗时（含缓存判断和实际执行） */
@@ -1273,6 +1607,11 @@ public class ToolRouter {
         /** 未设置视为已执行。 */
         public boolean isExecuted() {
             return executed == null || Boolean.TRUE.equals(executed);
+        }
+
+        /** 展示摘要使用的输出文本：优先未压缩原文，缺失时才退回 output。 */
+        public String summaryOutput() {
+            return observabilityOutput == null || observabilityOutput.isBlank() ? output : observabilityOutput;
         }
     }
 }

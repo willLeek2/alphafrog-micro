@@ -37,6 +37,11 @@ import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agent.tools.search.SearchTools;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
 import world.willfrog.agentlangchain.execution.PersistentSubAgentToolBridge;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
 
 import java.util.Map;
 import java.util.Set;
@@ -221,7 +226,8 @@ class ToolRouterToolProviderTest {
         assertFalse(toolNames.contains("executePython"));
         assertTrue(toolNames.contains("getStockInfo"));
         assertFalse(toolNames.contains("checkParallelLimits"));
-        assertTrue(toolNames.contains("ragSearch"));
+        assertFalse(toolNames.contains("ragSearch"), "智能检索默认关闭时不应暴露 ragSearch");
+        assertFalse(toolNames.contains("loadDocument"), "智能检索默认关闭时不应暴露 loadDocument");
         assertTrue(toolNames.contains("listMyData"));
         assertTrue(toolNames.contains("rereadToolResult"));
     }
@@ -412,6 +418,96 @@ class ToolRouterToolProviderTest {
                 "startDateStr", "20250101",
                 "endDateStr", "20250630"
         )));
+    }
+
+    @Test
+    void infoCollectionSnapshotHidesExecutePython() throws Exception {
+        User user = new User();
+        user.setRoleKey("info_collection");
+        UserCapabilities caps = new UserCapabilityResolver(objectMapper, null, true, "")
+                .resolve(user);
+        AgentRun run = new AgentRun();
+        run.setId("run-info");
+        run.setExt(objectMapper.writeValueAsString(caps.toRunExtSnapshot()));
+        AgentRunMapper mapper = mock(AgentRunMapper.class);
+        when(mapper.findById("run-info")).thenReturn(run);
+        AgentContext.setRunId("run-info");
+        ToolRouterToolProvider filtered = new ToolRouterToolProvider(
+                toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools,
+                marketDbQueryTools, listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler,
+                objectMapper, eventService, new LangchainToolConcurrencyThrottle(false, 20, 60),
+                mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
+                null, promptService, null, mapper, null);
+
+        Set<String> names = filtered.provideTools(request(Map.of(
+                LangchainToolInvocationKeys.WEB_SEARCH_ENABLED, true,
+                LangchainToolInvocationKeys.CODE_INTERPRETER_ENABLED, true
+        ))).tools().keySet().stream().map(ToolSpecification::name).collect(Collectors.toSet());
+
+        assertFalse(names.contains("executePython"));
+        assertFalse(names.contains("queryMarketDb"));
+        assertTrue(names.contains("searchWeb"));
+    }
+
+    @Test
+    void provideTools_shouldExposeRagToolsOnlyWhenSmartRetrievalEnabledWithSources() {
+        ToolProviderResult enabled = provider.provideTools(request(Map.of(
+                LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED, true,
+                LangchainToolInvocationKeys.RETRIEVAL_SOURCES, java.util.List.of("announcement")
+        )));
+        Set<String> enabledNames = enabled.tools().keySet().stream()
+                .map(ToolSpecification::name).collect(Collectors.toSet());
+        assertTrue(enabledNames.contains("ragSearch"));
+        assertTrue(enabledNames.contains("loadDocument"));
+
+        ToolProviderResult emptySources = provider.provideTools(request(Map.of(
+                LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED, true,
+                LangchainToolInvocationKeys.RETRIEVAL_SOURCES, java.util.List.of()
+        )));
+        Set<String> emptyNames = emptySources.tools().keySet().stream()
+                .map(ToolSpecification::name).collect(Collectors.toSet());
+        assertFalse(emptyNames.contains("ragSearch"));
+        assertFalse(emptyNames.contains("loadDocument"));
+
+        ToolProviderResult disabledWithSources = provider.provideTools(request(Map.of(
+                LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED, false,
+                LangchainToolInvocationKeys.RETRIEVAL_SOURCES, java.util.List.of("announcement")
+        )));
+        Set<String> disabledNames = disabledWithSources.tools().keySet().stream()
+                .map(ToolSpecification::name).collect(Collectors.toSet());
+        assertFalse(disabledNames.contains("ragSearch"));
+    }
+
+    @Test
+    void provideTools_shouldPreferInvocationParametersOverAgentContextForSmartRetrieval() {
+        AgentContext.setRunId("run-smart");
+        AgentContext.setUserId("user-smart");
+        AgentContext.setSmartRetrievalEnabled(false);
+        AgentContext.setRetrievalSources(java.util.List.of());
+
+        ToolProviderResult fromParameters = provider.provideTools(request(Map.of(
+                LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED, true,
+                LangchainToolInvocationKeys.RETRIEVAL_SOURCES, java.util.List.of("research_report")
+        )));
+        Set<String> parameterNames = fromParameters.tools().keySet().stream()
+                .map(ToolSpecification::name).collect(Collectors.toSet());
+        assertTrue(parameterNames.contains("ragSearch"), "调用参数优先于线程上下文");
+        assertTrue(parameterNames.contains("loadDocument"));
+
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(java.util.List.of("announcement"));
+        ToolProviderResult fromContext = provider.provideTools(request(Map.of()));
+        Set<String> contextNames = fromContext.tools().keySet().stream()
+                .map(ToolSpecification::name).collect(Collectors.toSet());
+        assertTrue(contextNames.contains("ragSearch"), "参数缺失时应回退到线程上下文");
+        assertTrue(contextNames.contains("loadDocument"));
+
+        ToolProviderResult disabledByParameters = provider.provideTools(request(Map.of(
+                LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED, false
+        )));
+        Set<String> disabledNames = disabledByParameters.tools().keySet().stream()
+                .map(ToolSpecification::name).collect(Collectors.toSet());
+        assertFalse(disabledNames.contains("ragSearch"), "调用参数显式关闭时覆盖线程上下文的开启值");
     }
 
     @Test

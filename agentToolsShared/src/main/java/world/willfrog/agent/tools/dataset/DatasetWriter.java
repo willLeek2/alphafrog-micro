@@ -68,8 +68,8 @@ public class DatasetWriter {
 
         String uuid = UUID.randomUUID().toString().substring(0, 8);
         // datasetId format: <prefix>-<tsCode>-<start>-<end>-<uuid>
-        // Sanitize components to ensure valid filename
-        String safeTsCode = tsCode.replaceAll("[^a-zA-Z0-9.]", "_");
+        // Sanitize components to ensure valid filename; hyphen stays so BRK-A.US is unchanged
+        String safeTsCode = DatabaseFetchedPathStrategy.safeTsCode(tsCode);
         String datasetId = String.format("%s-%s-%s-%s-%s", prefix, safeTsCode, start, end, uuid);
 
         // New 4-layer path: database_fetched/<topic>/<tsCode>/<encodedString>/

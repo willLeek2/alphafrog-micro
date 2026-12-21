@@ -8,9 +8,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 非管理员运行从模型工具清单里去掉 queryMarketDb。
+ * 当前运行不允许查询行情库时，从模型工具清单里去掉 queryMarketDb。
+ * 许可来自运行快照的 {@code allowed_tools}；历史运行没有该键时回落到管理员标记。
  * searchStock 保留；发给模型的隐藏说明由 {@code ToolPromptCatalog.prepare} 按当前根运行替换。
- * 管理员运行保持权威说明。
  */
 final class MarketQueryVisibility {
 

@@ -164,6 +164,7 @@ public class RunOutputArtifactHarvester {
         }
         try {
             // 幂等键 = (runId, type, logicalId, path)：任务重试/重复收割返回同一 artifactId，零重写。
+            // 登记展示名与磁盘文件名保持原始名；用户可见中文名由列表层按原始名计算。
             persistentArtifactRegistry.registerExternalIdempotent(
                     runId, userId, RUN_OUTPUT_ARTIFACT_TYPE,
                     taskId + "/" + filename, filename, target, ttlHours);

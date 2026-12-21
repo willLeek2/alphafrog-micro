@@ -7,10 +7,8 @@ OUTPUT_FILE="${AF_OTEL_RUNTIME_ENV_FILE:-$SCRIPT_DIR/runtime.env}"
 
 service_image() {
   case "$1" in
-    domestic-stock-service) echo "alphafrog-micro-domestic-stock-service:latest" ;;
-    domestic-index-service) echo "alphafrog-micro-domestic-index-service:latest" ;;
-    domestic-fund-service) echo "alphafrog-micro-domestic-fund-service:latest" ;;
-    domestic-listed-asset-service) echo "alphafrog-micro-domestic-listed-asset-service:latest" ;;
+    on-exchange-asset-service) echo "alphafrog-micro-on-exchange-asset-service:latest" ;;
+    off-exchange-asset-service) echo "alphafrog-micro-off-exchange-asset-service:latest" ;;
     domestic-fetch-service) echo "alphafrog-micro-domestic-fetch-service:latest" ;;
     admin-service) echo "alphafrog-micro-admin-service:latest" ;;
     portfolio-service) echo "alphafrog-micro-portfolio-service:latest" ;;
@@ -24,10 +22,8 @@ service_image() {
 
 service_image_variable() {
   case "$1" in
-    domestic-stock-service) echo "AF_BUILD_IMAGE_ID_DOMESTIC_STOCK_SERVICE" ;;
-    domestic-index-service) echo "AF_BUILD_IMAGE_ID_DOMESTIC_INDEX_SERVICE" ;;
-    domestic-fund-service) echo "AF_BUILD_IMAGE_ID_DOMESTIC_FUND_SERVICE" ;;
-    domestic-listed-asset-service) echo "AF_BUILD_IMAGE_ID_DOMESTIC_LISTED_ASSET_SERVICE" ;;
+    on-exchange-asset-service) echo "AF_BUILD_IMAGE_ID_ON_EXCHANGE_ASSET_SERVICE" ;;
+    off-exchange-asset-service) echo "AF_BUILD_IMAGE_ID_OFF_EXCHANGE_ASSET_SERVICE" ;;
     domestic-fetch-service) echo "AF_BUILD_IMAGE_ID_DOMESTIC_FETCH_SERVICE" ;;
     admin-service) echo "AF_BUILD_IMAGE_ID_ADMIN_SERVICE" ;;
     portfolio-service) echo "AF_BUILD_IMAGE_ID_PORTFOLIO_SERVICE" ;;

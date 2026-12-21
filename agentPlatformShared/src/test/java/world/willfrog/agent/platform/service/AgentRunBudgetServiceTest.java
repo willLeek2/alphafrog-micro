@@ -59,7 +59,7 @@ class AgentRunBudgetServiceTest {
         ReflectionTestUtils.setField(service, "localConfigLoader", localConfigLoader);
         ReflectionTestUtils.setField(service, "defaultMaxWallClockMs", 600000L);
         ReflectionTestUtils.setField(service, "defaultMaxLlmCalls", 50L);
-        ReflectionTestUtils.setField(service, "defaultMaxToolCalls", 30L);
+        ReflectionTestUtils.setField(service, "defaultMaxToolCalls", 150L);
         ReflectionTestUtils.setField(service, "defaultMaxTokens", 300000L);
         ReflectionTestUtils.setField(service, "defaultMaxHttpAttemptsPerLogicalCall", 3);
         AgentContext.setRunId("run-1");
@@ -79,7 +79,7 @@ class AgentRunBudgetServiceTest {
 
         assertEquals(600000L, budget.maxWallClockMs());
         assertEquals(50L, budget.maxLlmCalls());
-        assertEquals(30L, budget.maxToolCalls());
+        assertEquals(150L, budget.maxToolCalls());
         assertEquals(300000L, budget.maxTokens());
         assertEquals(3, budget.maxHttpAttemptsPerLogicalCall());
     }

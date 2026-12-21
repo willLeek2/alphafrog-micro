@@ -36,6 +36,13 @@ af:
       config-refresh-interval-ms: ${AF_FETCH_JOBS_CONFIG_REFRESH_INTERVAL_MS:10000}
 
 alphafrog:
+  datasource:
+    rag:
+      host: ${AF_DB_RAG_HOST:}
+      port: ${AF_DB_RAG_PORT:5432}
+      database: ${AF_DB_RAG_DATABASE:alphafrog_rag}
+      user: ${AF_DB_RAG_USER:}
+      password: ${AF_DB_RAG_PASSWORD:}
   config:
     nacos:
       enabled: ${AF_CONFIG_NACOS_ENABLED:false}
@@ -46,6 +53,9 @@ alphafrog:
         - data-id: ${AF_CONFIG_NACOS_FETCH_JOBS_DATA_ID:fetch-jobs.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_FETCH_JOBS_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_ADMIN_FETCH_DATA_ID:admin-fetch.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_ADMIN_FETCH_CONFIG_FILE:}
 
 logging:
   level:
@@ -79,3 +89,8 @@ dubbo:
 
 tushare:
   token: ${TUSHARE_TOKEN}
+
+tiingo:
+  token: ${TIINGO_TOKEN:}
+  fx-tickers: ${TIINGO_FX_TICKERS:usdcny,eurusd}
+  crypto-tickers: ${TIINGO_CRYPTO_TICKERS:btcusd,ethusd}

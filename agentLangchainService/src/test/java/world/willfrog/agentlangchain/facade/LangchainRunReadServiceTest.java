@@ -21,8 +21,12 @@ import world.willfrog.agent.platform.service.AgentRunCreditQueryService;
 import world.willfrog.agent.platform.service.AgentRunCreditSettlementService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.service.SnapshotPartService;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.agentlangchain.control.dualpool.TerminalResidueCloser;
 import world.willfrog.agentlangchain.tools.LangchainToolCatalogService;
+import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisObservabilityContractFixtures;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisObservabilityQuery;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisObservabilityReadMode;
@@ -32,15 +36,21 @@ import world.willfrog.alphafrogmicro.agent.idl.AgentRunMetricsItem;
 import world.willfrog.alphafrogmicro.agent.idl.BatchGetRunMetricsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentDiagnosticReadCapabilitiesRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCostRequest;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentSnapshotPartsRequest;
+import world.willfrog.agent.platform.service.SnapshotPartsMeta;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunResultRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunStatusRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentMessagesRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentRunEventsRequest;
+import world.willfrog.alphafrogmicro.agent.idl.AgentToolMessage;
+import world.willfrog.alphafrogmicro.agent.idl.ListAgentModelsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentRunsRequest;
+import world.willfrog.alphafrogmicro.agent.idl.ListAgentToolsRequest;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -64,6 +74,8 @@ class LangchainRunReadServiceTest {
     private final DataAnalysisObservabilityQuery dataAnalysisQuery = mock(DataAnalysisObservabilityQuery.class);
     private final DataAnalysisReadResponseSerializer dataAnalysisSerializer = new DataAnalysisReadResponseSerializer(new ObjectMapper());
     private final AgentRunFinalizationService finalizationService = mock(AgentRunFinalizationService.class);
+    private final UserDao userDao = mock(UserDao.class);
+    private final UserCapabilityResolver userCapabilityResolver = mock(UserCapabilityResolver.class);
 
     private final LangchainRunReadService service = new LangchainRunReadService(
             runMapper,
@@ -82,7 +94,9 @@ class LangchainRunReadServiceTest {
             new ObjectMapper(),
             dataAnalysisQuery,
             dataAnalysisSerializer,
-            finalizationService);
+            finalizationService,
+            userDao,
+            userCapabilityResolver);
 
     @BeforeEach
     void stubDataAnalysisQuery() {
@@ -367,7 +381,7 @@ class LangchainRunReadServiceTest {
                 .setHasTotalCost(true)
                 .setPersisted(true)
                 .build();
-        when(runCostService.buildAndPersist(run, "{\"diagnostics\":{}}")).thenReturn(cost);
+        when(runCostService.buildAndPersist(run, "{\"diagnostics\":{}}", false)).thenReturn(cost);
 
         var response = service.getRunCost(world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCostRequest.newBuilder()
                 .setUserId("u1")
@@ -376,7 +390,65 @@ class LangchainRunReadServiceTest {
 
         assertEquals(0.012, response.getTotalCost());
         assertTrue(response.getPersisted());
-        verify(runCostService).buildAndPersist(run, "{\"diagnostics\":{}}");
+        verify(runCostService).buildAndPersist(run, "{\"diagnostics\":{}}", false);
+    }
+
+    @Test
+    void getRunCostAdminReadsCrossAccountWithoutPersisting() {
+        AgentRun run = run("{\"run_provider\":\"langchain\"}");
+        run.setUserId("owner");
+        run.setId("foreign");
+        when(runMapper.findById("foreign")).thenReturn(run);
+        when(observabilityService.loadObservabilityJson("foreign", run.getSnapshotJson()))
+                .thenReturn("{\"diagnostics\":{}}");
+        var cost = world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage.newBuilder()
+                .setId("foreign")
+                .setTotalCost(0.5)
+                .setHasTotalCost(true)
+                .setPersisted(false)
+                .build();
+        when(runCostService.buildAndPersist(run, "{\"diagnostics\":{}}", true)).thenReturn(cost);
+
+        var response = service.getRunCost(GetAgentRunCostRequest.newBuilder()
+                .setUserId("admin-user")
+                .setId("foreign")
+                .setIsAdmin(true)
+                .build());
+
+        assertEquals(0.5, response.getTotalCost());
+        assertFalse(response.getPersisted());
+        verify(runMapper).findById("foreign");
+        verify(runMapper, never()).findByIdAndUser("foreign", "admin-user");
+        verify(runCostService).buildAndPersist(run, "{\"diagnostics\":{}}", true);
+    }
+
+    @Test
+    void getSnapshotPartsMetaAdminReadsCrossAccountWithoutOwnerScope() {
+        AgentRun run = run("{\"run_provider\":\"langchain\"}");
+        run.setUserId("owner");
+        run.setId("foreign");
+        when(runMapper.findById("foreign")).thenReturn(run);
+        when(snapshotPartService.getOrBuildMeta("foreign", run.getSnapshotJson(), 0))
+                .thenReturn(SnapshotPartsMeta.builder()
+                        .runId("foreign")
+                        .partSize(8)
+                        .totalParts(1)
+                        .uncompressedSize(8)
+                        .compressedSize(8)
+                        .compression("identity")
+                        .checksum("abc")
+                        .build());
+
+        var response = service.getSnapshotPartsMeta(GetAgentSnapshotPartsRequest.newBuilder()
+                .setUserId("admin-user")
+                .setId("foreign")
+                .setIsAdmin(true)
+                .build());
+
+        assertTrue(response.getSuccess());
+        assertEquals("foreign", response.getRunId());
+        verify(runMapper).findById("foreign");
+        verify(runMapper, never()).findByIdAndUser("foreign", "admin-user");
     }
 
     @Test
@@ -388,7 +460,7 @@ class LangchainRunReadServiceTest {
         when(runMapper.findByIdAndUser("missing", "u1")).thenReturn(null);
         when(runMapper.findByIdAndUser("foreign", "u1")).thenReturn(null);
         when(observabilityService.loadObservabilityJson("r1", own.getSnapshotJson())).thenReturn("{\"diagnostics\":{}}");
-        when(runCostService.buildAndPersist(own, "{\"diagnostics\":{}}")).thenReturn(
+        when(runCostService.buildAndPersist(own, "{\"diagnostics\":{}}", false)).thenReturn(
                 world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage.newBuilder()
                         .setId("r1")
                         .setTotalCost(0.25)
@@ -426,7 +498,7 @@ class LangchainRunReadServiceTest {
         when(runMapper.findById("foreign")).thenReturn(foreign);
         when(observabilityService.loadObservabilityJson("foreign", foreign.getSnapshotJson()))
                 .thenReturn("{\"diagnostics\":{}}");
-        when(runCostService.buildAndPersist(foreign, "{\"diagnostics\":{}}")).thenReturn(
+        when(runCostService.buildAndPersist(foreign, "{\"diagnostics\":{}}", true)).thenReturn(
                 world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage.newBuilder()
                         .setId("foreign")
                         .setTotalCost(1.5)
@@ -455,7 +527,7 @@ class LangchainRunReadServiceTest {
         own.setCompletedAt(OffsetDateTime.parse("2026-12-02T08:10:00Z"));
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(own);
         when(observabilityService.loadObservabilityJson("r1", own.getSnapshotJson())).thenReturn("{\"diagnostics\":{}}");
-        when(runCostService.buildAndPersist(own, "{\"diagnostics\":{}}")).thenReturn(
+        when(runCostService.buildAndPersist(own, "{\"diagnostics\":{}}", false)).thenReturn(
                 world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage.newBuilder()
                         .setId("r1")
                         .setTotalCost(0.012)
@@ -744,5 +816,55 @@ class LangchainRunReadServiceTest {
         assertEquals(2, response.getItemsCount());
         assertFalse(response.getItems(0).getHasArtifacts());
         assertTrue(response.getItems(1).getHasArtifacts());
+    }
+
+    @Test
+    void listToolsUsesAllowedCatalogNotListAll() {
+        User user = new User();
+        user.setUserId(99L);
+        user.setRoleKey("general_research");
+        UserCapabilities caps = UserCapabilities.builder()
+                .roleKey("general_research")
+                .allowedTools(List.of("searchWeb"))
+                .toolCallBudgets(Map.of("searchWeb", 10, "queryMarketDb", 0))
+                .build();
+        when(userDao.getUserById(99L)).thenReturn(user);
+        when(userCapabilityResolver.resolve(user)).thenReturn(caps);
+        when(toolCatalogService.listAllowed(caps)).thenReturn(List.of(
+                AgentToolMessage.newBuilder().setName("searchWeb").build()));
+
+        var response = service.listTools(ListAgentToolsRequest.newBuilder().setUserId("99").build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals("searchWeb", response.getItems(0).getName());
+        verify(toolCatalogService).listAllowed(caps);
+        verify(toolCatalogService, never()).listAll();
+    }
+
+    @Test
+    void listModelsClearsValidProvidersAndHidesAdvancedWhenCustomProviderDisallowed() {
+        User user = new User();
+        user.setUserId(99L);
+        user.setRoleKey("general_research");
+        when(userDao.getUserById(99L)).thenReturn(user);
+        when(userCapabilityResolver.resolve(user)).thenReturn(UserCapabilities.builder()
+                .roleKey("general_research")
+                .allowCustomProvider(false)
+                .allowedModelTiers(List.of("standard"))
+                .build());
+        when(modelCatalogService.listModels()).thenReturn(List.of(
+                new AgentModelCatalogService.ModelCatalogItem(
+                        "gpt-5", "GPT-5", "openrouter", "gpt-5@openrouter", 1.0D,
+                        List.of("standard"), List.of("openrouter")),
+                new AgentModelCatalogService.ModelCatalogItem(
+                        "o3", "o3", "openrouter", "o3@openrouter", 1.0D,
+                        List.of("advanced"), List.of("openrouter"))
+        ));
+
+        var response = service.listModels(ListAgentModelsRequest.newBuilder().setUserId("99").build());
+
+        assertEquals(1, response.getModelsCount());
+        assertEquals("gpt-5", response.getModels(0).getId());
+        assertEquals(0, response.getModels(0).getValidProvidersCount());
     }
 }

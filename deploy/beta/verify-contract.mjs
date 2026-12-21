@@ -162,12 +162,14 @@ function relationErrors(wanted, observed) {
 
 try {
   ajv(manifestSchema, mainBetaExample, true, 'manifest-main-beta-example-valid');
-  assert(mainBetaExample.services.length === 12, 'main Beta example must cover all twelve managed services');
-  assert(new Set(mainBetaExample.services.map(item => item.serviceName)).size === 12,
+  // 需求 09：股票/指数/场内资产三个查询服务合并为 on-exchange-asset-service，
+  // 基金查询服务改为 off-exchange-asset-service，可部署服务集合从 12 个变为 10 个。
+  assert(mainBetaExample.services.length === 10, 'main Beta example must cover all ten managed services');
+  assert(new Set(mainBetaExample.services.map(item => item.serviceName)).size === 10,
     'main Beta example service names must be unique');
-  assert(['domestic-stock-service', 'domestic-fetch-service', 'admin-service', 'portfolio-service',
+  assert(['on-exchange-asset-service', 'domestic-fetch-service', 'admin-service', 'portfolio-service',
     'agent-service', 'python-sandbox-service', 'python-sandbox-gateway-service', 'frontend',
-    'domestic-index-service', 'domestic-fund-service', 'domestic-listed-asset-service', 'external-info-service']
+    'off-exchange-asset-service', 'external-info-service']
     .every(name => mainBetaExample.services.some(item => item.serviceName === name)),
   'main Beta example must contain the fixed managed service set');
   assert(relationErrors(mainBetaExample, {deployments: []}).length === 0,

@@ -5,8 +5,8 @@ import com.alibaba.fastjson.JSONObject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.springframework.stereotype.Service;
-import world.willfrog.alphafrogmicro.common.dao.domestic.etf.EtfInfoDao;
-import world.willfrog.alphafrogmicro.common.dao.domestic.fund.FundInfoDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.etf.EtfInfoDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.offexchange.fund.FundInfoDao;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.DomesticFundStoreUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.TuShareRequestUtils;
@@ -67,11 +67,18 @@ public class DomesticFundFetchServiceImpl extends DomesticFundFetchServiceImplBa
         if(response == null) {
             return DomesticFundInfoFetchByMarketResponse.newBuilder()
                     .setStatus("failure")
-                    .setFetchedItemsCount(0)
+                    .setFetchedItemsCount(-1)
+                    .build();
+        }
+        JSONObject dataObj = response.getJSONObject("data");
+        if (dataObj == null) {
+            return DomesticFundInfoFetchByMarketResponse.newBuilder()
+                    .setStatus("failure")
+                    .setFetchedItemsCount(-1)
                     .build();
         }
 
-        JSONArray data = response.getJSONObject("data").getJSONArray("items");
+        JSONArray data = dataObj.getJSONArray("items");
 
         int affectedRows = domesticFundStoreUtils.storeFundInfosByRawTuShareOutput(data);
 
@@ -117,11 +124,18 @@ public class DomesticFundFetchServiceImpl extends DomesticFundFetchServiceImplBa
         if(response == null) {
             return DomesticFundNavFetchByTradeDateResponse.newBuilder()
                     .setStatus("failure")
-                    .setFetchedItemsCount(0)
+                    .setFetchedItemsCount(-1)
+                    .build();
+        }
+        JSONObject dataObj = response.getJSONObject("data");
+        if (dataObj == null) {
+            return DomesticFundNavFetchByTradeDateResponse.newBuilder()
+                    .setStatus("failure")
+                    .setFetchedItemsCount(-1)
                     .build();
         }
 
-        JSONArray data = response.getJSONObject("data").getJSONArray("items");
+        JSONArray data = dataObj.getJSONArray("items");
 //        if (log.isDebugEnabled()) {
 //            log.debug("fund_nav response items={}", data == null ? 0 : data.size());
 //        }
@@ -171,11 +185,18 @@ public class DomesticFundFetchServiceImpl extends DomesticFundFetchServiceImplBa
         if (response == null) {
             return DomesticFundNavFetchByDateRangeResponse.newBuilder()
                     .setStatus("failure")
-                    .setFetchedItemsCount(0)
+                    .setFetchedItemsCount(-1)
+                    .build();
+        }
+        JSONObject dataObj = response.getJSONObject("data");
+        if (dataObj == null) {
+            return DomesticFundNavFetchByDateRangeResponse.newBuilder()
+                    .setStatus("failure")
+                    .setFetchedItemsCount(-1)
                     .build();
         }
 
-        JSONArray data = response.getJSONObject("data").getJSONArray("items");
+        JSONArray data = dataObj.getJSONArray("items");
 
         int affectedRows = domesticFundStoreUtils.storeFundNavsByRawFullTuShareOutput(data);
 
@@ -295,12 +316,14 @@ public class DomesticFundFetchServiceImpl extends DomesticFundFetchServiceImplBa
 
         int totalRows = 0;
         for (String tsCode : fundTsCodes) {
+            FetchLimitGuard.checkpoint();
             int affectedRows = fetchFundPortfolioForOneFund(tsCode, startDate, endDate, pageLimit);
             if (affectedRows < 0) {
                 return affectedRows;
             }
             totalRows += affectedRows;
-            sleepQuietly(200);
+            FetchLimitGuard.addItems(affectedRows);
+            FetchLimitGuard.sleepMillis(200);
         }
         return totalRows;
     }
@@ -377,12 +400,14 @@ public class DomesticFundFetchServiceImpl extends DomesticFundFetchServiceImplBa
 
         int totalRows = 0;
         for (String tsCode : etfTsCodes) {
+            FetchLimitGuard.checkpoint();
             int affectedRows = fetchEtfAdjFactorForOneEtf(tsCode, startDate, endDate);
             if (affectedRows < 0) {
                 return affectedRows;
             }
             totalRows += affectedRows;
-            sleepQuietly(200);
+            FetchLimitGuard.addItems(affectedRows);
+            FetchLimitGuard.sleepMillis(200);
         }
         return totalRows;
     }

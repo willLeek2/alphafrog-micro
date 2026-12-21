@@ -36,9 +36,9 @@ public final class AgentToolRegistry {
         MARKET_DATA, RAG, WEB_SEARCH, PYTHON_SANDBOX, SQL_SANDBOX, FINANCE, DOCS, DATASET, COMPACTION, META
     }
 
-    /** 能力开关门控。NONE=常开；WEB_SEARCH/CODE_INTERPRETER 在目录构建期过滤；ADJ_FACTOR 在执行期校验。 */
+    /** 能力开关门控。NONE=常开；WEB_SEARCH/CODE_INTERPRETER/SMART_RETRIEVAL 在目录构建期过滤；ADJ_FACTOR 在执行期校验。 */
     public enum CapabilityGate {
-        NONE, WEB_SEARCH, CODE_INTERPRETER, ADJ_FACTOR
+        NONE, WEB_SEARCH, CODE_INTERPRETER, SMART_RETRIEVAL, ADJ_FACTOR
     }
 
     /** 压缩（截断/摘要/rawRef）资格。EXEMPT 必须带可审查理由。 */
@@ -132,6 +132,9 @@ public final class AgentToolRegistry {
     /**
      * 单条工具声明。{@code compressionExemptionReason} 仅当 compression=EXEMPT 时必填，
      * 其余取值必须为 null，防止「静默缺席」与「理由泛滥」两种漂移。
+     *
+     * <p>{@code displayName} 是给用户看的中文短名，可为 null（扩展工具未配置时）；
+         * 内置 31 个工具全部非空，契约测试逐一冻结。</p>
      */
     public record ToolDeclaration(
             String name,
@@ -152,7 +155,8 @@ public final class AgentToolRegistry {
             RetrySafety retrySafety,
             CreditRule creditRule,
             boolean weightLimitExempt,
-            boolean creditExempt) {
+            boolean creditExempt,
+            String displayName) {
 
         public ToolDeclaration {
             if (name == null || name.isBlank()) {
@@ -181,6 +185,11 @@ public final class AgentToolRegistry {
                     : Collections.unmodifiableSet(new LinkedHashSet<>(dependencies));
             retrySafety = retrySafety == null ? RetrySafety.UNSAFE : retrySafety;
             creditRule = creditRule == null ? CreditRule.DEFAULT : creditRule;
+            // 中文短名去掉首尾空白；纯空白按未配置（null）处理。
+            if (displayName != null) {
+                String normalized = displayName.strip();
+                displayName = normalized.isBlank() ? null : normalized;
+            }
         }
 
         /** 未声明执行方式的登记一律按当场返回的普通工具处理。 */
@@ -203,7 +212,7 @@ public final class AgentToolRegistry {
                                ExecutionMode executionMode) {
             this(name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
-                    dependencies, executionMode, null);
+                    dependencies, executionMode, (AsyncToolTaskKind) null);
         }
 
         /**
@@ -219,7 +228,45 @@ public final class AgentToolRegistry {
             this(name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    false, false, RetrySafety.UNSAFE, CreditRule.DEFAULT, false, false);
+                    false, false, RetrySafety.UNSAFE, CreditRule.DEFAULT, false, false, null);
+        }
+
+        /** 兼容只声明基础字段、但需要带中文短名的调用；执行方式按普通工具处理。 */
+        public ToolDeclaration(String name, Domain domain, CapabilityGate capabilityGate,
+                               Compression compression, String compressionExemptionReason,
+                               CacheFamily cacheFamily, Set<ParallelGroup> parallelGroups,
+                               BatchCountKeys batchCountKeys, CanonicalSpec canonicalSpec,
+                               String beanClassName, Set<Dependency> dependencies,
+                               String displayName) {
+            this(name, domain, capabilityGate, compression, compressionExemptionReason,
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
+                    dependencies, ExecutionMode.INLINE, null, displayName);
+        }
+
+        /** 兼容声明执行方式并带中文短名的调用；异步作业仍需另补任务种类。 */
+        public ToolDeclaration(String name, Domain domain, CapabilityGate capabilityGate,
+                               Compression compression, String compressionExemptionReason,
+                               CacheFamily cacheFamily, Set<ParallelGroup> parallelGroups,
+                               BatchCountKeys batchCountKeys, CanonicalSpec canonicalSpec,
+                               String beanClassName, Set<Dependency> dependencies,
+                               ExecutionMode executionMode, String displayName) {
+            this(name, domain, capabilityGate, compression, compressionExemptionReason,
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
+                    dependencies, executionMode, null, displayName);
+        }
+
+        /** 兼容声明执行方式与任务种类、并带中文短名的调用；治理成员默认关闭。 */
+        public ToolDeclaration(String name, Domain domain, CapabilityGate capabilityGate,
+                               Compression compression, String compressionExemptionReason,
+                               CacheFamily cacheFamily, Set<ParallelGroup> parallelGroups,
+                               BatchCountKeys batchCountKeys, CanonicalSpec canonicalSpec,
+                               String beanClassName, Set<Dependency> dependencies,
+                               ExecutionMode executionMode, AsyncToolTaskKind jobKind,
+                               String displayName) {
+            this(name, domain, capabilityGate, compression, compressionExemptionReason,
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
+                    dependencies, executionMode, jobKind,
+                    false, false, RetrySafety.UNSAFE, CreditRule.DEFAULT, false, false, displayName);
         }
 
         /** 保留已有登记和消费者的十参数构造；未声明依赖不表示检查通过。 */
@@ -233,12 +280,23 @@ public final class AgentToolRegistry {
                     ExecutionMode.INLINE);
         }
 
+        /** 十参数为基础字段并带中文短名的调用：未声明依赖，执行方式按内联处理。 */
+        public ToolDeclaration(String name, Domain domain, CapabilityGate capabilityGate,
+                               Compression compression, String compressionExemptionReason,
+                               CacheFamily cacheFamily, Set<ParallelGroup> parallelGroups,
+                               BatchCountKeys batchCountKeys, CanonicalSpec canonicalSpec,
+                               String beanClassName, String displayName) {
+            this(name, domain, capabilityGate, compression, compressionExemptionReason,
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
+                    Set.of(), displayName);
+        }
+
         public ToolDeclaration withConcurrencyThrottled(boolean concurrencyThrottled) {
             return new ToolDeclaration(
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt, displayName);
         }
 
         public ToolDeclaration withRepeatGuarded(boolean repeatGuarded) {
@@ -246,7 +304,7 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt, displayName);
         }
 
         public ToolDeclaration withRetrySafety(RetrySafety retrySafety) {
@@ -254,7 +312,7 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt, displayName);
         }
 
         public ToolDeclaration withCreditRule(CreditRule creditRule) {
@@ -262,7 +320,7 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt, displayName);
         }
 
         public ToolDeclaration withWeightLimitExempt(boolean weightLimitExempt) {
@@ -270,7 +328,7 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt, displayName);
         }
 
         public ToolDeclaration withCreditExempt(boolean creditExempt) {
@@ -278,124 +336,140 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt, displayName);
+        }
+
+        /** 复制声明并替换中文短名，其余字段原样保留；便于链式构造。 */
+        public ToolDeclaration withDisplayName(String displayName) {
+            return new ToolDeclaration(
+                    name, domain, capabilityGate, compression, compressionExemptionReason,
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
+                    dependencies, executionMode, jobKind,
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt, displayName);
         }
     }
 
     private static final List<ToolDeclaration> DECLARATIONS = List.of(
             guardedReadOnly(new ToolDeclaration("getStockInfo", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.INFO,
-                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK))),
+                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK), "股票基本信息")),
             guardedReadOnly(new ToolDeclaration("getStockDaily", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.DATASET,
-                    Set.of(ParallelGroup.DAILY), BatchCountKeys.TS_CODE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK))),
+                    Set.of(ParallelGroup.DAILY), BatchCountKeys.TS_CODE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK), "股票历史日线")),
             readOnly(new ToolDeclaration("getStockSwIndustryInfo", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.EXEMPT, "已路由但历史未纳入压缩白名单（S3A-005 漂移样本）；D05 登记现状、行为不变，压缩资格评估留待后续",
-                    CacheFamily.NONE, Set.of(ParallelGroup.SEARCH), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.INDUSTRY_DATABASE))),
+                    CacheFamily.NONE, Set.of(ParallelGroup.SEARCH), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.INDUSTRY_DATABASE), "申万行业归属")),
             guardedReadOnly(new ToolDeclaration("searchStock", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.SEARCH,
-                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.QUERY, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK))),
+                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.QUERY, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK), "股票代码检索")),
             guardedReadOnly(new ToolDeclaration("searchFund", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.SEARCH,
-                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.QUERY, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_FUND))),
+                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.QUERY, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_FUND), "基金代码检索")),
             guardedReadOnly(new ToolDeclaration("getIndexInfo", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.INFO,
-                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX))),
+                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX), "指数基本信息")),
             guardedReadOnly(new ToolDeclaration("getIndexDaily", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.DATASET,
-                    Set.of(ParallelGroup.DAILY), BatchCountKeys.TS_CODE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX))),
+                    Set.of(ParallelGroup.DAILY), BatchCountKeys.TS_CODE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX), "指数历史日线")),
             guardedReadOnly(new ToolDeclaration("searchIndex", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.SEARCH,
                     Set.of(ParallelGroup.SEARCH, ParallelGroup.ADVANCED), BatchCountKeys.QUERY,
-                    CanonicalSpec.MARKET_ADVANCED, "MarketDataTools", Set.of(Dependency.MARKET_INDEX, Dependency.MARKET_TARGET))),
+                    CanonicalSpec.MARKET_ADVANCED, "MarketDataTools", Set.of(Dependency.MARKET_INDEX, Dependency.MARKET_TARGET), "指数代码检索")),
             guardedReadOnly(new ToolDeclaration("searchAssetInfo", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.SEARCH,
                     Set.of(ParallelGroup.SEARCH, ParallelGroup.ADVANCED), BatchCountKeys.QUERY,
-                    CanonicalSpec.MARKET_ADVANCED, "MarketDataTools", Set.of(Dependency.MARKET_TARGET))),
+                    CanonicalSpec.MARKET_ADVANCED, "MarketDataTools", Set.of(Dependency.MARKET_TARGET), "资产代码检索")),
             guardedReadOnly(new ToolDeclaration("getTradingDaysSummary", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX))),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX), "交易日概览")),
             guardedReadOnly(new ToolDeclaration("isTradingDay", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
-                    Set.of(ParallelGroup.CALENDAR), BatchCountKeys.DATES, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX))),
+                    Set.of(ParallelGroup.CALENDAR), BatchCountKeys.DATES, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX), "交易日判断")),
             guardedReadOnly(new ToolDeclaration("getExchangeAssetDaily", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.DATASET,
                     Set.of(ParallelGroup.DAILY, ParallelGroup.ADVANCED), BatchCountKeys.TS_CODE,
-                    CanonicalSpec.MARKET_ADVANCED, "MarketDataTools", Set.of(Dependency.MARKET_TARGET))),
+                    CanonicalSpec.MARKET_ADVANCED, "MarketDataTools", Set.of(Dependency.MARKET_TARGET), "场内资产日线")),
             guardedReadOnly(new ToolDeclaration("getOffExchangeAssetDaily", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.DATASET,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_FUND))),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_FUND), "场外基金净值")),
             guardedReadOnly(new ToolDeclaration("getEtfAdj", Domain.MARKET_DATA, CapabilityGate.ADJ_FACTOR,
                     Compression.ELIGIBLE, null, CacheFamily.DATASET,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_LISTED, Dependency.ADJ_FACTOR_CONFIG))),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_LISTED, Dependency.ADJ_FACTOR_CONFIG), "ETF 复权因子")),
             guardedReadOnly(new ToolDeclaration("getListedAssetShareSize", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.DATASET,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_FUND))),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_FUND), "上市资产份额")),
             guardedReadOnly(new ToolDeclaration("getFinancialReport", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK))),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK), "查询财务报表")),
             readOnly(new ToolDeclaration("getSpecialAssetDaily", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.DATASET,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK))),
-            readOnly(new ToolDeclaration("ragSearch", Domain.RAG, CapabilityGate.NONE,
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK), "特殊资产日线")),
+            readOnly(new ToolDeclaration("ragSearch", Domain.RAG, CapabilityGate.SMART_RETRIEVAL,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "RagTools", Set.of(Dependency.EXTERNAL_INFO, Dependency.SEARCH_BACKEND))),
-            readOnly(new ToolDeclaration("loadDocument", Domain.RAG, CapabilityGate.NONE,
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "RagTools", Set.of(Dependency.EXTERNAL_INFO, Dependency.SEARCH_BACKEND), "知识库检索")),
+            readOnly(new ToolDeclaration("loadDocument", Domain.RAG, CapabilityGate.SMART_RETRIEVAL,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "RagTools", Set.of(Dependency.DOCUMENT_TARGET))),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "RagTools", Set.of(Dependency.DOCUMENT_TARGET), "读取文档原文")),
             weightExemptReadOnly(new ToolDeclaration("searchWeb", Domain.WEB_SEARCH, CapabilityGate.WEB_SEARCH,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SearchTools", Set.of(Dependency.EXTERNAL_INFO, Dependency.SEARCH_BACKEND))),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SearchTools", Set.of(Dependency.EXTERNAL_INFO, Dependency.SEARCH_BACKEND), "网页搜索")),
+            guardedReadOnly(new ToolDeclaration("getUsMarketNews", Domain.WEB_SEARCH, CapabilityGate.NONE,
+                    Compression.ELIGIBLE, null, CacheFamily.SEARCH,
+                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.NONE, CanonicalSpec.NONE, "SearchTools",
+                    Set.of(Dependency.EXTERNAL_INFO), "美股英文新闻")),
             pythonSandbox(new ToolDeclaration("executePython", Domain.PYTHON_SANDBOX, CapabilityGate.CODE_INTERPRETER,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PythonSandboxTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
-                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL)),
+                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL, "Python 计算与绘图")),
             // queryDataset 是进程内 DuckDB 的数据集统计工具：SQL 取数不是代码执行，
             // 不跟随代码解释器开关（NONE 常开）；输出随档位可达千行，同 executePython 不参与压缩。
             // 同步执行（INLINE），不再走沙箱异步作业。同参重复查询纳入防重。
             guardedIdempotent(new ToolDeclaration("queryDataset", Domain.SQL_SANDBOX, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "DatasetQueryTools", Set.of(),
-                    ExecutionMode.INLINE)),
+                    ExecutionMode.INLINE, "数据集 SQL 统计")),
             // queryMarketDb 是管理员行情库只读统计工具：同步执行，语句能做什么以
             // 数据库只读账号自身的权限为准；非管理员运行在目录构建期被隐藏。同参重复查询纳入防重。
             guardedIdempotent(new ToolDeclaration("queryMarketDb", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDbQueryTools", Set.of(),
-                    ExecutionMode.INLINE)),
+                    ExecutionMode.INLINE, "行情库只读查表")),
             readOnly(new ToolDeclaration("resolveFinanceMethods", Domain.FINANCE, CapabilityGate.NONE,
                     Compression.EXEMPT, "返回方法建议卡/结构化清单，体量小；现状未纳入压缩白名单",
-                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_FINANCE, "FinanceMethodTools")),
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_FINANCE, "FinanceMethodTools", "金融方法匹配")),
             readOnly(new ToolDeclaration("loadToolGuide", Domain.DOCS, CapabilityGate.NONE,
                     Compression.EXEMPT, "指南正文按需加载；现状未纳入压缩白名单（D05 登记，资格评估留后续）",
-                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "LoadToolGuideTool")),
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "LoadToolGuideTool", "加载工具指南")),
             readOnly(new ToolDeclaration("rereadToolResult", Domain.COMPACTION, CapabilityGate.NONE,
                     Compression.EXEMPT, "压缩机制的原始结果回读端，自身输出不应再被压缩（语义豁免）",
-                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "RereadToolHandler")),
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "RereadToolHandler", "重读工具结果")),
             readOnly(new ToolDeclaration("listMyData", Domain.DATASET, CapabilityGate.NONE,
                     Compression.EXEMPT, "run 级数据集/清单注册查询，响应体量小；现状未纳入压缩白名单",
-                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "ListMyDataTool")),
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "ListMyDataTool", "查看我的数据")),
                     // 本次改造改为内联：工具侧先按当前用户与名称查平台对象，命中就返回已有卡片，
                     // 未命中才登记；登记接口本身不幂等，这个先查步骤负责吸收分段重跑与重复调用。
                     // 重试分级保持 UNSAFE：登记接口本身不幂等。
                     new ToolDeclaration("promoteDatasetToPlatform", Domain.DATASET, CapabilityGate.NONE,
                             Compression.EXEMPT, "登记成功应答很小；登记失败的报文要原样留给模型，不进压缩（与 listMyData 同档）",
                             CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool",
-                            Set.of(), ExecutionMode.INLINE),
+                            Set.of(), ExecutionMode.INLINE, "数据集转存平台"),
             // 子运行内联改造：子运行在父节点的模型回合事务里直接创建，当场返回 ACCEPTED，不再挂等待成员，
             // 所以登记为内联工具。等待子运行仍然要等外部结果，保持异步作业。
             // spawnSubAgent 重试分级保持 UNSAFE：重复调用可能重复消耗资源。
             new ToolDeclaration("spawnSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "PersistentSubAgentToolBridge",
-                    Set.of(), ExecutionMode.INLINE),
+                    Set.of(), ExecutionMode.INLINE, "派发子任务"),
             readOnly(new ToolDeclaration("waitForSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "PersistentSubAgentToolBridge",
-                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT))
+                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT, "等待子任务"))
     );
 
     private static final Map<String, ToolDeclaration> BY_NAME;
+
+    /** 工具名到中文短名的只读索引；未配置中文短名的扩展工具不进入本表。 */
+    private static final Map<String, String> DISPLAY_NAMES;
 
     /**
      * 仅测试线程可见的追加声明。生产底稿 {@link #DECLARATIONS} 仍是不可变 List，
@@ -411,6 +485,13 @@ public final class AgentToolRegistry {
             }
         }
         BY_NAME = Collections.unmodifiableMap(byName);
+        Map<String, String> displayNames = new LinkedHashMap<>();
+        for (ToolDeclaration declaration : DECLARATIONS) {
+            if (declaration.displayName() != null) {
+                displayNames.put(declaration.name(), declaration.displayName());
+            }
+        }
+        DISPLAY_NAMES = Collections.unmodifiableMap(displayNames);
         ToolCreditRuleLookup.bind(name -> find(name)
                 .map(declaration -> declaration.creditRule().name())
                 .orElse(ToolCreditRuleLookup.DEFAULT));
@@ -513,6 +594,19 @@ public final class AgentToolRegistry {
     public static ToolDeclaration require(String name) {
         return find(name).orElseThrow(() ->
                 new IllegalArgumentException("tool not declared in AgentToolRegistry: " + name));
+    }
+
+    /** 按工具名取中文短名；未登记、参数为空或扩展工具未配置时返回 null。 */
+    public static String displayName(String toolName) {
+        if (toolName == null || toolName.isBlank()) {
+            return null;
+        }
+        return DISPLAY_NAMES.get(toolName);
+    }
+
+    /** 按工具名取中文短名；未登记、参数为空或扩展工具未配置时返回 empty。 */
+    public static Optional<String> findDisplayName(String toolName) {
+        return Optional.ofNullable(displayName(toolName));
     }
 
     /** 指定压缩资格的工具名集合。 */

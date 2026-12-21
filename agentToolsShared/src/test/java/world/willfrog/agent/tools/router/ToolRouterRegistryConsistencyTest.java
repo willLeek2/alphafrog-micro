@@ -156,6 +156,7 @@ class ToolRouterRegistryConsistencyTest {
 
         SearchTools searchTools = spy(new SearchTools(new ObjectMapper()));
         doReturn(okJson("searchWeb")).when(searchTools).searchWebPrepared(any());
+        doReturn(okJson("getUsMarketNews")).when(searchTools).getUsMarketNews(any(), any(), any(), any(), any());
 
         PythonSandboxTools pythonSandboxTools = mock(PythonSandboxTools.class);
         when(pythonSandboxTools.executePython(anyString(), anyString(), anyString(), anyString(), any())).thenReturn(okJson("executePython"));
@@ -218,6 +219,7 @@ class ToolRouterRegistryConsistencyTest {
             case "queryDataset" -> Map.of("sql", "SELECT 1", "dataset_ids", "1", "product_tier", "INTERACTIVE");
             case "queryMarketDb" -> Map.of("sql", "SELECT 1", "product_tier", "INTERACTIVE");
             case "searchWeb" -> Map.of("query", "q");
+            case "getUsMarketNews" -> Map.of("tickers", "AAPL.US");
             case "getStockDaily", "getIndexDaily", "getOffExchangeAssetDaily",
                  "getEtfAdj", "getListedAssetShareSize" -> Map.of("tsCode", "000001.SZ", "startDateStr", "20240101", "endDateStr", "20240105");
             case "getExchangeAssetDaily" -> Map.of("tsCode", "000001.SZ", "assetType", "stock", "startDateStr", "20240101", "endDateStr", "20240105", "priceMode", "raw_ohlc");

@@ -10,6 +10,7 @@ import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
+import world.willfrog.agentlangchain.workspace.archive.WorkspaceArchiveOrchestrator;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.OffsetDateTime;
@@ -214,6 +215,52 @@ class PythonWorkspaceRetentionCoordinatorTest {
                 .thenReturn(List.of(workspace(hoursAgo(30))));
         coordinator.scan();
         verify(runs, never()).markWorkspaceCleanupStarted(anyString());
+    }
+
+    @Test
+    void expiredArchiveScanUsesOpaqueNextPageToken() {
+        WorkspaceArchiveOrchestrator archive = mock(WorkspaceArchiveOrchestrator.class);
+        ReflectionTestUtils.setField(coordinator, "archiveOrchestrator", archive);
+        PythonWorkspaceRetentionPort.ArchiveVersion first = new PythonWorkspaceRetentionPort.ArchiveVersion(
+                "11111111-1111-1111-1111-111111111111", "ws-1", "logical-1",
+                "alphafrog-sandbox-v1/a.tgz");
+        PythonWorkspaceRetentionPort.ArchiveVersion second = new PythonWorkspaceRetentionPort.ArchiveVersion(
+                "22222222-2222-2222-2222-222222222222", "ws-2", "logical-2",
+                "alphafrog-sandbox-v1/b.tgz");
+        String token = "opaque-cursor";
+        when(ownership.currentLaneTag()).thenReturn("lane-iso");
+        when(sandbox.listExpiredArchives(eq(""), eq(100))).thenAnswer(call -> {
+            assertThat(LaneScopeGateway.currentLaneTag()).isEqualTo("lane-iso");
+            return new PythonWorkspaceRetentionPort.ExpiredArchivePage(List.of(first), token);
+        });
+        when(sandbox.listExpiredArchives(eq(token), eq(100)))
+                .thenReturn(new PythonWorkspaceRetentionPort.ExpiredArchivePage(List.of(second), ""));
+
+        coordinator.scan();
+
+        verify(archive).pruneExpiredArchive("ws-1", first.versionId(), first.objectKey());
+        verify(archive).pruneExpiredArchive("ws-2", second.versionId(), second.objectKey());
+        verify(sandbox).listExpiredArchives(eq(token), eq(100));
+        verify(sandbox, never()).listExpiredArchives(eq(first.versionId()), anyInt());
+        assertThat(LaneScopeGateway.currentLaneTag()).isNull();
+    }
+
+    @Test
+    void expiredArchiveScanUsesProcessLaneWhenNoPersistedRuns() {
+        WorkspaceArchiveOrchestrator archive = mock(WorkspaceArchiveOrchestrator.class);
+        ReflectionTestUtils.setField(coordinator, "archiveOrchestrator", archive);
+        when(runs.listWorkspaceRetentionLanes("beta-test")).thenReturn(List.of());
+        when(ownership.currentLaneTag()).thenReturn("lane-iso");
+        when(sandbox.listExpiredArchives(eq(""), eq(100))).thenAnswer(call -> {
+            assertThat(LaneScopeGateway.currentLaneTag()).isEqualTo("lane-iso");
+            return new PythonWorkspaceRetentionPort.ExpiredArchivePage(List.of(), "");
+        });
+
+        coordinator.scan();
+
+        verify(sandbox).listExpiredArchives("", 100);
+        verify(archive, never()).pruneExpiredArchive(any(), any(), any());
+        assertThat(LaneScopeGateway.currentLaneTag()).isNull();
     }
 
     @Test

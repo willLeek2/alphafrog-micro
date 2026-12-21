@@ -2,6 +2,7 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.alphafrogmicro.frontend.model.agent.TimelineResponse;
 
 import java.util.ArrayList;
@@ -24,13 +25,19 @@ class AgentTimelineMergeServiceTest {
         List<TimelineResponse.TimelineItem> items = new ArrayList<>();
 
         new AgentTimelineMergeService(new ObjectMapper())
-                .mergeTraceItems(observability, items, null, null, 10);
+                .mergeTraceItems(observability, items, null, null, 10, ObservabilityTier.BASIC);
 
-        assertTrue(items.toString().contains(AgentExternalObservabilityMapper.REDACTION_TEXT));
         assertFalse(items.toString().contains("private-model-secret"));
         assertFalse(items.toString().contains("private-key"));
         assertFalse(items.toString().contains("raw prompt"));
         assertFalse(items.toString().contains("raw answer"));
+
+        List<TimelineResponse.TimelineItem> adminItems = new ArrayList<>();
+        new AgentTimelineMergeService(new ObjectMapper())
+                .mergeTraceItems(observability, adminItems, null, null, 10, ObservabilityTier.ADMIN);
+        assertTrue(adminItems.toString().contains(AgentExternalObservabilityMapper.REDACTION_TEXT));
+        assertFalse(adminItems.toString().contains("private-model-secret"));
+        assertFalse(adminItems.toString().contains("private-key"));
     }
 
     @Test

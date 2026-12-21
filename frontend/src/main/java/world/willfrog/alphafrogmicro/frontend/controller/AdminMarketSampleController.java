@@ -11,6 +11,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestClientException;
+import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
+import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.debug.DomesticMarketSampleClient;
 
@@ -92,9 +94,11 @@ public class AdminMarketSampleController {
     }
 
     private ResponseEntity<?> adminCall(Authentication authentication, Supplier<?> action) {
-        if (!adminUserAccessService.isActiveAdmin(authentication)) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(Map.of("error", "Forbidden"));
+        try {
+            adminUserAccessService.requireConsoleRead(
+                    authentication, RoleCapabilityDefaults.SECTION_OPS_OVERVIEW);
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         try {
             return ResponseEntity.ok(action.get());

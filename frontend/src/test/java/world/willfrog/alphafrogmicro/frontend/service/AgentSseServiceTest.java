@@ -374,6 +374,48 @@ class AgentSseServiceTest {
         assertTrue(mapField(service, "sessionsByRunId").isEmpty());
     }
 
+    @Test
+    void initialization_shouldDropEphemeralFramesAndKeepDurableWithoutOverflow() throws Exception {
+        RecordingEmitter emitter = new RecordingEmitter();
+        Object session = createAndRegisterSession(service, "run-mid-answer", emitter);
+        for (int i = 0; i < AgentSseService.LIVE_REPLAY_BUFFER_LIMIT + 50; i++) {
+            publishRedis(service, "run-mid-answer", 0, false, "ANSWER_DELTA");
+        }
+        publishRedis(service, "run-mid-answer", 0, false, "TOOL_CALL_SUMMARY_UPDATED");
+        publishRedis(service, "run-mid-answer", 5, true, "TOOL_CALL_FINISHED");
+        assertFalse(emitter.completed);
+        assertTrue(emitter.wireFor("error").isEmpty());
+
+        assertTrue((Boolean) ReflectionTestUtils.invokeMethod(session, "finishInitialization", 0));
+        List<String> events = emitter.wireFor("agent.event");
+        assertEquals(1, events.size());
+        assertEquals(5, parseData(events.get(0)).get("seq"));
+
+        publishRedis(service, "run-mid-answer", 0, false, "ANSWER_DELTA");
+        assertEquals(2, emitter.wireFor("agent.event").size());
+        assertTrue(emitter.wireFor("error").isEmpty());
+    }
+
+    @Test
+    void statusAndSnapshot_exposePlanningMode() throws Exception {
+        AgentSseService svc = new AgentSseService(
+                mock(StringRedisTemplate.class), mock(RedisMessageListenerContainer.class), OBJECT_MAPPER);
+        try {
+            AgentDubboService dubbo = mock(AgentDubboService.class);
+            ReflectionTestUtils.setField(svc, "agentDubboService", dubbo);
+            AgentRunStatusMessage status = AgentRunStatusMessage.newBuilder().setId("run-plan-mode")
+                    .setStatus("EXECUTING").setPlanningMode("planned").build();
+            when(dubbo.getStatus(any())).thenReturn(status);
+            when(dubbo.listEvents(any())).thenReturn(page(false, 0));
+            RecordingEmitter emitter = new RecordingEmitter();
+            svc.connect("run-plan-mode", "user-1", false, 0, emitter);
+            assertEquals("planned", parseData(emitter.wireFor("snapshot").get(0)).get("planningMode"));
+            assertEquals("planned", parseData(emitter.wireFor("run.status").get(0)).get("planningMode"));
+        } finally {
+            svc.shutdown();
+        }
+    }
+
     private Map<String, Object> connectAndSnapshot(boolean admin, String planJson) {
         AgentSseService svc = new AgentSseService(
                 mock(StringRedisTemplate.class), mock(RedisMessageListenerContainer.class), OBJECT_MAPPER);

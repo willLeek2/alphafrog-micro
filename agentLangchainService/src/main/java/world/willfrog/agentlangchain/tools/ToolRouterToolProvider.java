@@ -10,8 +10,11 @@ import dev.langchain4j.service.tool.ToolProviderResult;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentPromptService;
+import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
@@ -94,6 +97,8 @@ public class ToolRouterToolProvider implements ToolProvider {
     private final ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge;
     private final AgentPromptService promptService;
     private final ToolExecutorPromptPreparation promptPreparation;
+    private final AgentRunMapper agentRunMapper;
+    private final RootTreeCallBudget rootTreeCallBudget;
 
     /** 兼容装配缺少正文准备组件，托管执行入口会停止发送。 */
     public ToolRouterToolProvider(ToolRouter toolRouter, MarketDataTools marketDataTools, RagTools ragTools,
@@ -107,7 +112,8 @@ public class ToolRouterToolProvider implements ToolProvider {
                                   AgentPromptService promptService) {
         this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper,
-                agentEventService, toolThrottle, pythonSandboxDispatchStore, subAgentBridge, promptService, null);
+                agentEventService, toolThrottle, pythonSandboxDispatchStore, subAgentBridge, promptService, null,
+                null, null);
     }
 
     /** 保留旧调度器现有的独立构造调用点；生产构造由配置类传入持久子代理桥接。 */
@@ -154,6 +160,14 @@ public class ToolRouterToolProvider implements ToolProvider {
                 true,
                 true
         );
+        boolean smartRetrievalEnabled = resolveSmartRetrievalEnabled(request.invocationParameters());
+        List<String> retrievalSources = resolveSources(
+                request.invocationParameters(),
+                LangchainToolInvocationKeys.RETRIEVAL_SOURCES,
+                AgentContext.getRetrievalSources()
+        );
+        // 智能检索开启但没有可用知识库来源时，知识库工具同样不暴露给模型。
+        boolean retrievalToolsEnabled = smartRetrievalEnabled && !retrievalSources.isEmpty();
 
         List<ToolSpecification> specifications = ToolCatalogBuilder.buildSpecifications(
                 marketDataTools,
@@ -167,7 +181,8 @@ public class ToolRouterToolProvider implements ToolProvider {
                 loadToolGuideTool,
                 rereadToolHandler,
                 webSearchEnabled,
-                codeInterpreterEnabled
+                codeInterpreterEnabled,
+                retrievalToolsEnabled
         );
         boolean subAgentEnabled = promptService != null && promptService.subAgentEnabled();
         PersistentSubAgentToolBridge bridge = !subAgentEnabled || subAgentBridge == null
@@ -183,9 +198,12 @@ public class ToolRouterToolProvider implements ToolProvider {
                     .collect(Collectors.toCollection(java.util.ArrayList::new));
         }
         specifications = new java.util.ArrayList<>(MarketQueryVisibility.apply(specifications));
+        String extJson = currentRunExt(runId);
+        specifications = new java.util.ArrayList<>(AllowedToolsVisibility.apply(specifications, extJson, objectMapper));
 
         ToolExecutor executor = new ToolRouterToolExecutor(
-                toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore, promptPreparation);
+                toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore,
+                promptPreparation, rootTreeCallBudget);
         Map<ToolSpecification, ToolExecutor> tools = new LinkedHashMap<>();
         for (ToolSpecification specification : specifications) {
             tools.put(specification, executor);
@@ -214,6 +232,14 @@ public class ToolRouterToolProvider implements ToolProvider {
      * 生产环境有 runId 时回退到 AgentContext 的开关值，参数未透传时也能跟随运行
      * 上下文获取当前值。</p>
      */
+    private String currentRunExt(String runId) {
+        if (agentRunMapper == null || runId == null || runId.isBlank()) {
+            return null;
+        }
+        AgentRun run = agentRunMapper.findById(runId);
+        return run == null ? null : run.getExt();
+    }
+
     private static boolean resolveBoolean(InvocationParameters parameters,
                                             String key,
                                             boolean contextFallback,
@@ -226,5 +252,42 @@ public class ToolRouterToolProvider implements ToolProvider {
             return contextFallback;
         }
         return defaultValue;
+    }
+
+    /** 智能检索开关优先级：InvocationParameters > AgentContext > 默认关闭。 */
+    private static boolean resolveSmartRetrievalEnabled(InvocationParameters parameters) {
+        if (parameters != null && parameters.containsKey(LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED)) {
+            Boolean value = parameters.get(LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED);
+            if (value != null) {
+                return value;
+            }
+        }
+        return AgentContext.isSmartRetrievalEnabled();
+    }
+
+    /** 解析来源清单，优先级与开关一致：InvocationParameters > AgentContext > 默认空清单。 */
+    private static List<String> resolveSources(InvocationParameters parameters,
+                                               String key,
+                                               List<String> contextFallback) {
+        if (parameters != null && parameters.containsKey(key)) {
+            Object raw = parameters.get(key);
+            if (raw != null) {
+                if (raw instanceof java.util.Collection<?> collection) {
+                    java.util.List<String> result = new java.util.ArrayList<>();
+                    for (Object item : collection) {
+                        if (item == null) {
+                            continue;
+                        }
+                        String value = String.valueOf(item).trim();
+                        if (!value.isEmpty()) {
+                            result.add(value);
+                        }
+                    }
+                    return result;
+                }
+                return List.of();
+            }
+        }
+        return contextFallback == null ? List.of() : contextFallback;
     }
 }

@@ -4,18 +4,22 @@ import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
 class AgentRunFamilyDeletionServiceTest {
     private final AgentRunMapper runs = mock(AgentRunMapper.class);
     private final ChildRunIntentStore intents = mock(ChildRunIntentStore.class);
-    private final AgentRunFamilyDeletionService service = new AgentRunFamilyDeletionService(runs, intents);
+    private final WorkspaceArchiveJobMapper archiveJobs = mock(WorkspaceArchiveJobMapper.class);
+    private final AgentRunFamilyDeletionService service =
+            new AgentRunFamilyDeletionService(runs, intents, archiveJobs);
 
     @Test
     void activeChildKeepsRootAndHistoryIntact() {
@@ -23,7 +27,9 @@ class AgentRunFamilyDeletionServiceTest {
                 .thenReturn(run("root", "user", AgentRunStatus.COMPLETED));
         when(intents.hasUnsettledDescendants("root")).thenReturn(true);
 
-        assertThrows(IllegalStateException.class, () -> service.beginDeletion("root", "user"));
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> service.snapshotDeletableFamily("root", "user"));
+        assertTrue(error.getMessage().startsWith("run_delete_unsettled:"));
 
         verify(runs, never()).deleteByIdAndUser(anyString(), anyString());
         verify(runs, never()).deleteChildIntentsByRoot(anyString());
@@ -38,7 +44,7 @@ class AgentRunFamilyDeletionServiceTest {
             when(runs.findByIdAndUserForUpdate("root", "user"))
                     .thenReturn(run("root", "user", status));
 
-            assertThrows(IllegalStateException.class, () -> service.beginDeletion("root", "user"));
+            assertThrows(IllegalStateException.class, () -> service.snapshotDeletableFamily("root", "user"));
             verify(runs, never()).markDeletionStarted(anyString(), anyString());
         }
     }
@@ -53,24 +59,29 @@ class AgentRunFamilyDeletionServiceTest {
         when(runs.markDeletionStarted(anyString(), eq("user"))).thenReturn(1);
         when(runs.isDeletionStarted(anyString())).thenReturn(true);
         when(runs.deleteMarkedByIdAndUser(anyString(), eq("user"))).thenReturn(1);
+        when(archiveJobs.hasSucceeded(anyString())).thenReturn(true);
 
-        AgentRunFamilyDeletionService.DeletionPlan plan = service.beginDeletion("root", "user");
+        List<AgentRun> family = service.snapshotDeletableFamily("root", "user");
+        var plan = service.classify(family, ignored -> true);
         assertEquals(List.of("child-a", "child-b", "root"), plan.runIds());
+        assertEquals(plan.runIds(), plan.physicalRunIds());
         assertEquals(plan.runIds(), plan.workspaceRunIds());
+        assertTrue(plan.hideRunIds().isEmpty());
+        service.beginPhysicalDeletion("root", "user", plan.physicalRunIds());
         verify(runs, never()).deleteMarkedByIdAndUser(anyString(), anyString());
-        assertEquals(plan.runIds(), service.finishDeletionAfterResourcesConfirmed(
-                "root", "user", plan.runIds()));
+        assertEquals(plan.physicalRunIds(), service.finishDeletionAfterResourcesConfirmed(
+                "root", "user", plan.physicalRunIds()));
 
         var order = inOrder(runs);
         order.verify(runs).markDeletionStarted("child-a", "user");
         order.verify(runs).markDeletionStarted("child-b", "user");
         order.verify(runs).markDeletionStarted("root", "user");
-        // 下一层意图有非延迟的 parent_run_id 外键；必须先移除整树关系。
         order.verify(runs).deleteChildIntentsByRoot("root");
         order.verify(runs).deleteMarkedByIdAndUser("child-a", "user");
         order.verify(runs).deleteMarkedByIdAndUser("child-b", "user");
         order.verify(runs).deleteEmptyTreeCapacityByRoot("root");
         order.verify(runs).deleteMarkedByIdAndUser("root", "user");
+        verify(runs, never()).hideUnarchived(anyString(), anyString(), anyString());
     }
 
     @Test
@@ -80,7 +91,7 @@ class AgentRunFamilyDeletionServiceTest {
         when(runs.listChildRunsByRootForUpdate("root"))
                 .thenReturn(List.of(run("child", "user", AgentRunStatus.EXECUTING)));
 
-        assertThrows(IllegalStateException.class, () -> service.beginDeletion("root", "user"));
+        assertThrows(IllegalStateException.class, () -> service.snapshotDeletableFamily("root", "user"));
         verify(runs, never()).deleteByIdAndUser(anyString(), anyString());
     }
 
@@ -118,9 +129,12 @@ class AgentRunFamilyDeletionServiceTest {
         when(runs.listChildRunsByRootForUpdate("root")).thenReturn(List.of(child));
         when(runs.markDeletionStarted(anyString(), eq("user"))).thenReturn(1);
 
-        var plan = service.beginDeletion("root", "user");
+        List<AgentRun> family = service.snapshotDeletableFamily("root", "user");
+        var plan = service.classify(family, ignored -> true);
+        service.beginPhysicalDeletion("root", "user", plan.physicalRunIds());
 
         assertEquals(List.of("child", "root"), plan.runIds());
+        assertEquals(List.of("child", "root"), plan.physicalRunIds());
         assertEquals(List.of(), plan.workspaceRunIds());
         verify(runs).markDeletionStarted("child", "user");
         verify(runs).markDeletionStarted("root", "user");
@@ -140,12 +154,56 @@ class AgentRunFamilyDeletionServiceTest {
         when(runs.findByIdAndUserForUpdate("root", "user")).thenReturn(root);
         when(runs.listChildRunsByRootForUpdate("root"))
                 .thenReturn(List.of(disabled, enabled, missing, malformed));
-        when(runs.markDeletionStarted(anyString(), eq("user"))).thenReturn(1);
+        when(archiveJobs.hasSucceeded(anyString())).thenReturn(true);
 
-        var plan = service.beginDeletion("root", "user");
+        List<AgentRun> family = service.snapshotDeletableFamily("root", "user");
+        var plan = service.classify(family, ignored -> true);
 
         assertEquals(List.of("disabled", "enabled", "missing", "malformed", "root"), plan.runIds());
         assertEquals(List.of("enabled", "missing", "malformed", "root"), plan.workspaceRunIds());
+        assertEquals(plan.runIds(), plan.physicalRunIds());
+    }
+
+    @Test
+    void unarchivedLocalWorkspaceIsHiddenWithoutDeletionStarted() {
+        when(runs.findByIdAndUserForUpdate("root", "user"))
+                .thenReturn(run("root", "user", AgentRunStatus.COMPLETED));
+        when(runs.listChildRunsByRootForUpdate("root")).thenReturn(List.of());
+        when(archiveJobs.hasSucceeded("root")).thenReturn(false);
+        when(runs.hideUnarchived("root", "user", "workspace-not-archived")).thenReturn(1);
+
+        List<AgentRun> family = service.snapshotDeletableFamily("root", "user");
+        var plan = service.classify(family, ignored -> true);
+        assertEquals(List.of("root"), plan.hideRunIds());
+        assertTrue(plan.physicalRunIds().isEmpty());
+        service.hideUnarchivedRuns("user", plan.hideRunIds());
+
+        verify(archiveJobs).markAbandonedIfUnfinished("root", "deletion-requested");
+        verify(runs).hideUnarchived("root", "user", "workspace-not-archived");
+        verify(runs, never()).markDeletionStarted("root", "user");
+        verify(runs, never()).deleteMarkedByIdAndUser("root", "user");
+    }
+
+    @Test
+    void plaintextRunWithoutLocalWorkspaceIsPhysicallyDeleted() {
+        when(runs.findByIdAndUserForUpdate("root", "user"))
+                .thenReturn(run("root", "user", AgentRunStatus.COMPLETED));
+        when(runs.listChildRunsByRootForUpdate("root")).thenReturn(List.of());
+        when(archiveJobs.hasSucceeded("root")).thenReturn(false);
+        when(runs.markDeletionStarted("root", "user")).thenReturn(1);
+        when(runs.isDeletionStarted("root")).thenReturn(true);
+        when(runs.deleteMarkedByIdAndUser("root", "user")).thenReturn(1);
+
+        List<AgentRun> family = service.snapshotDeletableFamily("root", "user");
+        var plan = service.classify(family, ignored -> false);
+        assertEquals(List.of("root"), plan.physicalRunIds());
+        assertTrue(plan.hideRunIds().isEmpty());
+        service.beginPhysicalDeletion("root", "user", plan.physicalRunIds());
+        service.finishDeletionAfterResourcesConfirmed("root", "user", plan.physicalRunIds());
+
+        verify(runs).markDeletionStarted("root", "user");
+        verify(runs).deleteMarkedByIdAndUser("root", "user");
+        verify(runs, never()).hideUnarchived(anyString(), anyString(), anyString());
     }
 
     private static AgentRun run(String id, String userId, AgentRunStatus status) {

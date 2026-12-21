@@ -98,22 +98,7 @@
 
         <dependency>
             <groupId>world.willfrog</groupId>
-            <artifactId>domesticStockService</artifactId>
-            <version>1.0-SNAPSHOT</version>
-        </dependency>
-        <dependency>
-            <groupId>world.willfrog</groupId>
-            <artifactId>domesticFundService</artifactId>
-            <version>1.0-SNAPSHOT</version>
-        </dependency>
-        <dependency>
-            <groupId>world.willfrog</groupId>
-            <artifactId>domesticListedAssetService</artifactId>
-            <version>1.0-SNAPSHOT</version>
-        </dependency>
-        <dependency>
-            <groupId>world.willfrog</groupId>
-            <artifactId>domesticIndexService</artifactId>
+            <artifactId>market-persistence</artifactId>
             <version>1.0-SNAPSHOT</version>
         </dependency>
 
@@ -139,6 +124,23 @@
             <groupId>world.willfrog</groupId>
             <artifactId>ragFetchApi</artifactId>
             <version>1.0-SNAPSHOT</version>
+        </dependency>
+
+        <dependency>
+            <groupId>world.willfrog</groupId>
+            <artifactId>on-exchange-asset-api</artifactId>
+            <version>1.0-SNAPSHOT</version>
+        </dependency>
+        <dependency>
+            <groupId>world.willfrog</groupId>
+            <artifactId>off-exchange-asset-api</artifactId>
+            <version>1.0-SNAPSHOT</version>
+        </dependency>
+        <dependency>
+            <groupId>com.squareup.okhttp3</groupId>
+            <artifactId>mockwebserver</artifactId>
+            <version>4.12.0</version>
+            <scope>test</scope>
         </dependency>
 
 

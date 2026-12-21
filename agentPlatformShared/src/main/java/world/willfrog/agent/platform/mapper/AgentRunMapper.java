@@ -44,6 +44,9 @@ public interface AgentRunMapper {
     /** 终态且所有异步责任已结清的 Run 才能进入自动清理；数据库条件负责并发复核。 */
     int markWorkspaceCleanupStarted(@Param("id") String id);
 
+    /** 归档上传前确认等待组已空、沙箱异步任务未运行或停机已确认。 */
+    boolean isWorkspaceRetentionSettled(@Param("id") String id);
+
     /** 沙箱报告活跃时间变化后，只撤销尚未完成的自动清理标记。 */
     int clearWorkspaceCleanupStarted(@Param("id") String id);
 
@@ -60,6 +63,15 @@ public interface AgentRunMapper {
 
     /** 最终物理删除只允许已封住的 Run。 */
     int deleteMarkedByIdAndUser(@Param("id") String id, @Param("userId") String userId);
+
+    /**
+     * 未成功归档时软隐藏，保留未清理本地工作区原因。
+     * 同时清空幂等键与请求摘要，并把原幂等键写入 ext.hidden_idempotency_key，
+     * 以便同一幂等键再次创建时插入新行。
+     */
+    int hideUnarchived(@Param("id") String id,
+                       @Param("userId") String userId,
+                       @Param("reason") String reason);
 
     /** 所有子 Run 删除后，移除父子关系；待投递记录由外键级联删除。 */
     int deleteChildIntentsByRoot(@Param("rootRunId") String rootRunId);

@@ -7,10 +7,19 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.beans.factory.ObjectProvider;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
+
+import java.util.List;
+import java.util.Map;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentCreditService;
+import world.willfrog.agent.platform.service.AgentModelCatalogService;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agentlangchain.extension.AdmissionDecision;
 import world.willfrog.agentlangchain.extension.RunAdmissionExtension;
@@ -56,16 +65,24 @@ class AgentLangchainRunServiceTest {
     /** 创建前的受理入口用替身：默认构建里没有验收实现，这里按「请求原样放行、不带任何控制记录」回答。 */
     @Mock
     private RunAdmissionExtension runAdmissionExtension;
+    @Mock
+    private AgentModelCatalogService modelCatalogService;
 
     private AgentLangchainRunService runService;
+    private UserCapabilityResolver userCapabilityResolver;
 
     @BeforeEach
     void setUp() {
+        userCapabilityResolver = mock(UserCapabilityResolver.class);
+        UserCapabilities defaultCaps = defaultCapabilities();
+        lenient().when(userCapabilityResolver.resolve(nullable(User.class))).thenReturn(defaultCaps);
+        lenient().when(userCapabilityResolver.isTestCaptureUser(any(), nullable(String.class))).thenReturn(false);
         runService = new AgentLangchainRunService(eventServiceProvider, pipelineProvider, runMapper,
                 creditService, userDao,
                 world.willfrog.agentlangchain.gateway.GatewayTestFixtures.
                         withIdentity(runMapper, "stable", GENERATION),
-                schedulerVersionPolicy, dualPoolRunAdmissionRegistry, runAdmissionExtension);
+                schedulerVersionPolicy, dualPoolRunAdmissionRegistry, runAdmissionExtension,
+                userCapabilityResolver, modelCatalogService, new ObjectMapper());
         lenient().when(runAdmissionExtension.admitRequestContext(any(), any(), any())).thenAnswer(invocation ->
                 AdmissionDecision.admittedWithoutFixture(invocation.getArgument(0),
                         invocation.getArgument(1), invocation.getArgument(2)));
@@ -94,7 +111,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
         CreateAgentRunRequest request = CreateAgentRunRequest.newBuilder()
                 .setUserId("u1")
@@ -110,7 +127,7 @@ class AgentLangchainRunServiceTest {
         assertEquals("run123", message.getId());
         verify(eventService).createRun(eq("u1"), eq("analyze stocks"), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), eq("stable"), eq(GENERATION), eq("lane-a"),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V2), eq(true), anyBoolean());
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), eq(true), anyBoolean(), any(), any(), any());
         verify(pipeline).launchAsync(run);
     }
 
@@ -126,7 +143,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean())).thenReturn(
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
 
         runService.createRun(CreateAgentRunRequest.newBuilder()
@@ -154,7 +171,7 @@ class AgentLangchainRunServiceTest {
         assertThrows(LangchainRunRejectedException.class, () -> runService.createRun(request));
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
         verify(pipeline, never()).launchAsync(any());
     }
 
@@ -181,7 +198,7 @@ class AgentLangchainRunServiceTest {
                 eq("stable"), eq(GENERATION));
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
         verify(pipeline, never()).launchAsync(any());
     }
 
@@ -206,7 +223,7 @@ class AgentLangchainRunServiceTest {
         existing.setUserId("u1");
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(existing, false));
 
         var message = runService.createRun(CreateAgentRunRequest.newBuilder()
@@ -227,7 +244,7 @@ class AgentLangchainRunServiceTest {
         run.setUserId("u1");
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
         CreateAgentRunRequest request = CreateAgentRunRequest.newBuilder()
                 .setUserId("u1")
@@ -239,7 +256,7 @@ class AgentLangchainRunServiceTest {
         runService.createRun(request);
         verify(eventService).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), eq("stable"), eq(GENERATION), isNull(),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean());
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any(), any(), any());
         // 受理入口核对用的也是本进程的部署标识与代际，不是请求里自报的那一对；请求没带上下文时传过去的就是空字符串。
         verify(runAdmissionExtension).admitRequestContext(eq(""), eq("stable"), eq(GENERATION));
     }
@@ -267,7 +284,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean())).thenReturn(
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
         org.mybatis.spring.MyBatisSystemException failure =
                 new org.mybatis.spring.MyBatisSystemException(
@@ -285,5 +302,278 @@ class AgentLangchainRunServiceTest {
         order.verify(eventService).closeUnacceptedCreate(eq("run-v2"), eq("u1"), argThat(reason ->
                 String.valueOf(reason).contains("argument type mismatch")));
         verify(pipeline, never()).launchAsync(any());
+    }
+
+    @Test
+    void endpointNameWithoutPermissionThrowsAgentPermissionDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("custom")
+                        .setEndpointName("openrouter")
+                        .setModelName("deepseek/deepseek-v4.1-flash-1017")
+                        .build()));
+        assertTrue(thrown.deniedFields().contains("endpointName"));
+        assertTrue(thrown.deniedFields().contains("modelName"));
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void catalogModelForOrdinaryRoleIsConfirmedAndPassedToRun() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        when(modelCatalogService.listModels()).thenReturn(List.of(
+                catalogItem("gpt-5", "openrouter", "gpt-5@openrouter", "standard"),
+                catalogItem("o3", "openrouter", "o3@openrouter", "advanced")
+        ));
+        AgentRun run = new AgentRun();
+        run.setId("run-catalog");
+        run.setUserId("u1");
+        run.setStatus(AgentRunStatus.RECEIVED);
+        when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
+                new AgentRunEventService.RunCreation(run, true));
+        String contextJson = "{\"config\":{\"model\":\" gpt-5@openrouter \"}}";
+
+        runService.createRun(CreateAgentRunRequest.newBuilder()
+                .setUserId("u1")
+                .setMessage("catalog model")
+                .setContextJson(contextJson)
+                .setModelName("gpt-5")
+                .setEndpointName("openrouter")
+                .build());
+
+        verify(eventService).createRun(eq("u1"), eq("catalog model"), eq(contextJson), any(),
+                eq("gpt-5"), eq("openrouter"), anyBoolean(), any(), anyInt(), anyBoolean(), any(),
+                anyString(), anyString(), any(), anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void catalogModelWithoutAtMatchesByIdAndUsesCatalogEndpoint() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        when(modelCatalogService.listModels()).thenReturn(List.of(
+                catalogItem("gpt-5", "openrouter", "gpt-5@openrouter", "standard")
+        ));
+        AgentRun run = new AgentRun();
+        run.setId("run-catalog-id");
+        run.setUserId("u1");
+        run.setStatus(AgentRunStatus.RECEIVED);
+        when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
+                new AgentRunEventService.RunCreation(run, true));
+
+        runService.createRun(CreateAgentRunRequest.newBuilder()
+                .setUserId("u1")
+                .setMessage("catalog model by id")
+                .setContextJson("{\"config\":{\"model\":\"gpt-5\"}}")
+                .build());
+
+        verify(eventService).createRun(eq("u1"), eq("catalog model by id"), any(), any(),
+                eq("gpt-5"), eq("openrouter"), anyBoolean(), any(), anyInt(), anyBoolean(), any(),
+                anyString(), anyString(), any(), anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void catalogModelOutsideCatalogIsDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        when(modelCatalogService.listModels()).thenReturn(List.of(
+                catalogItem("gpt-5", "openrouter", "gpt-5@openrouter", "standard")
+        ));
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("unknown catalog model")
+                        .setContextJson("{\"config\":{\"model\":\"missing@openrouter\"}}")
+                        .setModelName("missing")
+                        .setEndpointName("openrouter")
+                        .build()));
+
+        assertEquals(List.of("config.model"), thrown.deniedFields());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void catalogModelAboveAllowedTierIsDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        when(modelCatalogService.listModels()).thenReturn(List.of(
+                catalogItem("gpt-5", "openrouter", "gpt-5@openrouter", "standard"),
+                catalogItem("o3", "openrouter", "o3@openrouter", "advanced")
+        ));
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("advanced catalog model")
+                        .setContextJson("{\"config\":{\"model\":\"o3@openrouter\"}}")
+                        .setModelName("o3")
+                        .setEndpointName("openrouter")
+                        .build()));
+
+        assertEquals(List.of("config.model"), thrown.deniedFields());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void catalogModelWithMismatchedRequestModelNameIsDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        when(modelCatalogService.listModels()).thenReturn(List.of(
+                catalogItem("gpt-5", "openrouter", "gpt-5@openrouter", "standard")
+        ));
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("mismatched model name")
+                        .setContextJson("{\"config\":{\"model\":\"gpt-5@openrouter\"}}")
+                        .setModelName("other-model")
+                        .setEndpointName("openrouter")
+                        .build()));
+
+        assertEquals(List.of("config.model"), thrown.deniedFields());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void catalogModelWithMismatchedEndpointNameIsDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        when(modelCatalogService.listModels()).thenReturn(List.of(
+                catalogItem("gpt-5", "openrouter", "gpt-5@openrouter", "standard")
+        ));
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("mismatched endpoint name")
+                        .setContextJson("{\"config\":{\"model\":\"gpt-5@openrouter\"}}")
+                        .setModelName("gpt-5")
+                        .setEndpointName("fireworks")
+                        .build()));
+
+        assertEquals(List.of("config.model"), thrown.deniedFields());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void catalogModelWithRequestProviderIsDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("catalog model with provider")
+                        .setContextJson("{\"config\":{\"model\":\"gpt-5@openrouter\"}}")
+                        .setModelName("gpt-5")
+                        .setEndpointName("openrouter")
+                        .setProvider("openrouter")
+                        .build()));
+
+        assertEquals(List.of("config.model"), thrown.deniedFields());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void catalogModelWithContextProviderIsDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("catalog model with context provider")
+                        .setContextJson("{\"provider\":\"openrouter\",\"config\":{\"model\":\"gpt-5@openrouter\"}}")
+                        .setModelName("gpt-5")
+                        .setEndpointName("openrouter")
+                        .build()));
+
+        assertEquals(List.of("config.model"), thrown.deniedFields());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void directProviderWithoutPermissionThrowsAgentPermissionDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("direct provider")
+                        .setProvider("openrouter")
+                        .build()));
+        assertTrue(thrown.deniedFields().contains("provider"));
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    private static AgentModelCatalogService.ModelCatalogItem catalogItem(
+            String id, String endpoint, String compositeId, String feature) {
+        return new AgentModelCatalogService.ModelCatalogItem(
+                id, id, endpoint, compositeId, 1.0D, List.of(feature), List.of("openrouter"));
+    }
+
+    @Test
+    void debugModeWithoutPermissionThrowsAgentPermissionDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("debug")
+                        .setDebugMode(true)
+                        .build()));
+        assertTrue(thrown.getMessage().contains(AgentPermissionDeniedException.ERROR_CODE));
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void createRunWritesCapabilitySnapshotAndDoesNotExposeTestCaptureFlag() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        when(pipelineProvider.getIfAvailable()).thenReturn(pipeline);
+        when(userCapabilityResolver.isTestCaptureUser(eq("u1"), nullable(String.class))).thenReturn(true);
+        AgentRun run = new AgentRun();
+        run.setId("run-capture");
+        run.setUserId("u1");
+        run.setStatus(AgentRunStatus.RECEIVED);
+        when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
+                new AgentRunEventService.RunCreation(run, true));
+
+        runService.createRun(CreateAgentRunRequest.newBuilder()
+                .setUserId("u1")
+                .setMessage("capture")
+                .setCaptureLlmRequests(true)
+                .build());
+
+        verify(eventService).createRun(eq("u1"), eq("capture"), any(), any(), any(), any(),
+                eq(false), any(), anyInt(), anyBoolean(), any(), any(), any(), any(),
+                anyString(), anyBoolean(), anyBoolean(), argThat(snapshot -> {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> data = (Map<String, Object>) snapshot;
+                    return Boolean.TRUE.equals(data.get("internal_capture_llm_requests"))
+                            && data.containsKey("allowed_tools")
+                            && !Boolean.TRUE.equals(data.get("capture_llm_requests"));
+                }), any(), any());
+    }
+
+    private static UserCapabilities defaultCapabilities() {
+        return new UserCapabilityResolver(new ObjectMapper(), null, true, "")
+                .resolve(new User());
     }
 }

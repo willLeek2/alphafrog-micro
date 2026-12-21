@@ -48,7 +48,7 @@ agent:
     budget:
       max-wall-clock-ms: ${AF_AGENT_RUN_BUDGET_MAX_WALL_CLOCK_MS:600000}
       max-llm-calls: ${AF_AGENT_RUN_BUDGET_MAX_LLM_CALLS:50}
-      max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:30}
+      max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:150}
       max-tokens: ${AF_AGENT_RUN_BUDGET_MAX_TOKENS:300000}
       max-http-attempts-per-logical-call: ${AF_AGENT_RUN_BUDGET_MAX_HTTP_ATTEMPTS_PER_LOGICAL_CALL:3}
   workflow-restart:
@@ -157,6 +157,10 @@ agent:
     default-tool-cost: ${AF_AGENT_CREDIT_DEFAULT_TOOL_COST:1}
     execute-python-cost: ${AF_AGENT_CREDIT_EXECUTE_PYTHON_COST:5}
   observability:
+    tool-summary:
+      llm-refiner:
+        # 默认关闭：V1.6 只使用规则摘要，不触发额外大模型调用。
+        enabled: ${AF_AGENT_OBS_TOOL_SUMMARY_LLM_REFINER_ENABLED:false}
     debug-file:
       enabled: ${AF_AGENT_OBS_DEBUG_FILE_ENABLED:false}
       path: ${AF_AGENT_OBS_DEBUG_FILE_PATH:/data/logs/agent-observability-debug.log}
@@ -203,7 +207,7 @@ agent:
       run-budget:
         max-wall-clock-ms: ${AF_AGENT_RUN_BUDGET_MAX_WALL_CLOCK_MS:600000}
         max-llm-calls: ${AF_AGENT_RUN_BUDGET_MAX_LLM_CALLS:50}
-        max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:30}
+        max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:150}
         max-tokens: ${AF_AGENT_RUN_BUDGET_MAX_TOKENS:300000}
         max-http-attempts-per-logical-call: ${AF_AGENT_RUN_BUDGET_MAX_HTTP_ATTEMPTS_PER_LOGICAL_CALL:3}
   tools:

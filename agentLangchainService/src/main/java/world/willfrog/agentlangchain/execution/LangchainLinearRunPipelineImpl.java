@@ -529,13 +529,15 @@ public class LangchainLinearRunPipelineImpl {
     private void emitExecutionStarted(AgentRun run) {
         // 此时还没完成 planning，所以 workflow 先标当前形态（pending_plan / frozen_plan_restart），PLAN_READY 再给出 linear/dag。
         boolean frozenRestart = "frozen_plan_restart".equals(formKind());
-        eventService.append(run.getId(), run.getUserId(), "EXECUTION_STARTED", Map.of(
-                "run_id", run.getId(),
-                "engine", "agentLangchainService",
-                "workflow", formKind(),
-                "service_restart", frozenRestart,
-                "restart_attempt", run.getRestartAttempt() == null ? 0 : run.getRestartAttempt()
-        ));
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("run_id", run.getId());
+        payload.put("engine", "agentLangchainService");
+        payload.put("workflow", formKind());
+        // 当前真实执行形态一律先拆解计划（冻结计划恢复同样属于有计划）；direct 执行路径待 frog 裁定后再启用。
+        payload.put("planning_mode", PlanningMode.PLANNED.wireValue());
+        payload.put("service_restart", frozenRestart);
+        payload.put("restart_attempt", run.getRestartAttempt() == null ? 0 : run.getRestartAttempt());
+        eventService.append(run.getId(), run.getUserId(), "EXECUTION_STARTED", payload);
     }
 
     /**
@@ -566,7 +568,10 @@ public class LangchainLinearRunPipelineImpl {
         AgentRunEventService.RunConfig runConfig = eventService.extractRunConfig(run.getExt());
         AgentContext.setWebSearchEnabled(runConfig.webSearchEnabled());
         AgentContext.setWebSearchConfig(runConfig.webSearchConfig());
-        AgentContext.setMarketQueryVisible(MarketDbRunAccess.isAdminSnapshot(run.getExt(), objectMapper));
+        AgentContext.setWebSearchSources(runConfig.webSearchSources());
+        AgentContext.setSmartRetrievalEnabled(runConfig.smartRetrievalEnabled());
+        AgentContext.setRetrievalSources(runConfig.retrievalSources());
+        AgentContext.setMarketQueryVisible(MarketDbRunAccess.allowedBySnapshot(run.getExt(), objectMapper));
         // 从 ext 反序列化 run 启动时冻结的 dataFreshness 快照
         setDataFreshnessFromExt(run.getExt());
         // 这里先解析”当前 run 允许暴露给模型的工具列表”，planning（规划）阶段会把这些工具能力写进 prompt，
@@ -610,6 +615,11 @@ public class LangchainLinearRunPipelineImpl {
                 .planningProviderOrder(inputs.stageModels().planningProviderOrder())
                 .toolSpecifications(inputs.toolSpecifications())
                 .executionMode(inputs.requestedExecutionMode())
+                // 来源限制显式随规划请求传入；规划器读不到请求字段时仍可回退到线程上下文。
+                .webSearchEnabled(inputs.workflowRequest().getWebSearchEnabled())
+                .webSearchSources(inputs.workflowRequest().getWebSearchSources())
+                .smartRetrievalEnabled(inputs.workflowRequest().getSmartRetrievalEnabled())
+                .retrievalSources(inputs.workflowRequest().getRetrievalSources())
                 .build());
         // 用户要求、规划结果、生效模式三层词汇交给 ExecutionModeResolver 一次裁完，管线不再自己拼这三层。
         ExecutionModeResolver.Decision modeDecision =
@@ -720,6 +730,9 @@ public class LangchainLinearRunPipelineImpl {
                 .toolSpecifications(toolSpecifications)
                 .webSearchEnabled(runConfig.webSearchEnabled())
                 .codeInterpreterEnabled(runConfig.codeInterpreterEnabled())
+                .webSearchSources(runConfig.webSearchSources() == null ? List.of() : runConfig.webSearchSources())
+                .smartRetrievalEnabled(runConfig.smartRetrievalEnabled())
+                .retrievalSources(runConfig.retrievalSources() == null ? List.of() : runConfig.retrievalSources())
                 .marketQueryVisible(AgentContext.getMarketQueryVisible())
                 .build();
     }
@@ -968,6 +981,12 @@ public class LangchainLinearRunPipelineImpl {
         Map<String, Object> params = new LinkedHashMap<>();
         params.put(LangchainToolInvocationKeys.WEB_SEARCH_ENABLED, runConfig.webSearchEnabled());
         params.put(LangchainToolInvocationKeys.CODE_INTERPRETER_ENABLED, runConfig.codeInterpreterEnabled());
+        params.put(LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED,
+                Boolean.TRUE.equals(runConfig.smartRetrievalEnabled()));
+        params.put(LangchainToolInvocationKeys.WEB_SEARCH_SOURCES,
+                runConfig.webSearchSources() == null ? List.of() : List.copyOf(runConfig.webSearchSources()));
+        params.put(LangchainToolInvocationKeys.RETRIEVAL_SOURCES,
+                runConfig.retrievalSources() == null ? List.of() : List.copyOf(runConfig.retrievalSources()));
         // LC4j（LangChain4j）ToolProvider 是动态的：同一个服务会根据 run 配置决定是否暴露 web search（网页搜索）、
         // code interpreter（代码解释器）等能力。planning prompt 和 execution tool-calling（执行阶段工具调用）
         // 必须使用同一份 ToolSpecification，避免“计划里有工具但执行时没有”。

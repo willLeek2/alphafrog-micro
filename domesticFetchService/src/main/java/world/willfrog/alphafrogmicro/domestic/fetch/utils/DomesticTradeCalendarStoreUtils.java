@@ -6,8 +6,8 @@ import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.springframework.stereotype.Component;
-import world.willfrog.alphafrogmicro.common.dao.domestic.calendar.TradeCalendarDao;
-import world.willfrog.alphafrogmicro.common.pojo.domestic.calendar.TradeCalendar;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.calendar.TradeCalendarDao;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.calendar.TradeCalendar;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 
 import java.util.ArrayList;

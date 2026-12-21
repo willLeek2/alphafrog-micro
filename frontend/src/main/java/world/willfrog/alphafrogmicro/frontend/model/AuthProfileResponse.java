@@ -7,6 +7,7 @@ public record AuthProfileResponse(
         Integer userType,
         Integer userLevel,
         Integer credit,
-        Long registerTime
+        Long registerTime,
+        Object capabilities
 ) {
 }

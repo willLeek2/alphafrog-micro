@@ -21,6 +21,8 @@ package world.willfrog.agent.platform.idempotency;
  * @param debugMode            是否按调试方式运行
  * @param generateArtifacts    是否生成产物
  * @param stageConfigJson      分阶段模型配置
+ * @param workspaceRestoreVersionId 指定恢复的归档版本编号
+ * @param workspaceRestoreLogicalWorkspaceId 指定恢复的逻辑工作区标识
  */
 public record RunRequestFingerprint(
         String userId,
@@ -33,5 +35,7 @@ public record RunRequestFingerprint(
         int plannerCandidateCount,
         boolean debugMode,
         boolean generateArtifacts,
-        String stageConfigJson) {
+        String stageConfigJson,
+        String workspaceRestoreVersionId,
+        String workspaceRestoreLogicalWorkspaceId) {
 }

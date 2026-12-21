@@ -33,5 +33,7 @@ public interface StrategyBacktestRunMapper {
                      @Param("finishedAt") java.time.OffsetDateTime finishedAt,
                      @Param("errorMessage") String errorMessage);
 
+    int markFinishedWithMetadata(StrategyBacktestRunPo po);
+
     int update(StrategyBacktestRunPo po);
 }

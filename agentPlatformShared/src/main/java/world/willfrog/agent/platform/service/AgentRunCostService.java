@@ -26,7 +26,18 @@ public class AgentRunCostService {
     private final ObjectMapper objectMapper;
 
     public AgentRunCostMessage buildAndPersist(AgentRun run, String observabilityJson) {
+        return buildAndPersist(run, observabilityJson, false);
+    }
+
+    /**
+     * @param diagnosticNoTouch 为 true 时只投影费用，不写 {@code ext.openrouter_run_cost}。
+     *                          管理员跨账号诊断读取走这条路径。
+     */
+    public AgentRunCostMessage buildAndPersist(AgentRun run, String observabilityJson, boolean diagnosticNoTouch) {
         AgentRunCostMessage projected = build(run, observabilityJson, false);
+        if (diagnosticNoTouch) {
+            return projected;
+        }
         boolean persisted = persistRunTotal(run, projected);
         if (persisted == projected.getPersisted()) {
             return projected;

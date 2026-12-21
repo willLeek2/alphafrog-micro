@@ -12,6 +12,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -27,8 +29,10 @@ import world.willfrog.agent.platform.idempotency.RunRequestFingerprint;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
 import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
+import world.willfrog.agent.platform.entity.WorkspaceArchiveVersion;
 import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper;
 import world.willfrog.agent.platform.model.AgentRunEventEnvelope;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
@@ -44,12 +48,21 @@ import java.time.OffsetDateTime;
 import java.time.LocalDate;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 @Service
 @Slf4j
@@ -90,6 +103,25 @@ public class AgentRunEventService {
 
     /** Redis 事件序号 key 前缀,完整 key 为 {@code agent:run:event_seq:<runId>} */
     private static final String EVENT_SEQ_KEY_PREFIX = "agent:run:event_seq:";
+    private static final Set<String> RECOVERABLE_ARCHIVE_STATUSES = Set.of("READY", "PARTIAL");
+    /** 最终回答实时推流抢占键前缀：同一运行同一时间只允许一个 worker 推流。 */
+    private static final String ANSWER_STREAM_CLAIM_KEY_PREFIX = "agent:answer_stream:claim:";
+    private static final Duration ANSWER_STREAM_CLAIM_TTL = Duration.ofSeconds(300);
+    private static final Duration ANSWER_STREAM_CLAIM_RENEW_INTERVAL = Duration.ofSeconds(60);
+    private static final RedisScript<Long> RELEASE_ANSWER_STREAM_CLAIM_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            Long.class);
+    private static final RedisScript<Long> RENEW_ANSWER_STREAM_CLAIM_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                    + "return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
+            Long.class);
+    /** 周期续期的单线程守护池：只有持有推流键的最终回答才会使用。 */
+    private static final ScheduledExecutorService ANSWER_STREAM_CLAIM_RENEWER =
+            Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "answer-stream-claim-renewer");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     /** Redis live 事件频道前缀,完整 channel 为 {@code agent:events:<runId>} */
     public static final String EVENT_CHANNEL_PREFIX = "agent:events:";
@@ -129,6 +161,13 @@ public class AgentRunEventService {
     private final ProcessInstanceIdentity instanceIdentity;
     /** 子运行控制编号的解析入口；生产默认实现永远返回空。 */
     private final ChildRunControlBinding childRunControlBinding;
+
+    /**
+     * 归档版本表查询。创建 Run 时核验恢复来源并冻结真实对象路径；
+     * 未请求恢复时不会访问。
+     */
+    @Autowired(required = false)
+    private WorkspaceArchiveVersionMapper workspaceArchiveVersionMapper;
 
     /**
      * 旧参数构造重载：直接构造本类的测试与调用方不提供子运行控制绑定，按「普通请求」处理。
@@ -268,7 +307,7 @@ public class AgentRunEventService {
         return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
                 captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
                 deploymentId, deploymentGenerationId, laneTag,
-                SchedulerVersion.DEFAULT_FOR_EXISTING_ROWS.name(), generateArtifacts, isAdmin);
+                SchedulerVersion.DEFAULT_FOR_EXISTING_ROWS.name(), generateArtifacts, isAdmin, null);
     }
 
     /**
@@ -300,12 +339,68 @@ public class AgentRunEventService {
                               String schedulerVersion,
                               boolean generateArtifacts,
                               boolean isAdmin) {
+        return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
+                captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
+                deploymentId, deploymentGenerationId, laneTag, schedulerVersion, generateArtifacts,
+                isAdmin, null, null, null);
+    }
+
+    /**
+     * 创建 Run 并写入角色权限快照。{@code capabilitySnapshot} 来自创建入口当时解析的账号权限；
+     * 追问会按最新角色刷新同一组键，子运行直接继承父运行扩展字段里的这份清单。
+     */
+    public RunCreation createRun(String userId,
+                              String message,
+                              String contextJson,
+                              String idempotencyKey,
+                              String modelName,
+                              String endpointName,
+                              boolean captureLlmRequests,
+                              String provider,
+                              int plannerCandidateCount,
+                              boolean debugMode,
+                              String stageConfigJson,
+                              String deploymentId,
+                              String deploymentGenerationId,
+                              String laneTag,
+                              String schedulerVersion,
+                              boolean generateArtifacts,
+                              boolean isAdmin,
+                              Map<String, Object> capabilitySnapshot) {
+        return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
+                captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
+                deploymentId, deploymentGenerationId, laneTag, schedulerVersion, generateArtifacts,
+                isAdmin, capabilitySnapshot, null, null);
+    }
+
+    public RunCreation createRun(String userId,
+                              String message,
+                              String contextJson,
+                              String idempotencyKey,
+                              String modelName,
+                              String endpointName,
+                              boolean captureLlmRequests,
+                              String provider,
+                              int plannerCandidateCount,
+                              boolean debugMode,
+                              String stageConfigJson,
+                              String deploymentId,
+                              String deploymentGenerationId,
+                              String laneTag,
+                              String schedulerVersion,
+                              boolean generateArtifacts,
+                              boolean isAdmin,
+                              Map<String, Object> capabilitySnapshot,
+                              String workspaceRestoreVersionId,
+                              String workspaceRestoreLogicalWorkspaceId) {
         SchedulerVersion frozenSchedulerVersion = SchedulerVersion.fromWire(schedulerVersion);
         String normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
         String requestDigest = normalizedIdempotencyKey == null ? null : RunRequestDigest.digest(
                 new RunRequestFingerprint(userId, message, contextJson, modelName, endpointName,
                         provider, captureLlmRequests, plannerCandidateCount, debugMode,
-                        generateArtifacts, stageConfigJson),
+                        generateArtifacts, stageConfigJson,
+                        blankToNull(workspaceRestoreVersionId),
+                        blankToNull(workspaceRestoreLogicalWorkspaceId)),
                 objectMapper);
         if (normalizedIdempotencyKey != null) {
             AgentRun existing = runMapper.findByUserIdempotencyKey(userId, normalizedIdempotencyKey);
@@ -319,7 +414,7 @@ public class AgentRunEventService {
         }
         log.info("[AgentRunEventService] 创建 Run: userId={}, stageConfigJson={}, isAdmin={}, schedulerVersion={}",
                 userId, stageConfigJson, isAdmin, frozenSchedulerVersion);
-        // 生成无连字符 UUID 作为 runId
+        // 软隐藏会清空幂等键，同一幂等键再次创建走插入路径，得到新的 runId。
         String runId = java.util.UUID.randomUUID().toString().replace("-", "");
 
         // ── 构建 ext 字段:聚合所有 run 级配置 ──
@@ -340,9 +435,20 @@ public class AgentRunEventService {
         ext.put(PromptSelectionCoordinator.REFERENCE_DATE_FIELD, LocalDate.now().toString());
         ext.put(PromptSelectionCoordinator.EXPERIMENT_ID_FIELD, resolvePromptSetExperimentId());
         ext.put(ExperimentRunBindingStore.CONTEXT_FIELD, experimentRunPreparation.freezeContext(runId));
-        // 落 admin 旁路信号，供 executor / pipeline 防御层使用
+        // 落 admin 旁路信号，供历史运行和 credit 旁路继续读取；行情库查询优先看 allowed_tools。
         ext.put("is_admin", isAdmin);
+        world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(ext, capabilitySnapshot);
+        ext.put("turn_generation", 1);
         ext.put("generate_artifacts", generateArtifacts);
+        FrozenWorkspaceRestore frozenRestore = freezeWorkspaceRestore(
+                userId, workspaceRestoreVersionId, workspaceRestoreLogicalWorkspaceId);
+        if (frozenRestore != null) {
+            ext.put("workspace_restore_version_id", frozenRestore.versionId());
+            ext.put("workspace_restore_parent_version_id", frozenRestore.versionId());
+            ext.put("workspace_restore_logical_workspace_id", frozenRestore.logicalWorkspaceId());
+            ext.put("workspace_restore_object_key", frozenRestore.objectKey());
+            ext.put("workspace_restore_sha256", frozenRestore.archiveSha256());
+        }
         if (stageConfigJson != null && !stageConfigJson.isBlank()) {
             try {
                 // 存储为 JSON 对象而非字符串，便于后续解析
@@ -413,19 +519,20 @@ public class AgentRunEventService {
         try {
             received = rootCreationTransactionTemplate().execute(status -> {
                 runMapper.insert(run);
+                String persistedId = run.getId();
                 // 排进共享候选与创建同一条事务：资格行缺了，这条 Run 在候选里就没有位置，
                 // 而候选是三个版本共用的唯一入口——旧版本的 Run 也没有第二条路会来补它。
                 // 与版本无关：记的是这条 Run 自己冻结的版本，新建的每一条都在候选里。
-                if (!coordinationStore.ensure(runId)) {
-                    log.warn("这条 Run 建出来却没有排进共享候选，需要人看一眼: runId={}", runId);
+                if (!coordinationStore.ensure(persistedId)) {
+                    log.warn("这条 Run 建出来却没有排进共享候选，需要人看一眼: runId={}", persistedId);
                 }
                 // 领取服务所有权与创建同一条事务：拿不到就整次回滚，库里不留下无人认领的 Run。
-                if (leaseStore.acquire(runId, instanceIdentity.value(), serviceLeaseTtl()).isEmpty()) {
+                if (leaseStore.acquire(persistedId, instanceIdentity.value(), serviceLeaseTtl()).isEmpty()) {
                     throw new IllegalStateException(
-                            "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + runId);
+                            "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + persistedId);
                 }
                 // 接收事实与 Run 主记录同一条事务：只落库，投射留到提交之后。
-                return persistEvent(runId, "RUN_RECEIVED", ext);
+                return persistEvent(persistedId, "RUN_RECEIVED", ext);
             });
         } catch (DuplicateKeyException duplicate) {
             // 同一瞬间两个请求带着同一个键一起进来：唯一索引只放行一条，另一条在这里读回同一个 Run。
@@ -433,15 +540,16 @@ public class AgentRunEventService {
                 throw duplicate;
             }
             AgentRun raced = runMapper.findByUserIdempotencyKey(userId, normalizedIdempotencyKey);
-            if (raced == null) {
-                // 唯一索引报的是别的冲突（例如主键重复），这种情况不能猜，原样抛出。
-                throw duplicate;
+            if (raced != null) {
+                log.info("[AgentRunEventService] 幂等键并发命中，读回先写入的那条 Run: userId={}, runId={}",
+                        userId, raced.getId());
+                return new RunCreation(
+                        reprojectReceivedFact(requireSameRequestDigest(raced, requestDigest, userId)), false);
             }
-            log.info("[AgentRunEventService] 幂等键并发命中，读回先写入的那条 Run: userId={}, runId={}",
-                    userId, raced.getId());
-            return new RunCreation(
-                    reprojectReceivedFact(requireSameRequestDigest(raced, requestDigest, userId)), false);
+            // 唯一索引报的是别的冲突（例如主键重复），这种情况不能猜，原样抛出。
+            throw duplicate;
         }
+        runId = run.getId();
 
         // 事务已经提交，Run 与接收事实都在库里了，这时才把接收事实投射到 Redis 与实时频道。
         // 投射失败不回退创建：数据库那一行是权威，事件流可以由它重建。
@@ -612,6 +720,17 @@ public class AgentRunEventService {
         ext.remove("acceptance_fixture_id");
         ext.remove("acceptance_control_id");
         ext.remove("debug_observability");
+        Iterator<String> restoreFieldNames = ext.fieldNames();
+        List<String> restoreKeys = new ArrayList<>();
+        while (restoreFieldNames.hasNext()) {
+            String name = restoreFieldNames.next();
+            if (name.startsWith("workspace_restore_")) {
+                restoreKeys.add(name);
+            }
+        }
+        for (String restoreKey : restoreKeys) {
+            ext.remove(restoreKey);
+        }
         if (modelName != null && !modelName.isBlank()) {
             ext.put("model_name", modelName);
         }
@@ -1068,6 +1187,101 @@ public class AgentRunEventService {
         return EVENT_CHANNEL_PREFIX + (runId == null ? "" : runId);
     }
 
+    /** 最终回答实时推流抢占键：按运行编号命名，值为持有者令牌，带短有效期。 */
+    public static String answerStreamClaimKey(String runId) {
+        return ANSWER_STREAM_CLAIM_KEY_PREFIX + (runId == null ? "" : runId);
+    }
+
+    /**
+     * 在打开最终回答实时推流开关之前抢占一次推流资格。
+     *
+     * <p>使用 Redis 的“不存在才写入”原子操作。抢占成功返回本次持有令牌；已经有另一个
+     * worker 在推流、或 Redis 调用失败时返回 null，本次运行只生成最终回答并通过结果接口返回，
+     * 不推送实时正文，避免租约丢失重跑时两条流交错。</p>
+     */
+    public String tryClaimAnswerStream(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return null;
+        }
+        try {
+            String token = UUID.randomUUID().toString();
+            Boolean claimed = redisTemplate.opsForValue().setIfAbsent(
+                    answerStreamClaimKey(runId), token, ANSWER_STREAM_CLAIM_TTL);
+            return Boolean.TRUE.equals(claimed) ? token : null;
+        } catch (RuntimeException e) {
+            log.warn("[AgentRunEventService] answer stream claim failed, skip live stream: runId={}, error={}",
+                    runId, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 最终回答结束时释放本次持有的推流抢占键；只删除值仍等于自己令牌的键。 */
+    public void releaseAnswerStreamClaim(String runId, String token) {
+        if (runId == null || runId.isBlank() || token == null || token.isBlank()) {
+            return;
+        }
+        try {
+            redisTemplate.execute(RELEASE_ANSWER_STREAM_CLAIM_SCRIPT,
+                    List.of(answerStreamClaimKey(runId)), token);
+        } catch (RuntimeException e) {
+            log.warn("[AgentRunEventService] answer stream claim release failed: runId={}, error={}",
+                    runId, e.getMessage());
+        }
+    }
+
+    /**
+     * 续期当前持有的推流抢占键。用 Lua 比对持有值后再延长有效期；
+     * 键已消失或值已被其他 worker 替换时返回 false，表示续期应停止。
+     */
+    public boolean renewAnswerStreamClaim(String runId, String token) {
+        if (runId == null || runId.isBlank() || token == null || token.isBlank()) {
+            return false;
+        }
+        Long renewed = redisTemplate.execute(RENEW_ANSWER_STREAM_CLAIM_SCRIPT,
+                List.of(answerStreamClaimKey(runId)), token,
+                String.valueOf(ANSWER_STREAM_CLAIM_TTL.toMillis()));
+        return renewed != null && renewed > 0;
+    }
+
+    /**
+     * 在最终回答持有推流键期间定期续期，避免长回答或慢模型超过初始有效期后键先过期。
+     * 续期只在持有期间每 60 秒调用一次 Redis，不随每帧正文触发；返回的句柄用于在结束时停止续期。
+     */
+    public AutoCloseable startAnswerStreamClaimRenewal(String runId, String token) {
+        return startAnswerStreamClaimRenewal(runId, token, ANSWER_STREAM_CLAIM_RENEWER,
+                ANSWER_STREAM_CLAIM_RENEW_INTERVAL.toMillis());
+    }
+
+    AutoCloseable startAnswerStreamClaimRenewal(String runId,
+                                                String token,
+                                                ScheduledExecutorService scheduler,
+                                                long intervalMillis) {
+        if (runId == null || runId.isBlank() || token == null || token.isBlank()) {
+            return () -> { };
+        }
+        try {
+            ScheduledFuture<?> future = scheduler.scheduleAtFixedRate(() -> {
+                try {
+                    if (!renewAnswerStreamClaim(runId, token)) {
+                        log.info("[AgentRunEventService] answer stream claim lost or expired, stop renewal: runId={}",
+                                runId);
+                        throw new CancellationException("answer stream claim lost");
+                    }
+                } catch (CancellationException e) {
+                    throw e;
+                } catch (RuntimeException e) {
+                    log.warn("[AgentRunEventService] answer stream claim renew failed, will retry: runId={}, error={}",
+                            runId, e.getMessage());
+                }
+            }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+            return () -> future.cancel(false);
+        } catch (RuntimeException e) {
+            log.warn("[AgentRunEventService] answer stream claim renewal schedule failed: runId={}, error={}",
+                    runId, e.getMessage());
+            return () -> { };
+        }
+    }
+
     /**
      * Terminal event types that trigger immediate buffer flush.
      * These indicate the run has reached a final state and no more
@@ -1089,6 +1303,24 @@ public class AgentRunEventService {
         };
     }
 
+    /**
+     * 只经 Redis 内存实时通道广播一条事件，不写 PostgreSQL、不占用持久化事件序号。
+     *
+     * <p>事件序号固定为 0，经网关映射后自动带 {@code durable=false} 与 {@code id=null}，
+     * 不会出现在 {@code /events} 回放中，也不会推进 {@code lastSeq}。</p>
+     *
+     * @param runId     任务 ID
+     * @param eventType 事件类型，例如 {@code ANSWER_DELTA}
+     * @param payload   事件载荷（Map 或已序列化的 JSON 字符串）
+     */
+    public void publishLiveOnly(String runId, String eventType, Object payload) {
+        if (runId == null || runId.isBlank() || eventType == null || eventType.isBlank()) {
+            return;
+        }
+        String payloadJson = payload instanceof String ? (String) payload : writeJson(payload);
+        publishLiveEvent(runId, 0, eventType, payloadJson, OffsetDateTime.now());
+    }
+
     private void publishLiveEvent(String runId,
                                   int seq,
                                   String eventType,
@@ -1100,7 +1332,7 @@ public class AgentRunEventService {
                     seq,
                     eventType,
                     payloadJson == null || payloadJson.isBlank() ? "{}" : payloadJson,
-                    createdAt == null ? OffsetDateTime.now().toString() : createdAt.toString()
+                    (createdAt == null ? OffsetDateTime.now() : createdAt).toInstant().toString()
             );
             redisTemplate.convertAndSend(eventChannel(runId), writeJson(envelope));
         } catch (Exception e) {
@@ -1177,7 +1409,33 @@ public class AgentRunEventService {
      * 支持 ext 明文字段与 context_json 回退读取。
      */
     public boolean extractCaptureLlmRequests(String extJson) {
-        return extractBooleanFromExt(extJson, "capture_llm_requests", "captureLlmRequests", "capture_llm_requests");
+        return extractBooleanFromExt(extJson, "capture_llm_requests", "captureLlmRequests", "capture_llm_requests")
+                || extractBooleanFromExt(extJson,
+                world.willfrog.agent.platform.capability.RunCapabilitySnapshot.INTERNAL_CAPTURE_LLM_REQUESTS,
+                "internalCaptureLlmRequests",
+                world.willfrog.agent.platform.capability.RunCapabilitySnapshot.INTERNAL_CAPTURE_LLM_REQUESTS);
+    }
+
+    /**
+     * 追问时按最新角色刷新权限快照，并把提问轮次加一。新一轮单工具次数从零开始。
+     */
+    public void refreshCapabilitySnapshot(String runId, String userId, Map<String, Object> capabilitySnapshot) {
+        if (runId == null || runId.isBlank() || userId == null || userId.isBlank()) {
+            throw new IllegalArgumentException("refreshCapabilitySnapshot requires runId and userId");
+        }
+        AgentRun run = runMapper.findByIdAndUser(runId, userId);
+        if (run == null) {
+            throw new IllegalArgumentException("run not found: " + runId);
+        }
+        Map<String, Object> ext = world.willfrog.agent.platform.capability.RunCapabilitySnapshot
+                .parseExt(run.getExt(), objectMapper);
+        Map<String, Object> writable = new HashMap<>(ext);
+        int nextTurn = world.willfrog.agent.platform.capability.RunCapabilitySnapshot.turnGeneration(writable) + 1;
+        world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(writable, capabilitySnapshot);
+        writable.put("turn_generation", nextTurn);
+        if (runMapper.updateExt(runId, userId, writeJson(writable)) <= 0) {
+            throw new IllegalStateException("未能刷新运行权限快照: " + runId);
+        }
     }
 
     /**
@@ -1395,17 +1653,93 @@ public class AgentRunEventService {
             int codeInterpreterMaxCredits = readInt(codeInterpreter, "maxCredits", "max_credits", 0);
             boolean smartRetrievalEnabled = readBoolean(smartRetrieval, "enabled", "enabled", false);
 
+            // 有效来源 = 运行已保存的来源 与 当前权限快照允许来源 的交集。
+            // 追问刷新权限快照但不改 context_json.config，角色权限缩小时以交集为准。
+            List<String> savedSearchSources = readStringListNullable(webSearch, "sources", "sources");
+            List<String> snapshotSearchSources = readStringListNullable(
+                    extMap, "allowed_search_sources", "allowed_search_sources");
+            List<String> webSearchSources = webSearchEnabled
+                    ? intersectSources(savedSearchSources, snapshotSearchSources)
+                    : List.of();
+
+            List<String> savedRetrievalSources = smartRetrievalEnabled
+                    ? readStringListNullable(smartRetrieval, "sources", "sources")
+                    : null;
+            List<String> snapshotRetrievalSources = readStringListNullable(
+                    extMap, "allowed_retrieval_sources", "allowed_retrieval_sources");
+            List<String> retrievalSources;
+            if (!smartRetrievalEnabled) {
+                retrievalSources = List.of();
+            } else {
+                retrievalSources = intersectSources(savedRetrievalSources, snapshotRetrievalSources);
+                if (snapshotRetrievalSources != null && retrievalSources.isEmpty()) {
+                    // 当前权限快照已不允许任何知识库来源，按关闭处理
+                    smartRetrievalEnabled = false;
+                }
+            }
+
             return new RunConfig(
                     webSearchEnabled,
                     webSearchConfig,
                     codeInterpreterEnabled,
                     // 负值规范化为 0
                     Math.max(0, codeInterpreterMaxCredits),
-                    smartRetrievalEnabled
+                    smartRetrievalEnabled,
+                    webSearchSources,
+                    retrievalSources
             );
         } catch (Exception e) {
             return RunConfig.defaults();
         }
+    }
+
+    /**
+     * 读取字符串数组字段。字段不存在或为 null 时返回 null（用于区分“省略”与“显式空数组”）。
+     */
+    private List<String> readStringListNullable(Map<?, ?> parent, String keyCamel, String keySnake) {
+        if (parent == null || parent.isEmpty()) {
+            return null;
+        }
+        Object value = parent.get(keyCamel);
+        if (value == null) {
+            value = parent.get(keySnake);
+        }
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof Collection<?> collection)) {
+            return List.of();
+        }
+        List<String> values = new ArrayList<>();
+        for (Object item : collection) {
+            if (item == null) {
+                continue;
+            }
+            String text = String.valueOf(item).trim();
+            if (!text.isEmpty()) {
+                values.add(text);
+            }
+        }
+        return values;
+    }
+
+    /**
+     * 计算生效来源：若权限快照给出允许清单，取交集；未给出快照则沿用运行已保存的来源。
+     */
+    private static List<String> intersectSources(List<String> saved, List<String> allowedBySnapshot) {
+        if (allowedBySnapshot == null) {
+            return saved == null ? List.of() : List.copyOf(saved);
+        }
+        if (saved == null) {
+            return List.copyOf(allowedBySnapshot);
+        }
+        List<String> result = new ArrayList<>();
+        for (String source : saved) {
+            if (allowedBySnapshot.contains(source) && !result.contains(source)) {
+                result.add(source);
+            }
+        }
+        return result;
     }
 
     /** 便捷方法:只取 webSearch 开关。 */
@@ -1916,22 +2250,105 @@ public class AgentRunEventService {
      * @param webSearchConfig           网页搜索详细配置(backend / strength 等)
      * @param codeInterpreterEnabled    代码解释器是否启用(默认 true,保持历史行为兼容)
      * @param codeInterpreterMaxCredits 代码解释器的信用额度上限(0 表示不限)
-     * @param smartRetrievalEnabled     智能检索是否启用(后端尚未实现,目前仅占位)
+     * @param smartRetrievalEnabled     智能检索是否启用
+     * @param webSearchSources          生效的网页搜索渠道清单
+     * @param retrievalSources          生效的知识库文档类型清单
      */
     public record RunConfig(
             boolean webSearchEnabled,
             AgentContext.WebSearchConfig webSearchConfig,
             boolean codeInterpreterEnabled,
             int codeInterpreterMaxCredits,
-            boolean smartRetrievalEnabled
+            boolean smartRetrievalEnabled,
+            List<String> webSearchSources,
+            List<String> retrievalSources
     ) {
+        public RunConfig(
+                boolean webSearchEnabled,
+                AgentContext.WebSearchConfig webSearchConfig,
+                boolean codeInterpreterEnabled,
+                int codeInterpreterMaxCredits,
+                boolean smartRetrievalEnabled
+        ) {
+            this(webSearchEnabled, webSearchConfig, codeInterpreterEnabled,
+                    codeInterpreterMaxCredits, smartRetrievalEnabled, List.of(), List.of());
+        }
+
         /**
          * 默认配置:webSearch 关、codeInterpreter 开(兼容历史)、smartRetrieval 关。
          * 用于 ext 解析失败时的安全保护。
          */
         public static RunConfig defaults() {
-            return new RunConfig(false, AgentContext.WebSearchConfig.empty(), true, 0, false);
+            return new RunConfig(false, AgentContext.WebSearchConfig.empty(), true, 0, false,
+                    List.of(), List.of());
         }
+    }
+
+    private static String blankToNull(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value.trim();
+    }
+
+    private FrozenWorkspaceRestore freezeWorkspaceRestore(
+            String userId, String workspaceRestoreVersionId, String workspaceRestoreLogicalWorkspaceId) {
+        String versionId = requireUuidOrNull(workspaceRestoreVersionId, "workspaceRestoreVersionId");
+        String logicalId = requireUuidOrNull(
+                workspaceRestoreLogicalWorkspaceId, "workspaceRestoreLogicalWorkspaceId");
+        if (versionId == null && logicalId == null) {
+            return null;
+        }
+        if (workspaceArchiveVersionMapper == null) {
+            throw new IllegalStateException("无法核验工作区归档版本");
+        }
+        WorkspaceArchiveVersion version = versionId != null
+                ? workspaceArchiveVersionMapper.findById(versionId)
+                : workspaceArchiveVersionMapper.findLatestRecoverable(logicalId);
+        if (version == null
+                || version.getVersionId() == null || version.getVersionId().isBlank()
+                || version.getLogicalWorkspaceId() == null || version.getLogicalWorkspaceId().isBlank()
+                || version.getObjectKey() == null || version.getObjectKey().isBlank()) {
+            throw new IllegalArgumentException("找不到可恢复的工作区归档版本");
+        }
+        if (logicalId != null && !sameUuid(logicalId, version.getLogicalWorkspaceId())) {
+            throw new IllegalArgumentException("工作区归档版本不属于指定的逻辑工作区");
+        }
+        if (!Objects.equals(userId, version.getUserId())) {
+            throw new IllegalArgumentException("禁止跨账号恢复工作区归档");
+        }
+        if (version.getStatus() == null || !RECOVERABLE_ARCHIVE_STATUSES.contains(version.getStatus())) {
+            throw new IllegalArgumentException("工作区归档版本当前不可恢复");
+        }
+        return new FrozenWorkspaceRestore(
+                version.getVersionId(),
+                version.getLogicalWorkspaceId(),
+                version.getObjectKey(),
+                version.getArchiveSha256() == null ? "" : version.getArchiveSha256());
+    }
+
+    private static String requireUuidOrNull(String raw, String field) {
+        String value = blankToNull(raw);
+        if (value == null) {
+            return null;
+        }
+        try {
+            return UUID.fromString(value).toString();
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(field + " 不是合法 UUID");
+        }
+    }
+
+    private static boolean sameUuid(String left, String right) {
+        try {
+            return UUID.fromString(left).equals(UUID.fromString(right));
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private record FrozenWorkspaceRestore(
+            String versionId, String logicalWorkspaceId, String objectKey, String archiveSha256) {
     }
 
 }

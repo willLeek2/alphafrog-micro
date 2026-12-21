@@ -20,6 +20,7 @@ public class StreamingProgressTracker {
     private final boolean reportProgress;
     private final long updateIntervalMs;
     private final ProgressReporter progressReporter;
+    private final ContentDeltaListener contentDeltaListener;
 
     private int contentCharCount = 0;
     private int reasoningCharCount = 0;
@@ -38,6 +39,18 @@ public class StreamingProgressTracker {
                                     boolean reportProgress,
                                     long updateIntervalMs,
                                     ProgressReporter progressReporter) {
+        this(log, modelName, endpointName, logProgress, reportProgress, updateIntervalMs,
+                progressReporter, null);
+    }
+
+    public StreamingProgressTracker(Logger log,
+                                    String modelName,
+                                    String endpointName,
+                                    boolean logProgress,
+                                    boolean reportProgress,
+                                    long updateIntervalMs,
+                                    ProgressReporter progressReporter,
+                                    ContentDeltaListener contentDeltaListener) {
         this.log = log;
         this.modelName = modelName;
         this.endpointName = endpointName;
@@ -46,6 +59,7 @@ public class StreamingProgressTracker {
         this.reportProgress = reportProgress;
         this.updateIntervalMs = Math.max(1000, updateIntervalMs);
         this.progressReporter = progressReporter;
+        this.contentDeltaListener = contentDeltaListener;
         this.lastUpdateTimeMillis = this.startTimeMillis;
     }
 
@@ -69,6 +83,15 @@ public class StreamingProgressTracker {
         }
         if (deltaToolCallChars > 0) {
             toolCallCharCount += deltaToolCallChars;
+        }
+        if (contentDeltaListener != null && deltaContent != null && !deltaContent.isEmpty()) {
+            try {
+                contentDeltaListener.onContentDelta(deltaContent);
+            } catch (Exception e) {
+                if (log.isDebugEnabled()) {
+                    log.debug("content delta listener failed (ignored): {}", e.getMessage());
+                }
+            }
         }
 
         long now = System.currentTimeMillis();
@@ -149,5 +172,11 @@ public class StreamingProgressTracker {
     @FunctionalInterface
     public interface ProgressReporter {
         void report(StreamingProgressSnapshot snapshot, boolean completed);
+    }
+
+    /** 仅接收正文增量（不接收 reasoning_content / reasoning），供最终回答实时流使用。 */
+    @FunctionalInterface
+    public interface ContentDeltaListener {
+        void onContentDelta(String deltaContent);
     }
 }

@@ -36,9 +36,16 @@
             <version>1.0-SNAPSHOT</version>
             <optional>true</optional>
         </dependency>
+        <!-- 需求 09：申万行业查询改走合并后的场内资产服务接口（OnExchangeIndexCalendarService），
+             不再依赖旧指数服务模块，也不再让编排服务直连 alphafrog_index_sw_member 表。 -->
         <dependency>
             <groupId>world.willfrog</groupId>
-            <artifactId>domesticIndexService</artifactId>
+            <artifactId>on-exchange-asset-api</artifactId>
+            <version>1.0-SNAPSHOT</version>
+        </dependency>
+        <dependency>
+            <groupId>world.willfrog</groupId>
+            <artifactId>off-exchange-asset-api</artifactId>
             <version>1.0-SNAPSHOT</version>
         </dependency>
         <dependency>

@@ -1189,6 +1189,11 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         // 所以这里要把规划阶段写进请求的开关落到上下文，否则派发时算出来的目录会比模型看到的那份少。
         AgentContext.setWebSearchEnabled(
                 Boolean.TRUE.equals(context.workflowRequest().getWebSearchEnabled()));
+        // 来源限制同样从工作流请求落回线程上下文，保证并发节点、重试分段与主流程看到同一份限制。
+        AgentContext.setWebSearchSources(context.workflowRequest().getWebSearchSources());
+        AgentContext.setSmartRetrievalEnabled(
+                Boolean.TRUE.equals(context.workflowRequest().getSmartRetrievalEnabled()));
+        AgentContext.setRetrievalSources(context.workflowRequest().getRetrievalSources());
         AgentContext.setMarketQueryVisible(
                 Boolean.TRUE.equals(context.workflowRequest().getMarketQueryVisible()));
         long startedAt = System.currentTimeMillis();
@@ -1271,7 +1276,44 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         AgentContext.setPhase("summarizing");
         AgentContext.setStage("final_answer");
         AgentContext.setWorkflow(payload.path("workflow").asText("linear").toLowerCase());
-        String finalAnswer = todoNodeExecutor.writeFinalAnswer(context.workflowRequest(), completed);
+        // 最终回答阶段同样把工作流请求里的能力开关与来源限制落到线程上下文，保证与节点执行一致。
+        AgentContext.setWebSearchEnabled(
+                Boolean.TRUE.equals(context.workflowRequest().getWebSearchEnabled()));
+        AgentContext.setWebSearchSources(context.workflowRequest().getWebSearchSources());
+        AgentContext.setSmartRetrievalEnabled(
+                Boolean.TRUE.equals(context.workflowRequest().getSmartRetrievalEnabled()));
+        AgentContext.setRetrievalSources(context.workflowRequest().getRetrievalSources());
+        boolean openAnswerStream = isRootRun(context.run(), objectMapper);
+        String answerStreamClaim = null;
+        AutoCloseable answerStreamClaimRenewal = null;
+        boolean answerStreamScopeOpen = false;
+        String finalAnswer;
+        try {
+            if (openAnswerStream) {
+                answerStreamClaim = eventService.tryClaimAnswerStream(runId);
+                openAnswerStream = answerStreamClaim != null;
+            }
+            if (openAnswerStream) {
+                answerStreamClaimRenewal = eventService.startAnswerStreamClaimRenewal(runId, answerStreamClaim);
+                AgentContext.openAnswerStreamScope();
+                answerStreamScopeOpen = true;
+            }
+            finalAnswer = todoNodeExecutor.writeFinalAnswer(context.workflowRequest(), completed);
+        } finally {
+            if (answerStreamScopeOpen) {
+                AgentContext.closeAnswerStreamScope();
+            }
+            if (answerStreamClaimRenewal != null) {
+                try {
+                    answerStreamClaimRenewal.close();
+                } catch (Exception e) {
+                    log.warn("关闭最终回答推流续期任务失败: runId={}, error={}", runId, e.getMessage());
+                }
+            }
+            if (answerStreamClaim != null) {
+                eventService.releaseAnswerStreamClaim(runId, answerStreamClaim);
+            }
+        }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("kind", KIND_FINAL_ANSWER);
         result.put("success", finalAnswer != null && !finalAnswer.isBlank());
@@ -1281,6 +1323,45 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             result.put("failureReason", "empty_final_answer");
         }
         return result;
+    }
+
+    /**
+     * 判断本次最终回答是否属于根运行。
+     *
+     * <p>子智能体运行也会走同一个最终回答节点，必须排除：ext 里 {@code child_run=true}、
+     * {@code parent_run_id} 非空或 {@code sub_agent_depth > 0} 任一命中即视为子运行，
+     * 子运行的最终回答不推送 {@code ANSWER_DELTA}，避免把内部子任务回答直接发给页面。</p>
+     */
+    static boolean isRootRun(AgentRun run, ObjectMapper objectMapper) {
+        if (run == null) {
+            return false;
+        }
+        String ext = run.getExt();
+        if (ext == null || ext.isBlank()) {
+            return true;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(ext);
+            if (node == null || !node.isObject()) {
+                return false;
+            }
+            if (node.path("child_run").asBoolean(false)) {
+                return false;
+            }
+            JsonNode parentRunId = node.get("parent_run_id");
+            if (parentRunId != null && !parentRunId.isNull()
+                    && !parentRunId.asText("").isBlank()) {
+                return false;
+            }
+            JsonNode depth = node.get("sub_agent_depth");
+            if (depth != null && depth.isNumber() && depth.asInt() > 0) {
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            // ext 损坏时无法确认是否子运行，按保守策略不开启实时正文推送。
+            return false;
+        }
     }
 
     /**

@@ -26,7 +26,7 @@
 | `lane.tag` | 观测中的流量范围。泳道实例取泳道名；主 Beta 取 `main-beta`，但该值只用于观测，不会成为 Dubbo 静态路由标签。 | 固定字符串 `stable` | Beta 部署单的 `trafficScopeId`，可以是 `main-beta` 或具体泳道名 | 同上。值来自可信部署配置，不来自客户端请求头。 | 同一验收面。稳定、主 Beta 与各泳道 trace 可以分开过滤。 |
 | `service.version` | 构建该镜像时写入的服务版本字符串。 | 构建/部署流水线注入的 `AF_BUILD_VERSION` | 控制器按本次构建产物写入，与部署单记录一致 | 稳定：部署环境文件提供 `AF_BUILD_VERSION`。beta：控制器写 override。compose 里允许 `${AF_BUILD_VERSION:-local}` 只给本机起容器。 | 与部署单记录的版本字节相等。生产与 beta 预检拒绝值为 `local` 或空。 |
 | `git.commit` | 构建该镜像所用的完整 Git 提交对象 ID。 | 流水线注入的 `AF_BUILD_COMMIT` | 同上，与部署单记录一致 | 同上，变量名 `AF_BUILD_COMMIT`。 | 与部署单记录的提交字节相等。当前仓库是 SHA-1，值为 40 位小写十六进制。禁止短 hash。生产与 beta 预检拒绝值为 `unknown` 或空。 |
-| `image.digest` | **该服务容器实际使用的本地 Image ID**（见 §2.4 两列，不是部署单镜像引用）。 | 该服务自己的 `AF_BUILD_IMAGE_ID_*`（§2.1 表） | 控制器在镜像已经在本机、容器启动之前，读取该服务镜像的 `docker inspect .Id` 写入 override | 稳定：构建/部署脚本在镜像构建或拉取完成之后、允许启动之前，逐服务读取并写入对应变量。beta：部署控制器对选定服务做同样的事。禁止 11 个服务共用一个进程级变量。 | 与**该容器** `docker inspect --format '{{.Image}}'` 的值精确相等。禁止只核对前缀，禁止拿部署单里的本地 `name:tag` 或仓库摘要引用来充数。生产与 beta 预检拒绝值为 `unknown` 或空。 |
+| `image.digest` | **该服务容器实际使用的本地 Image ID**（见 §2.4 两列，不是部署单镜像引用）。 | 该服务自己的 `AF_BUILD_IMAGE_ID_*`（§2.1 表） | 控制器在镜像已经在本机、容器启动之前，读取该服务镜像的 `docker inspect .Id` 写入 override | 稳定：构建/部署脚本在镜像构建或拉取完成之后、允许启动之前，逐服务读取并写入对应变量。beta：部署控制器对选定服务做同样的事。禁止 10 个服务共用一个进程级变量。 | 与**该容器** `docker inspect --format '{{.Image}}'` 的值精确相等。禁止只核对前缀，禁止拿部署单里的本地 `name:tag` 或仓库摘要引用来充数。生产与 beta 预检拒绝值为 `unknown` 或空。 |
 
 硬性规则：
 
@@ -59,10 +59,8 @@ OTEL_RESOURCE_ATTRIBUTES: "deployment.id=stable,lane.tag=stable,service.version=
 
 | compose 服务名 | 环境变量 |
 |----------------|----------|
-| `domestic-stock-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_STOCK_SERVICE` |
-| `domestic-index-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_INDEX_SERVICE` |
-| `domestic-fund-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_FUND_SERVICE` |
-| `domestic-listed-asset-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_LISTED_ASSET_SERVICE` |
+| `on-exchange-asset-service` | `AF_BUILD_IMAGE_ID_ON_EXCHANGE_ASSET_SERVICE` |
+| `off-exchange-asset-service` | `AF_BUILD_IMAGE_ID_OFF_EXCHANGE_ASSET_SERVICE` |
 | `domestic-fetch-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_FETCH_SERVICE` |
 | `admin-service` | `AF_BUILD_IMAGE_ID_ADMIN_SERVICE` |
 | `portfolio-service` | `AF_BUILD_IMAGE_ID_PORTFOLIO_SERVICE` |
@@ -217,7 +215,7 @@ VictoriaLogs 的删除 HTTP 接口（`POST /delete/run_task` 等）默认应保�
 
 | 数据 | 工作初值 | 依据与调整入口 |
 |------|----------|----------------|
-| 应用本地滚动日志 | 3 天；单文件 50MB；单服务总量 500MB | 当前 logback 滚动配置。11 个业务服务的理论上限约 5.5GB。这是后端暂时不可用时的原始副本。 |
+| 应用本地滚动日志 | 3 天；单文件 50MB；单服务总量 500MB | 当前 logback 滚动配置。10 个业务服务的理论上限约 5.0GB。这是后端暂时不可用时的原始副本。 |
 | 本地压缩文件 `.log.gz` | 随上面 3 天滚动删掉 | 只供人工取证。采集器 `include` 只匹配 `*.log`，不自动补读压缩文件。 |
 | VictoriaLogs | 7 天 | [VictoriaLogs 官方文档](https://docs.victoriametrics.com/victorialogs/#retention)规定未设置 `-retentionPeriod` 时默认保留 7 天。磁盘上限由试点实测补齐。 |
 | Jaeger trace | 7 天（目标） | 需要核对实际 Jaeger 保留配置与 Badger 数据卷。Badger 嵌入存储没有表级生存期限；具体清理方式以实际容器参数和磁盘策略为准。 |

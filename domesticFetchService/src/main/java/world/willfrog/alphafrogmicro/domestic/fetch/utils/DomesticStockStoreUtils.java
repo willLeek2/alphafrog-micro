@@ -7,8 +7,11 @@ import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.springframework.stereotype.Component;
-import world.willfrog.alphafrogmicro.common.dao.domestic.stock.*;
-import world.willfrog.alphafrogmicro.common.pojo.domestic.stock.*;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.stock.*;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.*;
+import world.willfrog.alphafrogmicro.market.persistence.revision.QuoteRevisionEquals;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 
 import java.math.BigDecimal;
@@ -20,9 +23,15 @@ import java.util.Set;
 @Slf4j
 public class DomesticStockStoreUtils {
     private final SqlSessionFactory sqlSessionFactory;
+    private final StockQuoteDao stockQuoteDao;
+    private final TransactionTemplate rowTransaction;
 
-    public DomesticStockStoreUtils(SqlSessionFactory sqlSessionFactory) {
+    public DomesticStockStoreUtils(SqlSessionFactory sqlSessionFactory,
+                                   StockQuoteDao stockQuoteDao,
+                                   PlatformTransactionManager transactionManager) {
         this.sqlSessionFactory = sqlSessionFactory;
+        this.stockQuoteDao = stockQuoteDao;
+        this.rowTransaction = new TransactionTemplate(transactionManager);
     }
 
 
@@ -176,14 +185,17 @@ public class DomesticStockStoreUtils {
             return -1;
         }
 
-        try ( SqlSession sqlSession = sqlSessionFactory.openSession(ExecutorType.BATCH) ) {
-            StockQuoteDao stockQuoteDao = sqlSession.getMapper(StockQuoteDao.class);
+        try {
             for (StockDaily stockDaily : stockDailyList) {
-                stockQuoteDao.insertStockDaily(stockDaily);
-                // 骨架行补齐：行已由每日指标/复权因子任务先写入时，这里把行情列写完整
-                stockQuoteDao.updateStockDailyQuoteColumns(stockDaily);
+                rowTransaction.executeWithoutResult(status -> {
+                    int inserted = stockQuoteDao.insertStockDaily(stockDaily);
+                    if (inserted == 1) {
+                        stockQuoteDao.updateStockDailyQuoteColumns(stockDaily);
+                    } else {
+                        overwriteQuoteColumnsIfChanged(stockDaily);
+                    }
+                });
             }
-            sqlSession.commit();
         } catch (Exception e) {
             log.error("Error occurred while storing stock daily data", e);
             return -2;
@@ -799,12 +811,18 @@ public class DomesticStockStoreUtils {
             return -1;
         }
 
-        try (SqlSession sqlSession = sqlSessionFactory.openSession(ExecutorType.BATCH)) {
-            StockQuoteDao dao = sqlSession.getMapper(StockQuoteDao.class);
+        try {
             for (StockDaily pojo : list) {
-                dao.insertDailyBasicOnConflictUpdate(pojo);
+                rowTransaction.executeWithoutResult(status -> {
+                    StockDaily locked = stockQuoteDao.lockByTsCodeAndTradeDate(pojo.getTsCode(), pojo.getTradeDate());
+                    if (locked == null) {
+                        stockQuoteDao.insertDailyBasicIfAbsent(pojo);
+                    } else if (Boolean.TRUE.equals(stockQuoteDao.dailyBasicChanged(pojo))) {
+                        stockQuoteDao.archiveCurrent(pojo.getTsCode(), pojo.getTradeDate());
+                        stockQuoteDao.updateDailyBasicAndBumpRevision(pojo);
+                    }
+                });
             }
-            sqlSession.commit();
         } catch (Exception e) {
             log.error("Error storing daily_basic data", e);
             return -2;
@@ -841,12 +859,18 @@ public class DomesticStockStoreUtils {
             return -1;
         }
 
-        try (SqlSession sqlSession = sqlSessionFactory.openSession(ExecutorType.BATCH)) {
-            StockQuoteDao dao = sqlSession.getMapper(StockQuoteDao.class);
+        try {
             for (StockDaily pojo : list) {
-                dao.insertAdjFactorOnConflictUpdate(pojo);
+                rowTransaction.executeWithoutResult(status -> {
+                    StockDaily locked = stockQuoteDao.lockByTsCodeAndTradeDate(pojo.getTsCode(), pojo.getTradeDate());
+                    if (locked == null) {
+                        stockQuoteDao.insertAdjFactorIfAbsent(pojo);
+                    } else if (!QuoteRevisionEquals.adjFactorEqual(locked, pojo)) {
+                        stockQuoteDao.archiveCurrent(pojo.getTsCode(), pojo.getTradeDate());
+                        stockQuoteDao.updateAdjFactorAndBumpRevision(pojo);
+                    }
+                });
             }
-            sqlSession.commit();
         } catch (Exception e) {
             log.error("Error storing adj_factor data", e);
             return -2;
@@ -1038,6 +1062,15 @@ public class DomesticStockStoreUtils {
         }
 
         return list.size();
+    }
+
+    private void overwriteQuoteColumnsIfChanged(StockDaily incoming) {
+        StockDaily locked = stockQuoteDao.lockByTsCodeAndTradeDate(incoming.getTsCode(), incoming.getTradeDate());
+        if (locked == null || QuoteRevisionEquals.quoteColumnsEqual(locked, incoming)) {
+            return;
+        }
+        stockQuoteDao.archiveCurrent(incoming.getTsCode(), incoming.getTradeDate());
+        stockQuoteDao.updateQuoteColumnsAndBumpRevision(incoming);
     }
 
     // Helper methods

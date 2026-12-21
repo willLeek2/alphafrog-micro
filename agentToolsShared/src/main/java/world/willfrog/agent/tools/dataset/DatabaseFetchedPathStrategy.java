@@ -12,7 +12,7 @@ import java.util.Objects;
  * <p>encoded_string = base32hex(sha256(type|tsCode|start|end|col1,col2,…)).substring(0, 16)
  * 字母表：RFC 4648 base32hex — 0123456789ABCDEFGHIJKLMNOPQRSTUV
  *
- * <p>V1 topic 列表：domestic_listed_asset / domestic_index / domestic_fund
+     * <p>V1 topic 列表：domestic_listed_asset / domestic_index / domestic_fund / us_listed_asset
  */
 public final class DatabaseFetchedPathStrategy {
 
@@ -29,9 +29,15 @@ public final class DatabaseFetchedPathStrategy {
     /**
      * 将 toolType 映射到 V1 topic。
      * 映射规则基于 spec §A.3：stock_* → domestic_listed_asset, index_* → domestic_index, fund_* → domestic_fund。
+     * us_stock_daily / fx_daily / crypto_daily 走 us_listed_asset，避免落到 domestic_listed_asset。
      */
     public static String resolveTopic(String toolType) {
         Objects.requireNonNull(toolType, "toolType 不能为 null");
+        if (toolType.startsWith("us_stock_") || toolType.startsWith("us_fund_")
+                || "fx_daily".equals(toolType) || "crypto_daily".equals(toolType)
+                || toolType.startsWith("fx_") || toolType.startsWith("crypto_")) {
+            return "us_listed_asset";
+        }
         if (toolType.startsWith("stock_")) {
             return "domestic_listed_asset";
         }
@@ -46,6 +52,16 @@ public final class DatabaseFetchedPathStrategy {
         }
         // Fallback for unknown toolTypes — keeps data accessible under a generic topic
         return "domestic_listed_asset";
+    }
+
+    /**
+     * 数据集路径与文件名用的代码：保留字母、数字、点号和连字符，使 {@code BRK-A.US} 不被改成 {@code BRK_A.US}。
+     */
+    public static String safeTsCode(String tsCode) {
+        if (tsCode == null || tsCode.isBlank()) {
+            return "data";
+        }
+        return tsCode.replaceAll("[^a-zA-Z0-9.-]", "_");
     }
 
     // ---- Encoded String ----

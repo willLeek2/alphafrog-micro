@@ -20,15 +20,28 @@
         <result property="createdAt" column="created_at"/>
         <result property="updatedAt" column="updated_at"/>
         <result property="extJson" column="ext_json"/>
+        <result property="decisionAt" column="decision_at"/>
+        <result property="decisionTimezone" column="decision_timezone"/>
+        <result property="engineVersion" column="engine_version"/>
+        <result property="dataSnapshotId" column="data_snapshot_id"/>
+        <result property="dataCutoffAt" column="data_cutoff_at"/>
+        <result property="inputVersion" column="input_version"/>
+        <result property="resultHash" column="result_hash"/>
+        <result property="attemptNo" column="attempt_no"/>
+        <result property="frozenInputJson" column="frozen_input_json"/>
     </resultMap>
 
     <insert id="insert" parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyBacktestRunPo"
             useGeneratedKeys="true" keyProperty="id" keyColumn="id">
         INSERT INTO alphafrog_strategy_backtest_run
-        (strategy_id, user_id, run_time, start_date, end_date, params_json, status, queued_at, ext)
+        (strategy_id, user_id, run_time, start_date, end_date, params_json, status, queued_at, ext,
+         decision_at, decision_timezone, engine_version, data_snapshot_id, data_cutoff_at,
+         input_version, result_hash, attempt_no, frozen_input_json)
         VALUES
         (#{strategyId}, #{userId}, #{runTime}, #{startDate}, #{endDate},
-         CAST(#{paramsJson} AS jsonb), #{status}, #{queuedAt}, CAST(#{extJson} AS jsonb))
+         CAST(#{paramsJson} AS jsonb), #{status}, #{queuedAt}, CAST(#{extJson} AS jsonb),
+         #{decisionAt}, #{decisionTimezone}, #{engineVersion}, #{dataSnapshotId}, #{dataCutoffAt},
+         #{inputVersion}, #{resultHash}, #{attemptNo}, #{frozenInputJson})
     </insert>
 
     <select id="findByIdAndUser" resultMap="StrategyBacktestRunResultMap">
@@ -46,7 +59,16 @@
                error_message,
                created_at,
                updated_at,
-               ext::text AS ext_json
+               ext::text AS ext_json,
+               decision_at,
+               decision_timezone,
+               engine_version,
+               data_snapshot_id,
+               data_cutoff_at,
+               input_version,
+               result_hash,
+               attempt_no,
+               frozen_input_json
         FROM alphafrog_strategy_backtest_run
         WHERE id = #{id}
           AND user_id = #{userId}
@@ -68,7 +90,16 @@
                error_message,
                created_at,
                updated_at,
-               ext::text AS ext_json
+               ext::text AS ext_json,
+               decision_at,
+               decision_timezone,
+               engine_version,
+               data_snapshot_id,
+               data_cutoff_at,
+               input_version,
+               result_hash,
+               attempt_no,
+               frozen_input_json
         FROM alphafrog_strategy_backtest_run
         WHERE strategy_id = #{strategyId}
           AND user_id = #{userId}
@@ -105,6 +136,25 @@
         SET status = #{status},
             finished_at = #{finishedAt},
             error_message = #{errorMessage},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+    </update>
+
+    <update id="markFinishedWithMetadata"
+            parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyBacktestRunPo">
+        UPDATE alphafrog_strategy_backtest_run
+        SET status = #{status},
+            finished_at = #{finishedAt},
+            error_message = #{errorMessage},
+            decision_at = #{decisionAt},
+            decision_timezone = #{decisionTimezone},
+            engine_version = #{engineVersion},
+            data_snapshot_id = #{dataSnapshotId},
+            data_cutoff_at = #{dataCutoffAt},
+            input_version = #{inputVersion},
+            result_hash = #{resultHash},
+            attempt_no = #{attemptNo},
             updated_at = CURRENT_TIMESTAMP
         WHERE id = #{id}
           AND user_id = #{userId}

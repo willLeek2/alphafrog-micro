@@ -114,6 +114,7 @@ public class ExperimentResultMetricAssembler {
             AgentRunCostMessage loaded = runs.getRunCost(GetAgentRunCostRequest.newBuilder()
                     .setUserId(caller.userId())
                     .setId(rootRunId)
+                    .setIsAdmin(caller.admin())
                     .build());
             if (loaded.getHasTotalCost()) {
                 cost = loaded.getTotalCost();

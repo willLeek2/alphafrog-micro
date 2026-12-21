@@ -567,11 +567,11 @@ build_runtime_image() {
   #    -- the image's SYSTEM python AND the compat venv -- that
   #    alphafrog_finance imports with the frozen version/apiVersion and the
   #    three method bindings exist VERBATIM. Any failure aborts the build.
-  if ! docker run --rm "$install_image_id" python /opt/alphafrog/build/smoke_runtime_image.py; then
+  if ! docker run --rm --user 10000:10001 "$install_image_id" python /opt/alphafrog/build/smoke_runtime_image.py; then
     echo "[pythonSandbox] ERROR: smoke gate FAILED under the image system python (fail-closed, Spec §12 R2-1)." >&2
     exit 1
   fi
-  if ! docker run --rm "$install_image_id" /sandbox/.sandbox-venv/bin/python /opt/alphafrog/build/smoke_runtime_image.py; then
+  if ! docker run --rm --user 10000:10001 "$install_image_id" /sandbox/.sandbox-venv/bin/python /opt/alphafrog/build/smoke_runtime_image.py; then
     echo "[pythonSandbox] ERROR: smoke gate FAILED under the compat venv (fail-closed, Spec §12 R2-1)." >&2
     exit 1
   fi

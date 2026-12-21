@@ -4,7 +4,7 @@ import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.IndexInfoDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.IndexInfoDao;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.DomesticIndexStoreUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.TuShareRequestUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexDailyFetchAllByDateRangeResponse;

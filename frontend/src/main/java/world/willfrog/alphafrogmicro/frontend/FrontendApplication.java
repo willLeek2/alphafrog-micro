@@ -10,7 +10,8 @@ import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityPro
 
 @SpringBootApplication(scanBasePackages = {
         "world.willfrog.alphafrogmicro.frontend",
-        "world.willfrog.alphafrogmicro.common"
+        "world.willfrog.alphafrogmicro.common",
+        "world.willfrog.agent.platform.capability"
 })
 @EnableDubbo
 @MapperScan({

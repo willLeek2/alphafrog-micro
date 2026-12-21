@@ -14,6 +14,9 @@ server:
   port: ${AGENT_LANGCHAIN_SERVER_PORT:50158}
 
 agent:
+  channels:
+    web-search:
+      allowed-providers: ${AF_AGENT_WEB_SEARCH_ALLOWED_PROVIDERS:external_info}
   langchain:
     provider:
       enabled: false
@@ -45,6 +48,15 @@ agent:
   # 监听器、polling observer、dump executor、磁盘 _dlq 与启动重放均不创建。
   workspace:
     export-enabled: ${AF_AGENT_WORKSPACE_EXPORT_ENABLED:false}
+    archive-enabled: ${AF_AGENT_WORKSPACE_ARCHIVE_ENABLED:false}
+    archive:
+      # 默认新加坡内网地址，与知识库、compose 一致。生产北京桶由环境变量切到 oss-cn-beijing-internal.aliyuncs.com。
+      oss-endpoint: ${AF_OSS_ENDPOINT:oss-ap-southeast-1-internal.aliyuncs.com}
+      oss-bucket: ${AF_OSS_BUCKET:}
+      oss-access-key-id: ${AF_OSS_ACCESS_KEY_ID:}
+      oss-access-key-secret: ${AF_OSS_ACCESS_KEY_SECRET:}
+      oss-prefix: ${AF_AGENT_WORKSPACE_ARCHIVE_OSS_PREFIX:alphafrog-sandbox-v1}
+      signed-url-ttl-seconds: ${AF_AGENT_WORKSPACE_ARCHIVE_SIGNED_URL_TTL_SECONDS:900}
   run:
     # rawRef 原文存储。root-dir 空白时由 RunRawRefLocalStore 按 AgentStoragePaths
     # 的 artifact 根解析到 /data/agent_artifacts/raw-ref，不落 java.io.tmpdir。
@@ -69,6 +81,9 @@ langchain4j:
 
 # Nacos 配置订阅：推送写本地文件 → LocalConfigLoader 热加载
 alphafrog:
+  rag:
+    feature-enabled: ${AF_RAG_FEATURE_ENABLED:false}
+    allowlist-user-ids: ${AF_RAG_ALLOWLIST_USER_IDS:}
   config:
     nacos:
       enabled: ${AF_CONFIG_NACOS_ENABLED:false}
@@ -83,9 +98,15 @@ alphafrog:
         - data-id: ${AF_CONFIG_NACOS_AGENT_LLM_DATA_ID:agent-llm.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_AGENT_LLM_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_SEARCH_LLM_DATA_ID:search-llm.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_EXTERNAL_INFO_SEARCH_LLM_CONFIG_FILE:}
         - data-id: ${AF_CONFIG_NACOS_PROMPT_OVERLAY_DATA_ID:agent-prompt-overlay.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_AGENT_PROMPT_OVERLAY_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_PYTHON_SANDBOX_DATA_ID:python-sandbox.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_AGENT_PYTHON_SANDBOX_CONFIG_FILE:}
 
 stress:
   test:

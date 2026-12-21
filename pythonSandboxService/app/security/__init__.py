@@ -21,6 +21,7 @@ from .containers import (
     reconcile_workspace_containers,
     verify_completed_task_container,
     verify_workspace_containers_stopped,
+    workspace_has_no_running_containers,
 )
 from .hardening import ConfigurationError, build_session_kwargs, validate_dynamic_install_safety
 from .session import TaskContainer, get_session_container_id, open_task_container
@@ -44,4 +45,5 @@ __all__ = [
     "verify_completed_task_container",
     "verify_container_identity",
     "verify_workspace_containers_stopped",
+    "workspace_has_no_running_containers",
 ]

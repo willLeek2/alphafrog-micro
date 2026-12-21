@@ -57,7 +57,7 @@ public class AgentSseController {
         }
 
         SseEmitter emitter = new SseEmitter(-1L);
-        sseService.connect(runId, caller.userId(), caller.admin(),
+        sseService.connect(runId, caller.userId(), caller.observabilityTier(),
                 resolveResumeAfterSeq(afterSeq, lastEventId), emitter);
         return emitter;
     }

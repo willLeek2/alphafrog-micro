@@ -17,7 +17,36 @@ logger = logging.getLogger(__name__)
 # Verbatim dynamic keys accepted in python-sandbox.json / Nacos payloads
 # (Spec §7.2, frozen contract §13).
 KEY_CONTAINER_MAX_CONCURRENCY = "containerMaxConcurrency"
-KNOWN_DYNAMIC_KEYS = frozenset({KEY_CONTAINER_MAX_CONCURRENCY, *OUTPUT_LIMIT_KEYS})
+ARCHIVE_DYNAMIC_KEYS = frozenset({
+    "archiveSoftLimitBytes",
+    "archiveRejectLimitBytes",
+    "archiveUnpackMaxBytes",
+    "archiveMaxEntries",
+    "workspaceVersionMaxCount",
+    "archiveRetentionDays",
+    "archiveSignedUrlTtlSeconds",
+})
+KNOWN_DYNAMIC_KEYS = frozenset({KEY_CONTAINER_MAX_CONCURRENCY, *OUTPUT_LIMIT_KEYS, *ARCHIVE_DYNAMIC_KEYS})
+
+DEFAULT_ARCHIVE_LIMITS: dict[str, int] = {
+    "archiveSoftLimitBytes": 1 << 30,
+    "archiveRejectLimitBytes": 2 << 30,
+    "archiveUnpackMaxBytes": 4 << 30,
+    "archiveMaxEntries": 10000,
+    "workspaceVersionMaxCount": 3,
+    "archiveRetentionDays": 30,
+    "archiveSignedUrlTtlSeconds": 900,
+}
+
+_ARCHIVE_FIELD_BY_KEY: dict[str, str] = {
+    "archiveSoftLimitBytes": "archive_soft_limit_bytes",
+    "archiveRejectLimitBytes": "archive_reject_limit_bytes",
+    "archiveUnpackMaxBytes": "archive_unpack_max_bytes",
+    "archiveMaxEntries": "archive_max_entries",
+    "workspaceVersionMaxCount": "workspace_version_max_count",
+    "archiveRetentionDays": "archive_retention_days",
+    "archiveSignedUrlTtlSeconds": "archive_signed_url_ttl_seconds",
+}
 
 # Source revision of the effective dynamic config before any Nacos payload has
 # been applied (contract §13: the task snapshot fixes the source revision).
@@ -48,6 +77,13 @@ class _DynamicConfigSnapshot:
     stderr_max_bytes: int
     record_channel_max_bytes: int
     record_channel_max_records: int
+    archive_soft_limit_bytes: int
+    archive_reject_limit_bytes: int
+    archive_unpack_max_bytes: int
+    archive_max_entries: int
+    workspace_version_max_count: int
+    archive_retention_days: int
+    archive_signed_url_ttl_seconds: int
     source_revision: str
 
 
@@ -136,10 +172,15 @@ class DynamicSandboxConfig:
                 )
                 value = ceiling
             values[field] = value
+        archive_values = {
+            field: DEFAULT_ARCHIVE_LIMITS[key]
+            for key, field in _ARCHIVE_FIELD_BY_KEY.items()
+        }
         return _DynamicConfigSnapshot(
             container_max_concurrency=config.container_max_concurrency,
             source_revision=STATIC_DEFAULT_SOURCE_REVISION,
             **values,
+            **archive_values,
         )
 
     # ------------------------------------------------------------------
@@ -176,6 +217,20 @@ class DynamicSandboxConfig:
             "recordChannelMaxBytes": snapshot.record_channel_max_bytes,
             "recordChannelMaxRecords": snapshot.record_channel_max_records,
             "sourceRevision": snapshot.source_revision,
+        }
+
+    def archive_snapshot(self) -> dict[str, int]:
+        """Return the live archive limits from the last-known-good snapshot."""
+        with self._lock:
+            snapshot = self._snapshot
+        return {
+            "archiveSoftLimitBytes": snapshot.archive_soft_limit_bytes,
+            "archiveRejectLimitBytes": snapshot.archive_reject_limit_bytes,
+            "archiveUnpackMaxBytes": snapshot.archive_unpack_max_bytes,
+            "archiveMaxEntries": snapshot.archive_max_entries,
+            "workspaceVersionMaxCount": snapshot.workspace_version_max_count,
+            "archiveRetentionDays": snapshot.archive_retention_days,
+            "archiveSignedUrlTtlSeconds": snapshot.archive_signed_url_ttl_seconds,
         }
 
     # ------------------------------------------------------------------
@@ -271,6 +326,11 @@ class DynamicSandboxConfig:
                 raw = payload[key]
                 if not _is_plain_int(raw) or raw < 0:
                     errors.append(f"{key}={raw!r} must be an int >= 0")
+        for key in ARCHIVE_DYNAMIC_KEYS:
+            if key in payload:
+                raw = payload[key]
+                if not _is_plain_int(raw) or raw < 0:
+                    errors.append(f"{key}={raw!r} must be an int >= 0")
         if errors:
             logger.warning(
                 "DYNAMIC_CONFIG_REJECTED whole payload, %d invalid key(s): %s; "
@@ -299,6 +359,9 @@ class DynamicSandboxConfig:
                         clamps.append((key, value, getattr(base, field), ceiling))
                         value = ceiling
                     changes[field] = value
+            for key, field in _ARCHIVE_FIELD_BY_KEY.items():
+                if key in payload:
+                    changes[field] = payload[key]
             if not changes:
                 # No known keys present (empty or unknown-only payload): keep
                 # the last-known-good snapshot including its revision.

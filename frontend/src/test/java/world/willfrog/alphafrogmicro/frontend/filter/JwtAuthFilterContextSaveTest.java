@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.frontend.filter;
 
+import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import jakarta.servlet.FilterChain;
@@ -61,7 +62,7 @@ class JwtAuthFilterContextSaveTest {
     @Test
     void shouldSaveSecurityContextToRequestWhenJwtValidAndUserActive() throws Exception {
         String token = signToken("stress_test_1");
-        when(authService.checkIfLoggedIn("stress_test_1")).thenReturn(true);
+        when(authService.isAccessTokenAccepted(any(Claims.class))).thenReturn(true);
         when(authService.isUserActive("stress_test_1")).thenReturn(true);
 
         MockHttpServletRequest request = new MockHttpServletRequest();
@@ -86,7 +87,7 @@ class JwtAuthFilterContextSaveTest {
     @Test
     void shouldNotSaveSecurityContextWhenLoginStatusMissing() throws Exception {
         String token = signToken("offline_user");
-        when(authService.checkIfLoggedIn("offline_user")).thenReturn(false);
+        when(authService.isAccessTokenAccepted(any(Claims.class))).thenReturn(false);
 
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setRequestURI("/api/agent/runs/run-1/stream");
@@ -98,7 +99,7 @@ class JwtAuthFilterContextSaveTest {
 
         assertNull(SecurityContextHolder.getContext().getAuthentication());
         assertNull(request.getAttribute(RequestAttributeSecurityContextRepository.DEFAULT_REQUEST_ATTR_NAME));
-        verify(authService).checkIfLoggedIn("offline_user");
+        verify(authService).isAccessTokenAccepted(any(Claims.class));
     }
 
     private String signToken(String subject) {

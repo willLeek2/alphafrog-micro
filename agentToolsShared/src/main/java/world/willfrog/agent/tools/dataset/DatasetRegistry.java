@@ -153,7 +153,7 @@ public class DatasetRegistry {
 
     public void registerDataset(String type, String tsCode, String startDate, String endDate,
                                 List<String> columns, String datasetId, int rowCount) {
-        String safeTsCode = tsCode != null ? tsCode.replaceAll("[^a-zA-Z0-9.]", "_") : "data";
+        String safeTsCode = DatabaseFetchedPathStrategy.safeTsCode(tsCode);
         registerDataset(type, tsCode, startDate, endDate, columns, datasetId, rowCount, "csv",
                 safeTsCode + ".csv");
     }
@@ -782,9 +782,10 @@ public class DatasetRegistry {
     static Path resolveDatasetDir(String databaseFetchedPath, String type, String tsCode,
                                    String startDate, String endDate, List<String> columns) {
         String topic = DatabaseFetchedPathStrategy.resolveTopic(type);
-        String encodedStr = DatabaseFetchedPathStrategy.encodedString(type, tsCode, startDate, endDate, columns);
+        String safeTsCode = DatabaseFetchedPathStrategy.safeTsCode(tsCode);
+        String encodedStr = DatabaseFetchedPathStrategy.encodedString(type, safeTsCode, startDate, endDate, columns);
         return DatabaseFetchedPathStrategy.resolveDataPath(
-                Paths.get(databaseFetchedPath), topic, tsCode, encodedStr);
+                Paths.get(databaseFetchedPath), topic, safeTsCode, encodedStr);
     }
 
     private String buildQueryKey(String type, String tsCode, String startDate, String endDate, List<String> columns) {

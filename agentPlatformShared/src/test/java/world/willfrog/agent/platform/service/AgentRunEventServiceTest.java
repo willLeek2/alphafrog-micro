@@ -12,14 +12,27 @@ import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.workflow.PlanExecutionMode;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -108,6 +121,200 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         assertTrue(String.valueOf(envelope.get("createdAt")).contains("T"));
     }
 
+
+    @Test
+    void publishLiveOnly_usesSeqZeroAndRedisOnlyWithoutDatabaseWrite() throws Exception {
+        service.publishLiveOnly("r1", "ANSWER_DELTA", Map.of("delta", "你好"));
+
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(redisTemplate).convertAndSend(eq("agent:events:r1"), payloadCaptor.capture());
+        Map<?, ?> envelope = objectMapper.readValue(payloadCaptor.getValue(), Map.class);
+        assertEquals("r1", envelope.get("runId"));
+        assertEquals(0, ((Number) envelope.get("seq")).intValue());
+        assertEquals("ANSWER_DELTA", envelope.get("eventType"));
+        assertTrue(String.valueOf(envelope.get("payloadJson")).contains("你好"));
+        String createdAt = String.valueOf(envelope.get("createdAt"));
+        assertTrue(createdAt.endsWith("Z"), "live event timestamps must use UTC Z: " + createdAt);
+
+        verify(redisTemplate, never()).opsForValue();
+        verify(eventRedisStore, never()).append(any());
+        verify(eventMapper, never()).insert(any());
+        verify(runMapper, never()).findByIdAndUser(anyString(), anyString());
+    }
+
+    private Map<String, String> stubInMemoryClaimStore() {
+        Map<String, String> store = new ConcurrentHashMap<>();
+        org.mockito.Mockito.lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        org.mockito.Mockito.lenient().when(valueOperations.setIfAbsent(anyString(), anyString(), any(Duration.class)))
+                .thenAnswer(invocation -> store.putIfAbsent(
+                        invocation.getArgument(0), invocation.getArgument(1)) == null);
+        org.mockito.Mockito.lenient().when(redisTemplate.execute(
+                org.mockito.ArgumentMatchers.<org.springframework.data.redis.core.script.RedisScript>any(),
+                org.mockito.ArgumentMatchers.<List<String>>any(),
+                org.mockito.ArgumentMatchers.<Object>any())).thenAnswer(invocation -> {
+                    List<?> keys = invocation.getArgument(1);
+                    Object args = invocation.getArguments().length > 2 ? invocation.getArguments()[2] : null;
+                    Object rawToken = args instanceof Object[] array && array.length > 0 ? array[0] : args;
+                    String token = String.valueOf(rawToken);
+                    String key = String.valueOf(keys.get(0));
+                    return store.remove(key, token) ? 1L : 0L;
+                });
+        return store;
+    }
+
+    @Test
+    void answerStreamClaim_onlyOneConcurrentFinalAnswerWinsAndFollowUpCanClaimAfterRelease() throws Exception {
+        Map<String, String> store = stubInMemoryClaimStore();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        Callable<String> claim = () -> {
+            start.await();
+            return service.tryClaimAnswerStream("r1");
+        };
+        try {
+            Future<String> first = pool.submit(claim);
+            Future<String> second = pool.submit(claim);
+            start.countDown();
+            String tokenA = first.get(2, TimeUnit.SECONDS);
+            String tokenB = second.get(2, TimeUnit.SECONDS);
+            assertTrue((tokenA != null) ^ (tokenB != null), "exactly one concurrent final answer may stream");
+            String holder = tokenA != null ? tokenA : tokenB;
+
+            service.releaseAnswerStreamClaim("r1", "wrong-token");
+            assertNotNull(store.get("agent:answer_stream:claim:r1"), "wrong token must not delete claim");
+            service.releaseAnswerStreamClaim("r1", holder);
+            assertNull(store.get("agent:answer_stream:claim:r1"));
+
+            String followUp = service.tryClaimAnswerStream("r1");
+            assertNotNull(followUp, "follow-up final answer may stream after previous round released");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void answerStreamClaim_afterHolderCrashAndClaimKeyExpiresNextRoundCanClaim() {
+        Map<String, String> store = stubInMemoryClaimStore();
+        String holder = service.tryClaimAnswerStream("r2");
+        assertNotNull(holder);
+        assertNull(service.tryClaimAnswerStream("r2"), "still held by crashed worker before ttl expiry");
+
+        // 持有者异常退出没有释放；模拟有效期到期后键自动消失。
+        store.remove("agent:answer_stream:claim:r2");
+        assertNotNull(service.tryClaimAnswerStream("r2"), "next round can claim after expiry");
+    }
+
+    @Test
+    void tryClaimAnswerStream_usesSetIfAbsentWithTtlAndReturnsToken() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("agent:answer_stream:claim:r1"), anyString(),
+                eq(Duration.ofSeconds(300)))).thenReturn(true);
+
+        String token = service.tryClaimAnswerStream("r1");
+
+        assertNotNull(token);
+        verify(valueOperations).setIfAbsent(eq("agent:answer_stream:claim:r1"), eq(token),
+                eq(Duration.ofSeconds(300)));
+    }
+
+    @Test
+    void tryClaimAnswerStream_returnsNullWhenAlreadyClaimedOrRedisFails() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("agent:answer_stream:claim:r1"), anyString(),
+                eq(Duration.ofSeconds(300)))).thenReturn(false);
+        assertNull(service.tryClaimAnswerStream("r1"));
+
+        when(valueOperations.setIfAbsent(eq("agent:answer_stream:claim:r2"), anyString(),
+                eq(Duration.ofSeconds(300)))).thenThrow(new RuntimeException("redis down"));
+        assertNull(service.tryClaimAnswerStream("r2"));
+        assertNull(service.tryClaimAnswerStream(" "));
+    }
+
+    @Test
+    void releaseAnswerStreamClaim_deletesOnlyWhenTokenStillMatches() {
+        service.releaseAnswerStreamClaim("r1", "token-1");
+
+        ArgumentCaptor<RedisScript> scriptCaptor = ArgumentCaptor.forClass(RedisScript.class);
+        verify(redisTemplate).execute(scriptCaptor.capture(),
+                eq(List.of("agent:answer_stream:claim:r1")), eq("token-1"));
+        String script = String.valueOf(scriptCaptor.getValue().getScriptAsString());
+        assertTrue(script.contains("redis.call('get', KEYS[1]) == ARGV[1]"), "release must compare holder token");
+        assertTrue(script.contains("redis.call('del', KEYS[1])"), "release must delete atomically in the same script");
+    }
+
+    @Test
+    void renewAnswerStreamClaim_comparesHolderAndExtendsTtlWithAtomicLua() {
+        when(redisTemplate.execute(any(RedisScript.class),
+                eq(List.of("agent:answer_stream:claim:r1")), eq("token-1"), eq("300000"))).thenReturn(1L);
+
+        assertTrue(service.renewAnswerStreamClaim("r1", "token-1"));
+
+        ArgumentCaptor<RedisScript> scriptCaptor = ArgumentCaptor.forClass(RedisScript.class);
+        verify(redisTemplate).execute(scriptCaptor.capture(),
+                eq(List.of("agent:answer_stream:claim:r1")), eq("token-1"), eq("300000"));
+        String script = String.valueOf(scriptCaptor.getValue().getScriptAsString());
+        assertTrue(script.contains("redis.call('get', KEYS[1]) == ARGV[1]"), "renewal must compare holder token");
+        assertTrue(script.contains("redis.call('pexpire', KEYS[1], ARGV[2])"), "renewal must extend ttl");
+    }
+
+    @Test
+    void renewAnswerStreamClaim_returnsFalseWhenKeyMissingOrTokenReplaced() {
+        when(redisTemplate.execute(any(RedisScript.class),
+                eq(List.of("agent:answer_stream:claim:r1")), eq("old-token"), eq("300000"))).thenReturn(0L);
+
+        assertFalse(service.renewAnswerStreamClaim("r1", "old-token"));
+        assertFalse(service.renewAnswerStreamClaim("r1", " "));
+        assertFalse(service.renewAnswerStreamClaim(null, "token-1"));
+    }
+
+    @Test
+    void answerStreamClaimRenewal_stopsAfterClaimLostOrClosed() throws Exception {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            AtomicInteger calls = new AtomicInteger();
+            CountDownLatch firstRenewed = new CountDownLatch(1);
+            when(redisTemplate.execute(any(RedisScript.class),
+                    eq(List.of("agent:answer_stream:claim:r1")), eq("token-1"), eq("300000")))
+                    .thenAnswer(invocation -> {
+                        int call = calls.incrementAndGet();
+                        if (call == 1) {
+                            firstRenewed.countDown();
+                            return 1L;
+                        }
+                        return 0L;
+                    });
+            AutoCloseable renewal = service.startAnswerStreamClaimRenewal("r1", "token-1", scheduler, 15);
+            assertTrue(firstRenewed.await(2, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (calls.get() < 2 && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertTrue(calls.get() >= 2, "renewal must run periodically");
+            int callsAfterLoss = calls.get();
+            Thread.sleep(90);
+            assertEquals(callsAfterLoss, calls.get(), "renewal must stop after key lost or token replaced");
+            renewal.close();
+
+            CountDownLatch activeRenewal = new CountDownLatch(1);
+            AtomicInteger activeCalls = new AtomicInteger();
+            when(redisTemplate.execute(any(RedisScript.class),
+                    eq(List.of("agent:answer_stream:claim:r2")), eq("token-2"), eq("300000")))
+                    .thenAnswer(invocation -> {
+                        activeCalls.incrementAndGet();
+                        activeRenewal.countDown();
+                        return 1L;
+                    });
+            AutoCloseable active = service.startAnswerStreamClaimRenewal("r2", "token-2", scheduler, 15);
+            assertTrue(activeRenewal.await(2, TimeUnit.SECONDS));
+            active.close();
+            Thread.sleep(60);
+            int callsAfterClose = activeCalls.get();
+            Thread.sleep(90);
+            assertEquals(callsAfterClose, activeCalls.get(), "renewal must stop after close");
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
 
     @Test
     void append_shouldNotFailWhenLivePublishFails() {
@@ -340,6 +547,124 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
     }
 
     @Test
+    void createRunFreezesRestoreObjectKeyFromVersionRow() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper versions =
+                org.mockito.Mockito.mock(world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper.class);
+        ReflectionTestUtils.setField(service, "workspaceArchiveVersionMapper", versions);
+        world.willfrog.agent.platform.entity.WorkspaceArchiveVersion version =
+                new world.willfrog.agent.platform.entity.WorkspaceArchiveVersion();
+        version.setVersionId("11111111-1111-1111-1111-111111111111");
+        version.setLogicalWorkspaceId("22222222-2222-2222-2222-222222222222");
+        version.setUserId("u-restore");
+        version.setObjectKey("alphafrog-sandbox-v1/run-old/2026-01-01T00:00:00Z.tgz");
+        version.setArchiveSha256("abc123");
+        version.setStatus("READY");
+        when(versions.findById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
+        when(runMapper.findByIdAndUserForDeployment(
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run("r-restore", "u-restore"));
+
+        service.createRun("u-restore", "hello", "{}", "restore-idem", "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID,
+                null, "DUAL_POOL_V2", false, false, null,
+                "11111111-1111-1111-1111-111111111111", null);
+
+        ArgumentCaptor<AgentRun> runCaptor = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).insert(runCaptor.capture());
+        var ext = objectMapper.readTree(runCaptor.getValue().getExt());
+        assertEquals("11111111-1111-1111-1111-111111111111",
+                ext.path("workspace_restore_version_id").asText());
+        assertEquals("alphafrog-sandbox-v1/run-old/2026-01-01T00:00:00Z.tgz",
+                ext.path("workspace_restore_object_key").asText());
+        assertEquals("abc123", ext.path("workspace_restore_sha256").asText());
+        assertEquals("22222222-2222-2222-2222-222222222222",
+                ext.path("workspace_restore_logical_workspace_id").asText());
+    }
+
+    @Test
+    void createRunRejectsCrossAccountRestore() {
+        world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper versions =
+                org.mockito.Mockito.mock(world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper.class);
+        ReflectionTestUtils.setField(service, "workspaceArchiveVersionMapper", versions);
+        world.willfrog.agent.platform.entity.WorkspaceArchiveVersion version =
+                new world.willfrog.agent.platform.entity.WorkspaceArchiveVersion();
+        version.setVersionId("11111111-1111-1111-1111-111111111111");
+        version.setLogicalWorkspaceId("22222222-2222-2222-2222-222222222222");
+        version.setUserId("other-user");
+        version.setObjectKey("alphafrog-sandbox-v1/run-old/v.tgz");
+        version.setArchiveSha256("abc123");
+        version.setStatus("READY");
+        when(versions.findById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
+
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () ->
+                service.createRun("u-restore", "hello", "{}", null, "m", "e",
+                        false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID,
+                        null, "DUAL_POOL_V2", false, false, null,
+                        "11111111-1111-1111-1111-111111111111", null));
+        assertTrue(thrown.getMessage().contains("跨账号"));
+        verify(runMapper, never()).insert(any());
+    }
+
+    @Test
+    void createRunResolvesLatestRecoverableVersionFromLogicalWorkspaceId() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper versions =
+                org.mockito.Mockito.mock(world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper.class);
+        ReflectionTestUtils.setField(service, "workspaceArchiveVersionMapper", versions);
+        world.willfrog.agent.platform.entity.WorkspaceArchiveVersion version =
+                new world.willfrog.agent.platform.entity.WorkspaceArchiveVersion();
+        version.setVersionId("33333333-3333-3333-3333-333333333333");
+        version.setLogicalWorkspaceId("22222222-2222-2222-2222-222222222222");
+        version.setUserId("u-restore");
+        version.setObjectKey("alphafrog-sandbox-v1/run-latest/v.tgz");
+        version.setArchiveSha256("def456");
+        version.setStatus("PARTIAL");
+        when(versions.findLatestRecoverable("22222222-2222-2222-2222-222222222222")).thenReturn(version);
+        when(runMapper.findByIdAndUserForDeployment(
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run("r-restore-logical", "u-restore"));
+
+        service.createRun("u-restore", "hello", "{}", null, "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID,
+                null, "DUAL_POOL_V2", false, false, null,
+                null, "22222222-2222-2222-2222-222222222222");
+
+        ArgumentCaptor<AgentRun> runCaptor = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).insert(runCaptor.capture());
+        var ext = objectMapper.readTree(runCaptor.getValue().getExt());
+        assertEquals("33333333-3333-3333-3333-333333333333",
+                ext.path("workspace_restore_version_id").asText());
+        assertEquals("alphafrog-sandbox-v1/run-latest/v.tgz",
+                ext.path("workspace_restore_object_key").asText());
+        verify(versions, never()).findById(anyString());
+    }
+
+    @Test
+    void createChildRunStripsCopiedWorkspaceRestoreFields() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        AgentRun parent = run("parent-restore", "u-restore");
+        parent.setSchedulerVersion("DUAL_POOL_V2");
+        parent.setExt(objectMapper.writeValueAsString(Map.of(
+                "user_goal", "hello",
+                "context_json", "{}",
+                "workspace_restore_version_id", "11111111-1111-1111-1111-111111111111",
+                "workspace_restore_object_key", "alphafrog-sandbox-v1/run-old/v.tgz",
+                "workspace_restore_sha256", "abc123",
+                "workspace_restore_logical_workspace_id", "22222222-2222-2222-2222-222222222222",
+                "workspace_restore_parent_version_id", "11111111-1111-1111-1111-111111111111")));
+
+        AgentRun child = createChild(parent, "child-restore",
+                member(1, "branch-a", 0, 2, 3, 0, "call-a"));
+        var ext = objectMapper.readTree(child.getExt());
+        ext.fieldNames().forEachRemaining(name ->
+                assertFalse(name.startsWith("workspace_restore_"), name));
+    }
+
+    @Test
     void newRunFreezesLatestNacosWorkspaceSwitchAndFailsClosedBeforeSync() throws Exception {
         ReflectionTestUtils.setField(service, "pythonWorkspaceEnabled", true);
         AgentLlmProperties disabled = objectMapper.readValue(
@@ -439,5 +764,129 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         verify(runMapper).insert(runCaptor.capture());
         Map<?, ?> ext = objectMapper.readValue(runCaptor.getValue().getExt(), Map.class);
         assertEquals(true, ext.get("generate_artifacts"));
+    }
+
+    @Test
+    void createRunMergesCapabilitySnapshotAndSetsFirstTurn() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        when(runMapper.findByIdAndUserForDeployment(
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run("r-cap", "u-cap"));
+
+        service.createRun("u-cap", "hello", "{}", "idem-cap", "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID,
+                DEPLOYMENT_GENERATION_ID, "lane-a", "DUAL_POOL_V2", false, false,
+                Map.of("role_key", "strategy_backtest",
+                        "allowed_tools", List.of("queryMarketDb", "searchWeb"),
+                        "default_tool_call_budget", 50));
+
+        ArgumentCaptor<AgentRun> runCaptor = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).insert(runCaptor.capture());
+        Map<?, ?> ext = objectMapper.readValue(runCaptor.getValue().getExt(), Map.class);
+        assertEquals(1, ext.get("turn_generation"));
+        assertEquals("strategy_backtest", ext.get("role_key"));
+        assertEquals(false, ext.get("is_admin"));
+        Assertions.assertTrue(((List<?>) ext.get("allowed_tools")).contains("queryMarketDb"));
+    }
+
+    @Test
+    void refreshCapabilitySnapshotIncrementsTurnGeneration() throws Exception {
+        AgentRun existing = run("r1", "u1");
+        existing.setExt("{\"allowed_tools\":[\"searchWeb\"],\"turn_generation\":1,\"role_key\":\"general_research\"}");
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(existing);
+        when(runMapper.updateExt(eq("r1"), eq("u1"), anyString())).thenReturn(1);
+
+        service.refreshCapabilitySnapshot("r1", "u1", Map.of(
+                "role_key", "info_collection",
+                "allowed_tools", List.of("searchWeb")));
+
+        ArgumentCaptor<String> extCaptor = ArgumentCaptor.forClass(String.class);
+        verify(runMapper).updateExt(eq("r1"), eq("u1"), extCaptor.capture());
+        Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
+        assertEquals(2, ext.get("turn_generation"));
+        assertEquals("info_collection", ext.get("role_key"));
+    }
+
+    @Test
+    void extractRunConfig_shouldIntersectSavedSourcesWithPermissionSnapshot() throws Exception {
+        String contextJson = objectMapper.writeValueAsString(Map.of(
+                "config", Map.of(
+                        "webSearch", Map.of(
+                                "enabled", true,
+                                "sources", List.of("external_info", "removed_provider")
+                        ),
+                        "smartRetrieval", Map.of(
+                                "enabled", true,
+                                "sources", List.of("announcement", "research_report")
+                        )
+                )
+        ));
+        String extJson = objectMapper.writeValueAsString(Map.of(
+                "context_json", contextJson,
+                "allowed_search_sources", List.of("external_info"),
+                "allowed_retrieval_sources", List.of("announcement")
+        ));
+
+        AgentRunEventService.RunConfig config = service.extractRunConfig(extJson);
+
+        assertTrue(config.webSearchEnabled());
+        assertEquals(List.of("external_info"), config.webSearchSources());
+        assertTrue(config.smartRetrievalEnabled());
+        assertEquals(List.of("announcement"), config.retrievalSources());
+    }
+
+    @Test
+    void extractRunConfig_shouldDisableSmartRetrievalWhenSnapshotAllowsNoRagSource() throws Exception {
+        String contextJson = objectMapper.writeValueAsString(Map.of(
+                "config", Map.of(
+                        "smartRetrieval", Map.of(
+                                "enabled", true,
+                                "sources", List.of("announcement")
+                        )
+                )
+        ));
+        String extJson = objectMapper.writeValueAsString(Map.of(
+                "context_json", contextJson,
+                "allowed_retrieval_sources", List.of()
+        ));
+
+        AgentRunEventService.RunConfig config = service.extractRunConfig(extJson);
+
+        assertFalse(config.smartRetrievalEnabled());
+        assertTrue(config.retrievalSources().isEmpty());
+    }
+
+    @Test
+    void extractRunConfig_shouldDisableLegacyWebSearchWhenNoSavedSourcesOrSnapshot() throws Exception {
+        // 升级前创建的旧运行只有 webSearch.enabled，没有 sources，也没有权限快照里的允许来源；
+        // 按未选来源不调用、不扣费的规则从严处理：来源为空，工具层拒绝执行。
+        String contextJson = objectMapper.writeValueAsString(Map.of(
+                "config", Map.of("webSearch", Map.of("enabled", true))
+        ));
+        String extJson = objectMapper.writeValueAsString(Map.of("context_json", contextJson));
+
+        AgentRunEventService.RunConfig config = service.extractRunConfig(extJson);
+
+        assertTrue(config.webSearchEnabled());
+        assertTrue(config.webSearchSources().isEmpty());
+        assertFalse(config.smartRetrievalEnabled());
+    }
+
+    @Test
+    void extractRunConfig_shouldKeepSavedSourcesWhenSnapshotMissing() throws Exception {
+        String contextJson = objectMapper.writeValueAsString(Map.of(
+                "config", Map.of(
+                        "webSearch", Map.of("enabled", true, "sources", List.of("external_info")),
+                        "smartRetrieval", Map.of("enabled", true, "sources", List.of("announcement", "research_report"))
+                )
+        ));
+        String extJson = objectMapper.writeValueAsString(Map.of("context_json", contextJson));
+
+        AgentRunEventService.RunConfig config = service.extractRunConfig(extJson);
+
+        assertEquals(List.of("external_info"), config.webSearchSources());
+        assertTrue(config.smartRetrievalEnabled());
+        assertEquals(List.of("announcement", "research_report"), config.retrievalSources());
     }
 }

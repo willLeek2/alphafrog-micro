@@ -145,6 +145,7 @@ public class AdminServiceImplCreateAdminTest {
         assertEquals(Arrays.asList(EXISTING_ADMIN, NEW_ADMIN), listedUsernames());
         User created = users.find(NEW_ADMIN);
         assertEquals(Integer.valueOf(1127), created.getUserType());
+        assertEquals("internal_admin", created.getRoleKey());
         assertEquals("ACTIVE", created.getStatus());
         assertEquals("second-admin@example.com", created.getEmail());
         assertEquals(Collections.singletonList(STRONG_PASSWORD), passwordEncoder.rawPasswords);

@@ -1,0 +1,39 @@
+{
+  "dataType": "tiingo_us_window1",
+  "label": "Tiingo 美东 20:15 窗口：代码表、交易日历、美股日线",
+  "description": "下载 supported_tickers.zip，写入美股与共同基金档案，用 SPY.US 生成 NYSE/NASDAQ 日历，并按游标拉取美股日线",
+  "serviceModule": "tiingoUsMarketFetchJob",
+  "taskVariants": [
+    {
+      "subType": 1,
+      "label": "当天增量与历史回补",
+      "description": "执行窗口一：代码表过滤、日历、美股日线增量与分段历史回补",
+      "requiredParams": [],
+      "optionalParams": ["start_date", "end_date", "ts_code"],
+      "paramDefs": {
+        "start_date": {
+          "label": "开始日期",
+          "description": "可选，覆盖单只标的回补起始日，格式 yyyy-MM-dd",
+          "type": "string",
+          "format": "yyyy-MM-dd",
+          "default": null
+        },
+        "end_date": {
+          "label": "结束日期",
+          "description": "可选，覆盖单只标的回补结束日，格式 yyyy-MM-dd",
+          "type": "string",
+          "format": "yyyy-MM-dd",
+          "default": null
+        },
+        "ts_code": {
+          "label": "标的代码",
+          "description": "可选，只处理一只美股代码，例如 AAPL.US 或 BRK-A.US",
+          "type": "string",
+          "default": null
+        }
+      },
+      "specialFlags": []
+    }
+  ],
+  "taskSetVariants": []
+}

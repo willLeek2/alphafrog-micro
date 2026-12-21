@@ -224,7 +224,7 @@
     "execution": {
       "mode": "LINEAR_WORKFLOW",
       "maxTokens": 20000,
-      "maxToolCalls": 20,
+      "maxToolCalls": 60,
       "maxToolCallsPerSubAgent": 10,
       "maxRetriesPerTodo": 3,
       "maxStaticRecoveryRetries": 2,
@@ -244,7 +244,7 @@
     "runBudget": {
       "maxWallClockMs": 1200000,
       "maxLlmCalls": 80,
-      "maxToolCalls": 120,
+      "maxToolCalls": 150,
       "maxTokens": 600000,
       "maxHttpAttemptsPerLogicalCall": 3
     },

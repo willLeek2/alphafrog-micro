@@ -1,10 +1,10 @@
 bash domesticFetchService/docker_build.sh
-bash domesticFundService/docker_build.sh
-bash domesticIndexService/docker_build.sh
-bash domesticStockService/docker_build.sh
-bash domesticListedAssetService/docker_build.sh
+bash onExchangeAssetService/docker_build.sh
+bash offExchangeAssetService/docker_build.sh
 bash adminService/docker_build.sh
 bash portfolioService/docker_build.sh
+bash agentLangchainService/docker_build.sh
+bash externalInfoService/docker_build.sh
 bash pythonSandboxService/docker_build.sh
 bash pythonSandboxGatewayService/docker_build.sh
 bash frontend/docker_build.sh

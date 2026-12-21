@@ -6,6 +6,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.artifact.AgentRunArtifact;
+import world.willfrog.agent.platform.artifact.ArtifactFilenameSanitizer;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunArtifactMapper;
 import world.willfrog.agent.platform.service.AgentArtifactService;
@@ -28,15 +29,20 @@ import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 @RequiredArgsConstructor
 public class LangchainArtifactFacadeService {
 
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
+    private static final long RUN_OUTPUT_NAME_CACHE_MS = 3000L;
+    private final ConcurrentHashMap<String, CachedRunOutputNames> runOutputNameCache = new ConcurrentHashMap<>();
 
     private final LangchainRunReadService runReadService;
     private final AgentArtifactService artifactService;
@@ -55,8 +61,12 @@ public class LangchainArtifactFacadeService {
             return ListAgentArtifactsResponse.newBuilder().build();
         }
         List<AgentArtifactMessage> items = new ArrayList<>();
-        for (AgentRunArtifact row : runArtifactMapper.listByRunId(run.getId())) {
-            items.add(toRunOutputMessage(row));
+        List<AgentRunArtifact> rows = runArtifactMapper.listByRunId(run.getId());
+        Map<String, String> displayNames = displayNamesForRunOutput(rows);
+        runOutputNameCache.put(run.getId(), new CachedRunOutputNames(
+                System.currentTimeMillis() + RUN_OUTPUT_NAME_CACHE_MS, displayNames));
+        for (AgentRunArtifact row : rows) {
+            items.add(toRunOutputMessage(row, displayNames.get(row.getArtifactId())));
         }
         for (AgentArtifactMessage item : artifactService.listArtifacts(
                 run,
@@ -79,7 +89,7 @@ public class LangchainArtifactFacadeService {
                 byte[] content = readRunOutputBytes(row, true);
                 return DownloadAgentArtifactResponse.newBuilder()
                         .setArtifactId(nvl(row.getArtifactId()))
-                        .setFilename(nvl(row.getFilename()))
+                        .setFilename(displayNameOf(row))
                         .setContentType(nvl(row.getContentType()))
                         .setContent(ByteString.copyFrom(content))
                         .setSuccess(true)
@@ -235,7 +245,7 @@ public class LangchainArtifactFacadeService {
             byte[] content = readRunOutputBytes(row, false);
             return new AgentArtifactService.ArtifactContent(
                     nvl(row.getArtifactId()),
-                    nvl(row.getFilename()),
+                    displayNameOf(row),
                     nvl(row.getContentType()),
                     content);
         }
@@ -245,19 +255,68 @@ public class LangchainArtifactFacadeService {
         return artifactService.loadArtifactForParts(run, isAdmin, artifactId);
     }
 
-    private AgentArtifactMessage toRunOutputMessage(AgentRunArtifact row) {
+    private AgentArtifactMessage toRunOutputMessage(AgentRunArtifact row, String displayName) {
         OffsetDateTime producedAt = row.getProducedAt();
-        return AgentArtifactMessage.newBuilder()
+        AgentArtifactMessage.Builder builder = AgentArtifactMessage.newBuilder()
                 .setArtifactId(nvl(row.getArtifactId()))
                 .setType(nvl(row.getArtifactType()))
-                .setName(nvl(row.getFilename()))
+                .setName(nvl(displayName == null ? row.getFilename() : displayName))
                 .setContentType(nvl(row.getContentType()))
                 .setUrl("/api/agent/runs/" + nvl(row.getRunId())
                         + "/artifacts/" + nvl(row.getArtifactId()) + "/download")
                 .setMetaJson(writeMetaJson(row))
                 .setCreatedAt(producedAt == null ? "" : TIME_FORMATTER.format(producedAt))
-                .setExpiresAtMillis(0L)
-                .build();
+                .setExpiresAtMillis(0L);
+        if (row.getSizeBytes() != null && row.getSizeBytes() >= 0) {
+            builder.setSizeBytes(row.getSizeBytes());
+        }
+        return builder.build();
+    }
+
+    private String displayNameOf(AgentRunArtifact row) {
+        if (row == null || row.getRunId() == null) {
+            return nvl(row == null ? null : row.getFilename());
+        }
+        Map<String, String> names = cachedDisplayNamesForRunOutput(row.getRunId());
+        String mapped = names.get(row.getArtifactId());
+        return mapped == null ? nvl(row.getFilename()) : mapped;
+    }
+
+    private Map<String, String> cachedDisplayNamesForRunOutput(String runId) {
+        long now = System.currentTimeMillis();
+        CachedRunOutputNames cached = runOutputNameCache.get(runId);
+        if (cached != null && cached.expiresAtMillis() > now) {
+            return cached.names();
+        }
+        Map<String, String> names = displayNamesForRunOutput(runArtifactMapper.listByRunId(runId));
+        runOutputNameCache.put(runId, new CachedRunOutputNames(now + RUN_OUTPUT_NAME_CACHE_MS, names));
+        if (runOutputNameCache.size() > 32) {
+            runOutputNameCache.entrySet().removeIf(entry -> entry.getValue().expiresAtMillis() <= now);
+        }
+        return names;
+    }
+
+    /**
+     * 按产生时间正序给乱码文件名编号，再按展示名去重。内部仍用原始 filename 做主键。
+     */
+    static Map<String, String> displayNamesForRunOutput(List<AgentRunArtifact> rows) {
+        Map<String, String> byId = new HashMap<>();
+        if (rows == null || rows.isEmpty()) {
+            return byId;
+        }
+        List<AgentRunArtifact> chronological = new ArrayList<>(rows);
+        chronological.sort(Comparator
+                .comparing(AgentRunArtifact::getProducedAt, Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(AgentRunArtifact::getId, Comparator.nullsLast(Long::compareTo)));
+        List<String> originals = new ArrayList<>(chronological.size());
+        for (AgentRunArtifact row : chronological) {
+            originals.add(row.getFilename());
+        }
+        List<String> displays = ArtifactFilenameSanitizer.assignDisplayNames(originals);
+        for (int i = 0; i < chronological.size(); i++) {
+            byId.put(chronological.get(i).getArtifactId(), displays.get(i));
+        }
+        return byId;
     }
 
     private byte[] readRunOutputBytes(AgentRunArtifact row, boolean enforceDownloadMaxBytes) {
@@ -298,5 +357,8 @@ public class LangchainArtifactFacadeService {
 
     private static String artifactPartKey(String artifactId) {
         return "artifact:" + nvl(artifactId);
+    }
+
+    private record CachedRunOutputNames(long expiresAtMillis, Map<String, String> names) {
     }
 }

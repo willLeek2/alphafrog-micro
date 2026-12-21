@@ -80,20 +80,19 @@ class ToolCatalogBuilderRegistryContractTest {
     void withAllGatesOn_catalogEqualsDeclaredToolNames() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, true, true));
+                loadToolGuideTool, rereadToolHandler, true, true, true));
 
         assertEquals(AgentToolRegistry.declaredToolNames(), built,
                 "两个门控都开启时，构建出的目录应与注册表声明完全一致");
-        // 需求 06 拆 executeQuery 为 queryDataset + queryMarketDb，30 -> 31；
-        // 需求 05 删 checkParallelLimits 后回到 30。
-        assertEquals(30, built.size(), "注册表声明面应保持 30 个工具");
+        // 声明面含 getUsMarketNews（本地英文美股新闻查询）。
+        assertEquals(31, built.size(), "注册表声明面应保持 31 个工具");
     }
 
     @Test
     void catalogDescriptionsMustMatchAuthorityFiles() {
         List<ToolSpecification> specs = ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, true, true);
+                loadToolGuideTool, rereadToolHandler, true, true, true);
         for (ToolSpecification spec : specs) {
             assertEquals(ToolDescriptionTexts.require(spec.name()), spec.description(),
                     spec.name() + " 的目录说明必须等于进程默认集合正文");
@@ -104,7 +103,7 @@ class ToolCatalogBuilderRegistryContractTest {
     void withWebSearchOff_searchWebAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, false, true));
+                loadToolGuideTool, rereadToolHandler, false, true, true));
 
         assertFalse(built.contains("searchWeb"), "webSearch 关闭时应移除 searchWeb");
         Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
@@ -117,7 +116,7 @@ class ToolCatalogBuilderRegistryContractTest {
     void withCodeInterpreterOff_executePythonAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, true, false));
+                loadToolGuideTool, rereadToolHandler, true, false, true));
 
         assertFalse(built.contains("executePython"), "codeInterpreter 关闭时应移除 executePython");
         Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
@@ -130,7 +129,7 @@ class ToolCatalogBuilderRegistryContractTest {
     void withBothGatesOff_searchWebAndExecutePythonAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, false, false));
+                loadToolGuideTool, rereadToolHandler, false, false, true));
 
         assertFalse(built.contains("searchWeb"), "webSearch 关闭时应移除 searchWeb");
         assertFalse(built.contains("executePython"), "codeInterpreter 关闭时应移除 executePython");
@@ -144,14 +143,30 @@ class ToolCatalogBuilderRegistryContractTest {
     void everyBuiltToolNameIsDeclared_failClosedProof() {
         for (boolean webSearch : List.of(true, false)) {
             for (boolean codeInterpreter : List.of(true, false)) {
-                Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
-                        marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                        loadToolGuideTool, rereadToolHandler, webSearch, codeInterpreter));
+                for (boolean smartRetrieval : List.of(true, false)) {
+                    Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
+                            marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
+                            loadToolGuideTool, rereadToolHandler, webSearch, codeInterpreter, smartRetrieval));
 
-                assertTrue(AgentToolRegistry.declaredToolNames().containsAll(built),
-                        "任意门控组合下，构建出的名字都必须是注册表已声明的（fail-closed）");
+                    assertTrue(AgentToolRegistry.declaredToolNames().containsAll(built),
+                            "任意门控组合下，构建出的名字都必须是注册表已声明的（fail-closed）");
+                }
             }
         }
+    }
+
+    @Test
+    void withSmartRetrievalOff_ragToolsAbsentAndOthersPresent() {
+        Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
+                loadToolGuideTool, rereadToolHandler, true, true, false));
+
+        assertFalse(built.contains("ragSearch"), "智能检索关闭时应移除 ragSearch");
+        assertFalse(built.contains("loadDocument"), "智能检索关闭时应移除 loadDocument");
+        Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
+                .filter(n -> !"ragSearch".equals(n) && !"loadDocument".equals(n))
+                .collect(Collectors.toSet());
+        assertEquals(expected, built, "其余工具应保持不变");
     }
 
     private Set<String> names(List<ToolSpecification> specifications) {

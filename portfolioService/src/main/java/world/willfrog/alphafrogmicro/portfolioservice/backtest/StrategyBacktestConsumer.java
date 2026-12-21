@@ -15,28 +15,27 @@ import org.springframework.stereotype.Component;
 public class StrategyBacktestConsumer {
 
     private final ObjectMapper objectMapper;
-    private final StrategyBacktestExecutor executor;
+    private final BacktestRunLifecycle lifecycle;
 
-    public StrategyBacktestConsumer(ObjectMapper objectMapper, StrategyBacktestExecutor executor) {
+    public StrategyBacktestConsumer(ObjectMapper objectMapper, BacktestRunLifecycle lifecycle) {
         this.objectMapper = objectMapper;
-        this.executor = executor;
+        this.lifecycle = lifecycle;
     }
 
     @RabbitListener(queues = "#{@backtestQueue.name}")
     public void onMessage(String message,
                           Channel channel,
                           @Header(AmqpHeaders.DELIVERY_TAG) long tag) {
-        boolean success = false;
+        ConsumeDisposition disposition = ConsumeDisposition.NACK_NO_REQUEUE;
         try {
-            // 消费到回测事件后交给执行器完成具体计算
             StrategyBacktestRunEvent event = objectMapper.readValue(message, StrategyBacktestRunEvent.class);
-            executor.execute(event);
-            success = true;
+            disposition = lifecycle.handle(event);
         } catch (Exception e) {
             log.error("Failed to consume backtest message: {}", message, e);
+            disposition = ConsumeDisposition.NACK_NO_REQUEUE;
         } finally {
             try {
-                if (success) {
+                if (disposition == ConsumeDisposition.ACK) {
                     channel.basicAck(tag, false);
                 } else {
                     channel.basicNack(tag, false, false);

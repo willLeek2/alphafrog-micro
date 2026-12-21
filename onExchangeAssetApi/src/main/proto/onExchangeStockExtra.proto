@@ -1,0 +1,200 @@
+syntax = "proto3";
+
+option java_multiple_files = true;
+
+package world.willfrog.alphafrogmicro.asset.idl.onexchange;
+
+option java_package = "world.willfrog.alphafrogmicro.asset.idl.onexchange";
+
+/**
+  场内股票扩展查询：财务报表（利润表 / 资产负债表 / 现金流量表 / 业绩快报 / 财务指标 /
+  券商盈利预测）、可转债日线、AH 比价。
+
+  说明：
+  - 消息来自旧 domesticStock.proto，字段名、字段号、类型保持不变，仅按场内资产服务命名规则加 Stock 前缀。
+  - 财务报表、财务指标、盈利预测、可转债、AH 比价对应的数据库列大部分可空；
+    proto3 的 optional 才能区分「没有值」与「值等于 0」，因此旧 proto 非 optional 的数值字段改为 optional，
+    字符串字段保持 string。
+ */
+
+// --- 财务报表公共请求体（6 个财务查询方法共用） ---
+message StockFinancialQueryRequest {
+  string ts_code      = 1;   // 股票代码，必填
+  string start_period = 2;   // 报告期开始 YYYYMMDD（如 20220101）
+  string end_period   = 3;   // 报告期结束 YYYYMMDD（如 20231231）
+}
+
+// --- 利润表 ---
+message StockIncomeItem {
+  string ts_code          = 1;
+  string end_date         = 2;
+  string report_type      = 3;
+  optional double total_revenue    = 4;
+  optional double revenue          = 5;
+  optional double n_income         = 6;
+  optional double n_income_attr_p  = 7;
+  optional double basic_eps        = 8;
+  optional double ebit             = 9;
+  optional double ebitda           = 10;
+  optional double rd_exp           = 11;
+}
+message StockIncomeQueryResponse {
+  repeated StockIncomeItem items = 1;
+}
+
+// --- 资产负债表 ---
+message StockBalancesheetItem {
+  string ts_code                    = 1;
+  string end_date                   = 2;
+  string report_type                = 3;
+  optional double total_assets               = 4;
+  optional double total_liab                 = 5;
+  optional double total_cur_assets           = 6;
+  optional double total_cur_liab             = 7;
+  optional double total_hldr_eqy_exc_min_int = 8;
+  optional double money_cap                  = 9;
+  optional double inventories                = 10;
+  optional double lt_borr                    = 11;
+  optional double st_borr                    = 12;
+}
+message StockBalancesheetQueryResponse {
+  repeated StockBalancesheetItem items = 1;
+}
+
+// --- 现金流量表 ---
+message StockCashflowItem {
+  string ts_code              = 1;
+  string end_date             = 2;
+  string report_type          = 3;
+  optional double n_cashflow_act       = 4;
+  optional double n_cashflow_inv_act   = 5;
+  optional double n_cash_flows_fnc_act = 6;
+  optional double free_cashflow        = 7;
+  optional double c_fr_sale_sg         = 8;
+}
+message StockCashflowQueryResponse {
+  repeated StockCashflowItem items = 1;
+}
+
+// --- 业绩快报 ---
+message StockExpressItem {
+  string ts_code                    = 1;
+  string end_date                   = 2;
+  string ann_date                   = 3;
+  optional double revenue                    = 4;
+  optional double operate_profit             = 5;
+  optional double n_income                   = 6;
+  optional double total_assets               = 7;
+  optional double total_hldr_eqy_exc_min_int = 8;
+  optional double diluted_eps                = 9;
+  optional double diluted_roe                = 10;
+  optional double yoy_net_profit             = 11;
+  optional double yoy_sales                  = 12;
+  string perf_summary               = 13;
+}
+message StockExpressQueryResponse {
+  repeated StockExpressItem items = 1;
+}
+
+// --- 财务指标（四类 JSONB + extended 以原始 JSON 字符串返回，报告期窗口查询） ---
+message StockFinaIndicatorItem {
+  string ts_code       = 1;
+  string end_date      = 2;   // 报告期 YYYYMMDD
+  string ann_date      = 3;   // 公告日期 YYYYMMDD，可空
+  string profitability = 4;   // JSON：盈利与回报（roe*/roa*/roic*、利润率、扣非）
+  string per_share     = 5;   // JSON：每股（*ps、eps、bps）
+  string capital_cash  = 6;   // JSON：营运偿债现金流与资本结构
+  string growth        = 7;   // JSON：增长（yoy、qoq、研发）
+  string extended      = 8;   // JSON：未进四类的字段
+}
+message StockFinaIndicatorQueryResponse {
+  repeated StockFinaIndicatorItem items = 1;
+}
+
+// --- 券商盈利预测（report_rc，报告日期窗口查询单只股票；数值字段 optional 区分「未给出」与 0） ---
+message StockReportRcItem {
+  string ts_code            = 1;
+  string name               = 2;
+  string report_date        = 3;   // 报告日期 YYYYMMDD
+  string org_name           = 4;
+  string author_name        = 5;
+  string quarter            = 6;   // 预测期，如 2024Q4
+  string report_title       = 7;
+  string classify           = 8;
+  optional double op_rt     = 9;
+  optional double op_pr     = 10;
+  optional double tp        = 11;  // 目标价
+  optional double np        = 12;  // 预测净利润
+  optional double eps       = 13;  // 预测每股收益
+  optional double pe        = 14;  // 预测市盈率
+  optional double rd        = 15;
+  optional double roe       = 16;
+  optional double ev_ebitda = 17;
+  string rating             = 18;
+  optional double max_price = 19;
+  optional double min_price = 20;
+}
+message StockReportRcQueryResponse {
+  repeated StockReportRcItem items = 1;
+}
+
+// --- 可转债日线（按代码 + 交易日窗口） ---
+message StockCbDailyByTsCodeAndDateRangeRequest {
+  string tsCode    = 1;
+  int64 startDate  = 2;
+  int64 endDate    = 3;
+}
+
+message StockCbDailyItem {
+  string tsCode            = 1;
+  int64 tradeDate          = 2;
+  optional double preClose = 3;
+  optional double open     = 4;
+  optional double high     = 5;
+  optional double low      = 6;
+  optional double close    = 7;
+  optional double change   = 8;
+  optional double pctChg   = 9;
+  optional double vol      = 10;
+  optional double amount   = 11;
+  // 溢价 JSON：bond_value/bond_over_rate/cb_value/cb_over_rate（原始 JSON 字符串）
+  string premium           = 12;
+}
+
+message StockCbDailyByTsCodeAndDateRangeResponse {
+  repeated StockCbDailyItem items = 1;
+}
+
+// --- AH 比价（按代码 + 交易日窗口） ---
+message StockStkAhByTsCodeAndDateRangeRequest {
+  string tsCode    = 1;
+  int64 startDate  = 2;
+  int64 endDate    = 3;
+}
+
+message StockStkAhItem {
+  string tsCode             = 1;
+  string hkCode             = 2;
+  int64 tradeDate           = 3;
+  optional double close     = 4;
+  optional double hkClose   = 5;
+  optional double pctChg    = 6;
+  optional double hkPctChg  = 7;
+  optional double ahComparison = 8;
+  optional double ahPremium = 9;
+}
+
+message StockStkAhByTsCodeAndDateRangeResponse {
+  repeated StockStkAhItem items = 1;
+}
+
+service OnExchangeStockExtraService {
+  rpc queryStockIncome(StockFinancialQueryRequest) returns (StockIncomeQueryResponse);
+  rpc queryStockBalancesheet(StockFinancialQueryRequest) returns (StockBalancesheetQueryResponse);
+  rpc queryStockCashflow(StockFinancialQueryRequest) returns (StockCashflowQueryResponse);
+  rpc queryStockExpress(StockFinancialQueryRequest) returns (StockExpressQueryResponse);
+  rpc queryStockFinaIndicator(StockFinancialQueryRequest) returns (StockFinaIndicatorQueryResponse);
+  rpc queryStockReportRc(StockFinancialQueryRequest) returns (StockReportRcQueryResponse);
+  rpc getCbDailyByTsCodeAndDateRange(StockCbDailyByTsCodeAndDateRangeRequest) returns (StockCbDailyByTsCodeAndDateRangeResponse);
+  rpc getStkAhByTsCodeAndDateRange(StockStkAhByTsCodeAndDateRangeRequest) returns (StockStkAhByTsCodeAndDateRangeResponse);
+}

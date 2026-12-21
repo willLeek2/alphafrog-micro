@@ -61,6 +61,10 @@ public class AgentRun {
     private OffsetDateTime workspaceCleanupStartedAt;
     /** 沙箱确认删除工作区后的永久过期事实。 */
     private OffsetDateTime workspaceExpiredAt;
+    /** 用户删除未归档运行后的隐藏时刻；列表与用户读接口不再返回该行。 */
+    private OffsetDateTime userHiddenAt;
+    /** 隐藏未归档运行时记下本地工作区仍保留的原因。 */
+    private String workspaceRetainedReason;
     private String ext; // JSON string
     /**
      * 工作流级粗粒度恢复检查点。它只描述冻结 Plan 的执行范围，不保存长工具任务身份。

@@ -14,7 +14,9 @@ advanced 模式由以下工具承担，统一通过 **顶层 `mode=advanced` + `
 |---|---|---|---|
 | `searchAssetInfo` | `query` | `mode=advanced` + `advancedQuery` | `query` 用 `\|` 分隔或 JSON 数组表示多个；advanced 时 `query`/`assetTypes` 忽略 |
 | `searchIndex` | `keyword` | `mode=advanced` + `advancedQuery` | `keyword` 同 `\|` 批量；advanced 时 `keyword` 忽略 |
-| `getExchangeAssetDaily` | `tsCode` / `assetType` / `startDate` / `endDate` | `mode=advanced` + `advancedQuery` + `startDate` + `endDate` | advanced 时 `tsCode`/`assetType` 忽略；`priceMode` 目前仅 `raw_ohlc` |
+| `getExchangeAssetDaily` | `tsCode` / `assetType` / `startDate` / `endDate` | `mode=advanced` + `advancedQuery` + `startDate` + `endDate` | advanced 时 `tsCode`/`assetType` 忽略；A 股 `priceMode` 仅 `raw_ohlc`；`us_stock` 可空、`raw_ohlc` 或 `adjusted`，并同时返回 `adj_close`/`div_cash`/`split_factor` |
+
+simple 模式补充：`searchAssetInfo.marketScope` 取值 `cn|us|all|domestic`（`domestic` 与 `cn` 相同）；`assetTypes` 可含 `us_stock` / `us_fund` / `fx` / `crypto`。`fx`/`crypto` 关键词搜索会返回明确不支持。searchAssetInfo 结果 `assetType=stock` 且 `ts_code` 以 `.US` 结尾时，`getExchangeAssetDaily` 必须传 `assetType=us_stock`。`getTradingDaysSummary` / `isTradingDay` 的 `exchange` 支持 SSE/SZSE/BSE 与 NYSE/NASDAQ。
 
 `advancedQuery` 可以传 JSON 对象，也可以传 JSON 字符串。
 

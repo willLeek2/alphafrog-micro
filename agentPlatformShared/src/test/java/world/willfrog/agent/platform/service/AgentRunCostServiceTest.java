@@ -41,6 +41,17 @@ class AgentRunCostServiceTest {
     }
 
     @Test
+    void diagnosticNoTouchDoesNotWriteOpenrouterRunCost() {
+        AgentRun run = run();
+
+        var response = service.buildAndPersist(run, observabilityJson(), true);
+
+        assertTrue(response.getHasTotalCost());
+        assertFalse(response.getPersisted());
+        verify(runMapper, never()).updateExt(eq("r1"), eq("u1"), org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
     void buildAndPersistWritesRunTotalIntoExtJson() {
         AgentRun run = run();
         when(runMapper.updateExt(eq("r1"), eq("u1"), argThat(ext ->

@@ -52,6 +52,8 @@ public final class AgentCallDetailPersistence {
         Map<String, Object> blob = new LinkedHashMap<>();
         blob.put("type", "tool");
         blob.put("traceId", trace.getTraceId());
+        putIfPresent(blob, "toolDisplayName", trace.getToolDisplayName());
+        putIfPresent(blob, "displaySummary", trace.getDisplaySummary());
         putIfPresent(blob, "params", trace.getParams());
         putIfPresent(blob, "output", trace.getOutput());
         putIfPresent(blob, "decisionExcerpt", trace.getDecisionExcerpt());

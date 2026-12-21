@@ -576,6 +576,104 @@ message ListWorkspaceExpiryCandidatesResponse {
   SandboxErrorDetail errorDetail = 4;
 }
 
+message WorkspaceVersion {
+  string versionId = 1;
+  string logicalWorkspaceId = 2;
+  string workspaceId = 3;
+  string runId = 4;
+  string workspaceGeneration = 5;
+  string parentVersionId = 6;
+  string objectKey = 7;
+  string archiveSha256 = 8;
+  int64 archiveSizeBytes = 9;
+  int32 fileCount = 10;
+  string status = 11;
+  string terminalStatus = 12;
+  string createdAt = 13;
+  string expiresAt = 14;
+  string rejectReason = 15;
+}
+
+message PersistWorkspaceVersionRequest {
+  string runId = 1;
+  string workspaceId = 2;
+  string workspaceGeneration = 3;
+  string parentVersionId = 4;
+  string terminalStatus = 5;
+  string sourceTaskId = 6;
+  string idempotencyKey = 7;
+  string uploadUrl = 8;
+  string objectKey = 9;
+  string completedAt = 10;
+  string userId = 11;
+  string logicalWorkspaceId = 12;
+  // 编排侧签发的单次删除链接；沙箱在拒绝或跳过上传后用它删掉已写入的对象。
+  string deleteUrl = 13;
+}
+
+message PersistWorkspaceVersionResponse {
+  WorkspaceVersion version = 1;
+  string result = 2;
+  string error = 3;
+  SandboxErrorDetail errorDetail = 4;
+  repeated WorkspaceVersion staleVersions = 5;
+  bool softLimitExceeded = 6;
+  repeated string skipped = 7;
+}
+
+message RestoreWorkspaceVersionRequest {
+  string runId = 1;
+  string workspaceId = 2;
+  string workspaceGeneration = 3;
+  string versionId = 4;
+  string targetSandboxId = 5;
+  string idempotencyKey = 6;
+  string downloadUrl = 7;
+}
+
+message RestoreWorkspaceVersionResponse {
+  string result = 1;
+  string restoredVersionId = 2;
+  string targetSandboxId = 3;
+  string workspaceId = 4;
+  int32 fileCount = 5;
+  string error = 6;
+  SandboxErrorDetail errorDetail = 7;
+}
+
+message ListWorkspaceVersionsRequest {
+  string workspaceId = 1;
+  int32 pageSize = 2;
+  string pageToken = 3;
+}
+
+message ListExpiredWorkspaceVersionsRequest {
+  int32 pageSize = 1;
+  string pageToken = 2;
+}
+
+message ListWorkspaceVersionsResponse {
+  repeated WorkspaceVersion versions = 1;
+  string nextPageToken = 2;
+  string error = 3;
+  SandboxErrorDetail errorDetail = 4;
+}
+
+message PruneWorkspaceVersionsRequest {
+  string workspaceId = 1;
+  string versionId = 2;
+  string idempotencyKey = 3;
+  string deleteUrl = 4;
+}
+
+message PruneWorkspaceVersionsResponse {
+  bool deleted = 1;
+  repeated string deletedVersionIds = 2;
+  string outcome = 3;
+  string error = 4;
+  SandboxErrorDetail errorDetail = 5;
+}
+
 service PythonSandboxService {
   rpc createTask(ExecuteRequest) returns (ExecuteResponse);
   rpc getTaskStatus(GetTaskStatusRequest) returns (TaskStatusResponse);
@@ -604,4 +702,14 @@ service PythonSandboxService {
   // 到期候选分页：跨全部代际；不含 DELETED；只列本实例本地盘。
   rpc listWorkspaceExpiryCandidates(ListWorkspaceExpiryCandidatesRequest)
       returns (ListWorkspaceExpiryCandidatesResponse);
+  rpc persistWorkspaceVersion(PersistWorkspaceVersionRequest)
+      returns (PersistWorkspaceVersionResponse);
+  rpc restoreWorkspaceVersion(RestoreWorkspaceVersionRequest)
+      returns (RestoreWorkspaceVersionResponse);
+  rpc listWorkspaceVersions(ListWorkspaceVersionsRequest)
+      returns (ListWorkspaceVersionsResponse);
+  rpc listExpiredWorkspaceVersions(ListExpiredWorkspaceVersionsRequest)
+      returns (ListWorkspaceVersionsResponse);
+  rpc pruneWorkspaceVersions(PruneWorkspaceVersionsRequest)
+      returns (PruneWorkspaceVersionsResponse);
 }

@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.frontend.controller.portfolio;
 
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
@@ -35,6 +36,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyCreateRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyNavResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyUpdateRequest;
 
 import java.math.BigDecimal;
@@ -256,7 +258,7 @@ public class StrategyController {
     @PostMapping("/{id}/backtests")
     public ResponseWrapper<StrategyBacktestRunResponse> createBacktest(Authentication authentication,
                                                                        @PathVariable("id") Long strategyId,
-                                                                       @RequestBody StrategyBacktestRunCreateRequest request) {
+                                                                       @Valid @RequestBody StrategyBacktestRunCreateRequest request) {
         String userId = resolveUserId(authentication);
         if (userId == null) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
@@ -269,6 +271,8 @@ public class StrategyController {
                     .setStartDate(toStr(request.getStartDate()))
                     .setEndDate(toStr(request.getEndDate()))
                     .setParamsJson(nvl(request.getParamsJson()))
+                    .setDecisionTime(nvl(request.getDecisionTime()))
+                    .setTimezone(nvl(request.getTimezone()))
                     .build();
             StrategyBacktestRunMessage response = strategyDubboService.backtestRunCreate(req);
             return ResponseWrapper.success(toBacktestResponse(response));
@@ -406,6 +410,14 @@ public class StrategyController {
                 .startDate(parseDate(msg.getStartDate()))
                 .endDate(parseDate(msg.getEndDate()))
                 .status(emptyToNull(msg.getStatus()))
+                .decisionAt(parseTime(msg.getDecisionAt()))
+                .decisionTimezone(emptyToNull(msg.getDecisionTimezone()))
+                .engineVersion(emptyToNull(msg.getEngineVersion()))
+                .dataSnapshotId(emptyToNull(msg.getDataSnapshotId()))
+                .dataCutoffAt(parseTime(msg.getDataCutoffAt()))
+                .inputVersion(emptyToNull(msg.getInputVersion()))
+                .attemptNo(msg.getAttemptNo())
+                .resultHash(emptyToNull(msg.getResultHash()))
                 .build();
     }
 
@@ -456,6 +468,17 @@ public class StrategyController {
     }
 
     private <T> ResponseWrapper<T> handleRpcError(RpcException e, String action) {
+        String message = e.getMessage() == null ? "" : e.getMessage();
+        String[] payload = PortfolioRpcMarkers.parseBizPayload(message);
+        if (payload != null) {
+            try {
+                int code = Integer.parseInt(payload[0]);
+                return ResponseWrapper.error(ResponseCode.getByCode(code), payload[1]);
+            } catch (NumberFormatException ignored) {
+                log.error("{}失败: {}", action, e.getMessage());
+                return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
+            }
+        }
         log.error("{}失败: {}", action, e.getMessage());
         return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
     }

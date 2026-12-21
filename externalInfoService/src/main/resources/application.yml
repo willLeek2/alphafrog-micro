@@ -34,6 +34,11 @@ dubbo:
   provider:
     timeout: ${AF_EXTERNAL_INFO_DUBBO_PROVIDER_TIMEOUT_MS:60000}
 
+agent:
+  channels:
+    web-search:
+      allowed-providers: ${AF_AGENT_WEB_SEARCH_ALLOWED_PROVIDERS:external_info}
+
 external-info:
   search-llm:
     config-file: ${AF_EXTERNAL_INFO_SEARCH_LLM_CONFIG_FILE:}
@@ -145,12 +150,18 @@ external-info:
       market-news-query-template: ${AF_EXTERNAL_INFO_SEARCH_PROMPTS_MARKET_NEWS_QUERY_TEMPLATE:}
 
 alphafrog:
+  # 知识库独立数据源：host 为空时知识库组件沿用上方主库数据源，不新建连接池
+  datasource:
+    rag:
+      host: ${AF_DB_RAG_HOST:}
+      port: ${AF_DB_RAG_PORT:5432}
+      database: ${AF_DB_RAG_DATABASE:alphafrog_rag}
+      user: ${AF_DB_RAG_USER:}
+      password: ${AF_DB_RAG_PASSWORD:}
   rag:
-    ingest:
-      qdrant-host: ${AF_QDRANT_HOST:shared-qdrant}
-      qdrant-http-port: ${AF_QDRANT_HTTP_PORT:6333}
-      qdrant-collection: ${AF_RAG_QDRANT_COLLECTION:alphafrog_rag}
-      embedding-dim: ${AF_RAG_EMBEDDING_DIM:1024}
+    # 知识库开放开关与白名单：完全关闭（开关 false 且白名单空）时服务端不列渠道、不预查、不访问向量库
+    feature-enabled: ${AF_RAG_FEATURE_ENABLED:false}
+    allowlist-user-ids: ${AF_RAG_ALLOWLIST_USER_IDS:}
     oss:
       endpoint: ${AF_OSS_ENDPOINT:oss-ap-southeast-1-internal.aliyuncs.com}
       bucket: ${AF_OSS_BUCKET:}
@@ -158,11 +169,19 @@ alphafrog:
       access-key-secret: ${AF_OSS_ACCESS_KEY_SECRET:}
       path-prefix: ${AF_OSS_PATH_PREFIX:alphafrog-rag}
     # RAG 语义检索（P7-05）：Qdrant gRPC 连接 + Embedding API
-    # host/collection 须与 ingest 侧保持一致（即与 AF_QDRANT_HOST 及 AF_RAG_QDRANT_COLLECTION 同一组）
+    # 写入端（HTTP）与检索端（gRPC）共用这一组配置；rag-embedding 热配置可按字段覆盖
     qdrant:
       host: ${AF_QDRANT_HOST:shared-qdrant}
       port: ${AF_QDRANT_PORT:6334}
+      http-port: ${AF_QDRANT_HTTP_PORT:6333}
       collection: ${AF_QDRANT_COLLECTION:alphafrog_rag}
+    # 原文地址前缀到文档类型的兜底映射（数据库记录查不到时使用）
+    document-source:
+      prefixes:
+        - prefix: "/ann/"
+          doc-type: announcement
+        - prefix: "/research/"
+          doc-type: research_report
     embedding:
       base-url: ${AF_EMBEDDING_BASE_URL:https://api.openai.com/v1}
       api-key: ${AF_EMBEDDING_API_KEY:}
@@ -186,6 +205,9 @@ alphafrog:
         - data-id: ${AF_CONFIG_NACOS_RAG_EMBEDDING_DATA_ID:rag-embedding.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_RAG_EMBEDDING_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_AGENT_LLM_DATA_ID:agent-llm.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_AGENT_LLM_CONFIG_FILE:}
 
 logging:
   level:

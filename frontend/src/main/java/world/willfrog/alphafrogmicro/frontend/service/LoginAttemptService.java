@@ -64,4 +64,15 @@ public class LoginAttemptService {
             return MAX_ATTEMPTS;
         }
     }
+
+    public long getLockRemainingSeconds(String username) {
+        String key = LOGIN_ATTEMPT_PREFIX + username;
+        try {
+            Long ttl = redisTemplate.getExpire(key, TimeUnit.SECONDS);
+            return ttl == null || ttl < 0 ? 0L : ttl;
+        } catch (Exception e) {
+            log.error("Failed to get lock remaining seconds for user: {}", username, e);
+            return 0L;
+        }
+    }
 }

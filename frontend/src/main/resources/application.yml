@@ -9,6 +9,18 @@ spring:
     url: ${DB_RW_URL:jdbc:postgresql://${AF_DB_MAIN_HOST}:${AF_DB_MAIN_PORT}/${AF_DB_MAIN_DATABASE}}
     username: ${DB_RW_USER:${AF_DB_MAIN_USER}}
     password: ${DB_RW_PASSWORD:${AF_DB_MAIN_PASSWORD}}
+  mail:
+    host: ${AF_MAIL_HOST:}
+    port: ${AF_MAIL_PORT:25}
+    username: ${AF_MAIL_USERNAME:}
+    password: ${AF_MAIL_PASSWORD:}
+    default-encoding: UTF-8
+    properties:
+      mail.smtp.auth: ${AF_MAIL_SMTP_AUTH:false}
+      mail.smtp.starttls.enable: ${AF_MAIL_STARTTLS:false}
+      mail.smtp.connectiontimeout: 5000
+      mail.smtp.timeout: 5000
+      mail.smtp.writetimeout: 5000
   rabbitmq:
     host: ${AF_RABBITMQ_HOST:localhost}
     port: ${AF_RABBITMQ_PORT:5672}
@@ -32,6 +44,11 @@ jwt:
   header: Authorization
   token-prefix: Bearer
 
+auth:
+  session:
+    multi-session-policy: ${AF_AUTH_SESSION_POLICY:REPLACE}
+    max-sessions: ${AF_AUTH_SESSION_MAX:3}
+
 cors:
   allowed-origins: ${AF_CORS_ALLOWED_ORIGINS:http://localhost:31127}
 
@@ -43,6 +60,19 @@ security:
     task-creation-window-minutes: 60
 
 alphafrog:
+  auth:
+    password-reset:
+      enabled: ${AF_AUTH_PASSWORD_RESET_ENABLED:false}
+      reset-base-url: ${AF_AUTH_PASSWORD_RESET_RESET_BASE_URL:}
+      mail-from: ${AF_MAIL_FROM:no-reply@alphafrog.local}
+      token-ttl-minutes: 30
+      cooldown-seconds: 60
+      daily-limit: 5
+      ip-window-minutes: 10
+      forgot-ip-limit: 10
+      verify-ip-limit: 60
+      trusted-proxies: ${AF_AUTH_PASSWORD_RESET_TRUSTED_PROXIES:}
+      trusted-proxy-header: X-Forwarded-For
   lane:
     entry:
       enabled: ${AF_LANE_ENTRY_ENABLED:false}
@@ -59,11 +89,33 @@ alphafrog:
       enabled: ${AF_CONFIG_NACOS_ENABLED:true}
       server-addr: ${NACOS_ADDRESS:127.0.0.1}:8848
       namespace: ${AF_CONFIG_NACOS_NAMESPACE:}
+      group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+      subscriptions:
+        - data-id: ${AF_CONFIG_NACOS_AGENT_LLM_DATA_ID:agent-llm.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_AGENT_LLM_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_SEARCH_LLM_DATA_ID:search-llm.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_EXTERNAL_INFO_SEARCH_LLM_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_ADMIN_FETCH_DATA_ID:admin-fetch.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_ADMIN_FETCH_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_ADMIN_CONSOLE_DATA_ID:admin-console.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_ADMIN_CONSOLE_CONFIG_FILE:}
+  workspace-archive:
+    admin-proxy-connect-timeout-millis: ${AF_WORKSPACE_ARCHIVE_ADMIN_PROXY_CONNECT_TIMEOUT_MILLIS:10000}
+    admin-proxy-read-timeout-millis: ${AF_WORKSPACE_ARCHIVE_ADMIN_PROXY_READ_TIMEOUT_MILLIS:1800000}
   rag:
+    feature-enabled: ${AF_RAG_FEATURE_ENABLED:false}
+    allowlist-user-ids: ${AF_RAG_ALLOWLIST_USER_IDS:}
     ingest:
       external-info-service-url: ${AF_EXTERNAL_INFO_SERVICE_URL:http://alphafrog-external-info-service:18096}
 
 agent:
+  channels:
+    web-search:
+      allowed-providers: ${AF_AGENT_WEB_SEARCH_ALLOWED_PROVIDERS:external_info}
   run-result:
     cache-ttl-seconds: ${AF_AGENT_RUN_RESULT_CACHE_TTL_SECONDS:30}
 

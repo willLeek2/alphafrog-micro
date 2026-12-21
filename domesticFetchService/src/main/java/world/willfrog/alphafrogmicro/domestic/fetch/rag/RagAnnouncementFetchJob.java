@@ -5,6 +5,10 @@ import com.alibaba.fastjson.JSONObject;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import world.willfrog.alphafrogmicro.domestic.fetch.FetchLimitGuard;
+import world.willfrog.alphafrogmicro.domestic.fetch.LimitExceededException;
+import world.willfrog.alphafrogmicro.domestic.fetch.TaskCancelledException;
+import world.willfrog.alphafrogmicro.domestic.fetch.UpstreamRequestFailedException;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.FetchJobsConfig;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.TuShareRequestUtils;
 
@@ -77,10 +81,14 @@ public class RagAnnouncementFetchJob {
         LocalDate end = LocalDate.parse(endDate, DATE_FMT);
         int total = 0;
         for (LocalDate date = start; !date.isAfter(end); date = date.plusDays(1)) {
+            FetchLimitGuard.checkpoint();
             String dateStr = date.format(DATE_FMT);
             try {
                 total += fetchSingleDayFull(dateStr, titleFilter);
             } catch (Exception e) {
+                if (propagateFailure(e)) {
+                    rethrow(e);
+                }
                 log.error("[RagAnnouncementFetchJob] 抓取 date={} 失败: {}", dateStr, e.getMessage(), e);
             }
         }
@@ -101,16 +109,17 @@ public class RagAnnouncementFetchJob {
         LocalDate end = LocalDate.parse(endDate, DATE_FMT);
         int total = 0;
         for (LocalDate date = start; !date.isAfter(end); date = date.plusDays(1)) {
+            FetchLimitGuard.checkpoint();
             String dateStr = date.format(DATE_FMT);
             try {
                 total += fetchSingleDayOnce(dateStr, titleFilter, offset, limit);
             } catch (Exception e) {
+                if (propagateFailure(e)) {
+                    rethrow(e);
+                }
                 log.error("[RagAnnouncementFetchJob] 抓取 date={} 失败: {}", dateStr, e.getMessage(), e);
             }
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (!FetchLimitGuard.sleepMillis(500)) {
                 break;
             }
         }
@@ -125,6 +134,7 @@ public class RagAnnouncementFetchJob {
         int totalInserted = 0;
 
         while (true) {
+            FetchLimitGuard.checkpoint();
             Map<String, Object> params = new LinkedHashMap<>();
             params.put("api_name", API_NAME);
             Map<String, Object> apiParams = new LinkedHashMap<>();
@@ -140,11 +150,19 @@ public class RagAnnouncementFetchJob {
 
             JSONObject resp = tuShareRequestUtils.createTusharePostRequest(params);
             if (resp == null) {
+                if (FetchLimitGuard.hasContext()) {
+                    throw new UpstreamRequestFailedException(
+                            "公告抓取请求失败 date=" + dateStr + " offset=" + offset);
+                }
                 log.warn("[RagAnnouncementFetchJob] 响应为空 date={} offset={}", dateStr, offset);
                 break;
             }
             Integer code = resp.getInteger("code");
             if (code == null || code != 0) {
+                if (FetchLimitGuard.hasContext()) {
+                    throw new UpstreamRequestFailedException(
+                            "公告抓取 API 返回错误 date=" + dateStr + " code=" + code + " msg=" + resp.getString("msg"));
+                }
                 log.warn("[RagAnnouncementFetchJob] API 错误 date={}: code={}, msg={}",
                         dateStr, code, resp.getString("msg"));
                 break;
@@ -156,15 +174,13 @@ public class RagAnnouncementFetchJob {
 
             int inserted = announcementDao.batchUpsert(buildRecords(items));
             totalInserted += inserted;
+            FetchLimitGuard.addItems(inserted);
             log.info("[RagAnnouncementFetchJob] date={} offset={} fetched={} inserted={}",
                     dateStr, offset, items.size(), inserted);
 
             if (items.size() < DEFAULT_PAGE_LIMIT) break;
             offset += items.size();
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (!FetchLimitGuard.sleepMillis(500)) {
                 break;
             }
         }
@@ -191,13 +207,22 @@ public class RagAnnouncementFetchJob {
         params.put("params", apiParams);
         params.put("fields", FIELDS);
 
+        FetchLimitGuard.checkpoint();
         JSONObject resp = tuShareRequestUtils.createTusharePostRequest(params);
         if (resp == null) {
+            if (FetchLimitGuard.hasContext()) {
+                throw new UpstreamRequestFailedException(
+                        "公告抓取请求失败 date=" + dateStr + " offset=" + offset);
+            }
             log.warn("[RagAnnouncementFetchJob] 响应为空 date={} offset={}", dateStr, offset);
             return 0;
         }
         Integer code = resp.getInteger("code");
         if (code == null || code != 0) {
+            if (FetchLimitGuard.hasContext()) {
+                throw new UpstreamRequestFailedException(
+                        "公告抓取 API 返回错误 date=" + dateStr + " code=" + code + " msg=" + resp.getString("msg"));
+            }
             log.warn("[RagAnnouncementFetchJob] API 错误 date={}: code={}, msg={}",
                     dateStr, code, resp.getString("msg"));
             return 0;
@@ -208,9 +233,28 @@ public class RagAnnouncementFetchJob {
         if (items == null || items.isEmpty()) return 0;
 
         int inserted = announcementDao.batchUpsert(buildRecords(items));
+        FetchLimitGuard.addItems(inserted);
         log.info("[RagAnnouncementFetchJob] date={} offset={} limit={} fetched={} inserted={}",
                 dateStr, offset, limit, items.size(), inserted);
         return inserted;
+    }
+
+    /**
+     * 队列任务上下文里，单日抓取的异常必须向上冒泡（否则会被当成“部分成功”吞掉）；
+     * 定时任务没有上下文时保持原来的“记日志、跳过这一天”行为。
+     */
+    private boolean propagateFailure(Exception e) {
+        return FetchLimitGuard.hasContext()
+                || e instanceof TaskCancelledException
+                || e instanceof LimitExceededException
+                || e instanceof UpstreamRequestFailedException;
+    }
+
+    private void rethrow(Exception e) {
+        if (e instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        throw new UpstreamRequestFailedException("公告抓取失败: " + e.getMessage(), e);
     }
 
     private List<List<String>> buildRecords(JSONArray items) {

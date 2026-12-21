@@ -18,8 +18,16 @@ import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegist
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageRequest;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageResponse;
+import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.DebugParamInspector;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
+import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
 
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
@@ -34,6 +42,8 @@ public class LangchainFollowUpService {
     private final AgentRunStateStore stateStore;
     private final LangchainLinearRunPipeline pipeline;
     private final RunOwnershipGateway ownershipGateway;
+    private final UserCapabilityResolver userCapabilityResolver;
+    private final UserDao userDao;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private PlatformTransactionManager transactionManager;
@@ -69,6 +79,8 @@ public class LangchainFollowUpService {
             return rejectedInactiveDeployment();
         }
         AgentRun run = runReadService.requireWritableRun(runId, userId);
+        UserCapabilities capabilities = resolveCapabilities(userId);
+        interceptFollowUpDebugParams(request, capabilities);
         if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
             return SendAgentMessageResponse.newBuilder()
                     .setStatus("rejected")
@@ -152,6 +164,8 @@ public class LangchainFollowUpService {
                     "engine", "agentLangchainService"));
             stateStore.markRunStatus(runId, AgentRunStatus.RECEIVED.name());
 
+            agentEventService.refreshCapabilitySnapshot(
+                    runId, userId, capabilities.toRunExtSnapshot());
             AgentRun refreshed = runMapper.findByIdAndUser(runId, userId);
             if (refreshed == null) {
                 throw new IllegalStateException("追问准入后无法读取 Run");
@@ -200,6 +214,42 @@ public class LangchainFollowUpService {
         if (reservation != null && reservation.admitted()
                 && schedulerVersionPolicy != null && schedulerVersionPolicy.isDualPool(run)) {
             dualPoolRunAdmissionRegistry.rollbackReservedAdmission(run.getId(), reservation);
+        }
+    }
+
+    private UserCapabilities resolveCapabilities(String userId) {
+        User user = null;
+        if (userDao != null && userId != null && !userId.isBlank()) {
+            try {
+                user = userDao.getUserById(Long.parseLong(userId.trim()));
+            } catch (Exception ignored) {
+                user = null;
+            }
+        }
+        if (userCapabilityResolver == null) {
+            return UserCapabilities.builder().build();
+        }
+        UserCapabilities capabilities = userCapabilityResolver.resolve(user);
+        return capabilities == null ? UserCapabilities.builder().build() : capabilities;
+    }
+
+    private void interceptFollowUpDebugParams(SendAgentMessageRequest request, UserCapabilities capabilities) {
+        Map<String, Object> topLevel = new LinkedHashMap<>();
+        if (request.getDebugMode()) {
+            topLevel.put("debugMode", true);
+            topLevel.put("debug_mode", true);
+        }
+        String contextOverride = request.getContextOverride();
+        if (contextOverride != null && !contextOverride.isBlank()) {
+            topLevel.put("contextOverride", contextOverride);
+            topLevel.put("context_override", contextOverride);
+        }
+        List<String> denied = DebugParamInspector.deniedFields(capabilities, topLevel, Map.of());
+        if (!denied.isEmpty()) {
+            throw new AgentPermissionDeniedException(
+                    AgentPermissionDeniedException.ERROR_CODE + ": 当前角色无权使用 " + denied,
+                    denied,
+                    capabilities == null ? "" : capabilities.roleKey());
         }
     }
 

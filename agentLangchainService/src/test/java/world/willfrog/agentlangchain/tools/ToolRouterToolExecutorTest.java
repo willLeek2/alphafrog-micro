@@ -16,6 +16,9 @@ import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
+import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
@@ -408,5 +411,108 @@ class ToolRouterToolExecutorTest {
 
         assertFalse(result.success());
         assertTrue(result.output().contains("TOOL_INVOCATION_ERROR"));
+    }
+
+    @Test
+    void perToolBudgetExceededDoesNotAbortSiblingTool() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        when(treeBudget.tryConsumePerTool(eq("run-123"), eq("searchWeb"), anyString()))
+                .thenReturn(PerToolCallBudgetStore.Decision.EXCEEDED);
+        when(treeBudget.tryConsumePerTool(eq("run-123"), eq("getStockInfo"), anyString()))
+                .thenReturn(PerToolCallBudgetStore.Decision.CONFIRMED);
+        when(toolRouter.invokeWithMeta(eq("getStockInfo"), anyMap())).thenReturn(
+                ToolRouter.ToolInvocationResult.builder().output("{\"ok\":true}").success(true).executed(true).build());
+        ToolRouterToolExecutor budgeted = new ToolRouterToolExecutor(toolRouter, objectMapper, eventService,
+                new LangchainToolConcurrencyThrottle(false, 20, 60), pythonSandboxDispatchStore, null, treeBudget);
+
+        ToolRouterToolExecutor.InvocationResult exceeded = budgeted.executeWithResult(
+                ToolExecutionRequest.builder().id("c1").name("searchWeb").arguments("{}").build(), null);
+        ToolRouterToolExecutor.InvocationResult sibling = budgeted.executeWithResult(
+                ToolExecutionRequest.builder().id("c2").name("getStockInfo").arguments("{}").build(), null);
+
+        assertFalse(exceeded.success());
+        assertTrue(exceeded.output().contains(UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED));
+        assertTrue(sibling.success());
+        verify(toolRouter, never()).invokeWithMeta(eq("searchWeb"), anyMap());
+        verify(toolRouter).invokeWithMeta(eq("getStockInfo"), anyMap());
+        verify(treeBudget, never()).releasePerTool(eq("run-123"), eq("searchWeb"), anyString());
+    }
+
+    @Test
+    void searchWebEventsCarryChineseDisplayNameAndSummary() {
+        AgentContext.setPhase("dual_pool_node_execution");
+        AgentContext.setStage("todo_execution");
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-search")
+                .name("searchWeb")
+                .arguments("{\"query\":\"新能源汽车产业链\"}")
+                .build();
+        when(toolRouter.invokeWithMeta(eq("searchWeb"), anyMap())).thenReturn(
+                ToolRouter.ToolInvocationResult.builder()
+                        .output("{\"ok\":true,\"data\":{\"hits\":[{},{},{}]}}")
+                        .success(true).durationMs(50L).executed(true).build());
+
+        executor.executeWithResult(request, null);
+
+        ArgumentCaptor<Map<String, Object>> started = ArgumentCaptor.forClass(Map.class);
+        verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_STARTED"), started.capture());
+        assertEquals("网页搜索", started.getValue().get("tool_display_name"));
+        assertEquals("正在搜索「新能源汽车产业链」", started.getValue().get("display_summary"));
+
+        ArgumentCaptor<Map<String, Object>> finished = ArgumentCaptor.forClass(Map.class);
+        verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"), finished.capture());
+        assertEquals("网页搜索", finished.getValue().get("tool_display_name"));
+        assertEquals("网页搜索「新能源汽车产业链」，命中 3 条外部资讯",
+                finished.getValue().get("display_summary"));
+    }
+
+    @Test
+    void budgetExceededFinishedEventCarriesZeroCreditsAndBudgetSummary() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        when(treeBudget.tryConsumePerTool(eq("run-123"), eq("searchWeb"), anyString()))
+                .thenReturn(PerToolCallBudgetStore.Decision.EXCEEDED);
+        ToolRouterToolExecutor budgeted = new ToolRouterToolExecutor(toolRouter, objectMapper, eventService,
+                new LangchainToolConcurrencyThrottle(false, 20, 60), pythonSandboxDispatchStore, null, treeBudget);
+
+        budgeted.executeWithResult(
+                ToolExecutionRequest.builder().id("c-budget").name("searchWeb").arguments("{\"query\":\"q\"}").build(),
+                null);
+
+        ArgumentCaptor<Map<String, Object>> finished = ArgumentCaptor.forClass(Map.class);
+        verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"), finished.capture());
+        Map<String, Object> payload = finished.getValue();
+        assertEquals("网页搜索", payload.get("tool_display_name"));
+        assertEquals("单个工具的调用次数上限已用满，已跳过", payload.get("display_summary"));
+        assertEquals(0, payload.get("creditsConsumed"));
+    }
+
+    @Test
+    void compactedFinishedEvent_summaryUsesUncompressedOutputWhilePreviewStaysModelOutput() {
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-compacted-daily")
+                .name("getStockDaily")
+                .arguments("{\"tsCode\":\"600519.SH\",\"startDateStr\":\"20260105\",\"endDateStr\":\"20260630\"}")
+                .build();
+        String raw = "{\"ok\":true,\"tool\":\"getStockDaily\",\"data\":{"
+                + "\"ts_code\":\"600519.SH\",\"start_date\":\"20260105\",\"end_date\":\"20260630\","
+                + "\"rows\":116}}";
+        String compacted = "{\"ok\":true,\"tool\":\"getStockDaily\",\"data\":{"
+                + "\"format\":\"tool_result truncated\",\"rawRef\":\"raw-ref:demo\","
+                + "\"summary\":\"{\\\"ok\\\":true\",\"truncated\":true}}";
+        when(toolRouter.invokeWithMeta(eq("getStockDaily"), anyMap())).thenReturn(
+                ToolRouter.ToolInvocationResult.builder()
+                        .output(compacted)
+                        .observabilityOutput(raw)
+                        .success(true).durationMs(50L).executed(true).build());
+
+        ToolRouterToolExecutor.InvocationResult result = executor.executeWithResult(request, null);
+
+        assertEquals(compacted, result.output());
+        ArgumentCaptor<Map<String, Object>> finished = ArgumentCaptor.forClass(Map.class);
+        verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"), finished.capture());
+        Map<String, Object> payload = finished.getValue();
+        assertEquals("股票历史日线", payload.get("tool_display_name"));
+        assertEquals("获取 600519.SH 日线 116 条（20260105–20260630）", payload.get("display_summary"));
+        assertEquals(compacted, payload.get("result_preview"));
     }
 }

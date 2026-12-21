@@ -92,7 +92,8 @@ class ToolRouterThrottleRejectionContractTest {
         // 未写入 observability
         verify(observabilityService, never()).recordToolCall(
                 anyString(), anyString(), anyString(), anyMap(), anyString(), anyLong(), anyBoolean(),
-                anyBoolean(), anyBoolean(), anyString(), anyString(), anyLong(), anyLong(), anyString()
+                anyBoolean(), anyBoolean(), anyString(), anyString(), anyLong(), anyLong(), anyString(),
+                any(), any()
         );
 
         // 拒绝计数器存在且为 1
@@ -175,11 +176,16 @@ class ToolRouterThrottleRejectionContractTest {
 
         // observability 被记录一次
         ArgumentCaptor<String> toolNameCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> displayNameCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> displaySummaryCaptor = ArgumentCaptor.forClass(String.class);
         verify(observabilityService).recordToolCall(
                 eq("run-d07-1"), any(), toolNameCaptor.capture(), anyMap(), anyString(),
-                anyLong(), eq(true), anyBoolean(), anyBoolean(), anyString(), anyString(), anyLong(), anyLong(), any()
+                anyLong(), eq(true), anyBoolean(), anyBoolean(), anyString(), anyString(), anyLong(), anyLong(), any(),
+                displayNameCaptor.capture(), displaySummaryCaptor.capture()
         );
         assertEquals("getStockInfo", toolNameCaptor.getValue());
+        assertEquals("股票基本信息", displayNameCaptor.getValue());
+        assertEquals("股票基本信息完成", displaySummaryCaptor.getValue());
 
         // tool.call Timer 已记录
         Timer timer = meterRegistry.find("tool.call")

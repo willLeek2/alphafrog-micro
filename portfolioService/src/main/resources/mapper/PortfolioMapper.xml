@@ -117,4 +117,12 @@
         WHERE id = #{id}
           AND user_id = #{userId}
     </update>
+    <select id="lockActive" resultType="long">
+        SELECT id
+        FROM alphafrog_portfolio
+        WHERE id = #{id}
+          AND user_id = #{userId}
+          AND status = 'active'
+        FOR UPDATE
+    </select>
 </mapper>

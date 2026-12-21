@@ -15,6 +15,8 @@ import world.willfrog.alphafrogmicro.agent.idl.DownloadAgentArtifactRequest;
 import world.willfrog.alphafrogmicro.agent.idl.DownloadAgentArtifactResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentConfigRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentToolsRequest;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentConfigResponse;
@@ -33,9 +35,11 @@ public class AgentToolsController {
     private AgentDubboService agentDubboServiceLangchain;
 
     private final AgentAuthSupport authSupport;
+    private final UserCapabilityResolver userCapabilityResolver;
 
-    public AgentToolsController(AgentAuthSupport authSupport) {
+    public AgentToolsController(AgentAuthSupport authSupport, UserCapabilityResolver userCapabilityResolver) {
         this.authSupport = authSupport;
+        this.userCapabilityResolver = userCapabilityResolver;
     }
 
     private AgentDubboService resolveService() {
@@ -65,8 +69,12 @@ public class AgentToolsController {
         }
         try {
             var resp = resolveService().listTools(ListAgentToolsRequest.newBuilder().setUserId(caller.userId()).build());
+            UserCapabilities capabilities = userCapabilityResolver.resolve(caller.user());
             List<AgentToolResponse> tools = new ArrayList<>();
             for (var t : resp.getItemsList()) {
+                if (!capabilities.allowsTool(t.getName())) {
+                    continue;
+                }
                 tools.add(new AgentToolResponse(t.getName(), t.getDescription(), t.getParametersJson()));
             }
             return ResponseWrapper.success(tools);
@@ -138,8 +146,7 @@ public class AgentToolsController {
             }
             headers.setContentType(mediaType);
             headers.setContentLength(resp.getContent().size());
-            String filename = resp.getFilename() == null || resp.getFilename().isBlank() ? "artifact.bin" : resp.getFilename();
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
+            ArtifactDownloadHeaders.setAttachment(headers, resp.getFilename());
             return ResponseEntity.ok().headers(headers).body(resp.getContent().toByteArray());
         } catch (RpcException e) {
             log.error("下载 artifact 失败: {}", e.getMessage());

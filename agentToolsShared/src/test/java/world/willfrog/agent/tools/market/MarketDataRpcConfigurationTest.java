@@ -19,7 +19,6 @@ import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
 import world.willfrog.agent.tools.dataset.ManifestWriter;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
 import world.willfrog.alphafrogmicro.common.lane.BetaFallbackCluster;
 import world.willfrog.alphafrogmicro.common.lane.LaneRegistryAutoConfiguration;
 import world.willfrog.alphafrogmicro.common.lane.RegistryDefaultFlagPostProcessor;
@@ -34,17 +33,24 @@ import static org.mockito.Mockito.mock;
 
 class MarketDataRpcConfigurationTest {
     private static final List<String> DUAL_SUBSCRIBE = List.of(
+            "marketDomesticStockService",
             "marketDomesticFundService",
             "marketDomesticIndexService",
-            "marketDomesticListedAssetService");
+            "marketDomesticListedAssetService",
+            "marketOnExchangeIndexCalendarService",
+            "marketOnExchangeAssetCoreService",
+            "marketOffExchangeAssetService");
     private static final Map<String, String> MARKET_FIELDS = Map.of(
             "marketDomesticStockService", "domesticStockService",
             "marketDomesticFundService", "domesticFundService",
             "marketDomesticIndexService", "domesticIndexService",
-            "marketDomesticListedAssetService", "domesticListedAssetService");
+            "marketDomesticListedAssetService", "domesticListedAssetService",
+            "marketOnExchangeIndexCalendarService", "indexCalendarService",
+            "marketOnExchangeAssetCoreService", "onExchangeAssetCoreService",
+            "marketOffExchangeAssetService", "offExchangeAssetService");
 
     @Test
-    void liveForm_stockAndOrdinarySubscribeOnlyBeta_dualSubscribeReadsBetaAndProduction() {
+    void liveForm_marketReferencesDualSubscribe_ordinaryStaysBetaOnly() {
         Map<String, Object> properties = liveFormProperties();
         try (AnnotationConfigApplicationContext context = context(properties, true)) {
             assertMarketInjectionAndLifecycle(context);
@@ -55,9 +61,9 @@ class MarketDataRpcConfigurationTest {
             assertEquals(1, defaults.size(), dump);
             assertEquals("beta", defaults.get(0).getId(), dump);
 
+            // 需求 09：股票引用补齐双订阅，和其它三类市场数据引用一致
             ReferenceBean<?> stock = reference(context, "marketDomesticStockService");
-            assertNull(stock.getReferenceConfig().getRegistryIds());
-            assertEquals(List.of("beta"), registryIds(stock));
+            assertEquals(List.of("beta", "production"), registryIds(stock));
             assertNull(stock.getReferenceConfig().getCluster());
 
             ReferenceBean<?> ordinary = reference(context, "ordinaryIndexService");
@@ -233,6 +239,5 @@ class MarketDataRpcConfigurationTest {
         @Bean AgentLlmLocalConfigLoader localConfigLoader() { return mock(AgentLlmLocalConfigLoader.class); }
         @Bean AgentLlmProperties llmProperties() { return new AgentLlmProperties(); }
         @Bean ObjectMapper objectMapper() { return new ObjectMapper(); }
-        @Bean SwIndustryMemberDao swIndustryMemberDao() { return mock(SwIndustryMemberDao.class); }
     }
 }

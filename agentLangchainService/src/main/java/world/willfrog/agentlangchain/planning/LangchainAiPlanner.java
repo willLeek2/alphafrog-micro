@@ -28,7 +28,11 @@ import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedExcepti
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
@@ -54,6 +58,15 @@ public class LangchainAiPlanner {
     private static final int DEFAULT_MAX_TODOS = 10;
     /** 两阶段规划的最大重试次数（schema 校验失败时重试） */
     private static final int DEFAULT_MAX_ATTEMPTS = 2;
+    /** 已知来源标识的中文展示名；未列出的标识直接展示原标识。 */
+    private static final Map<String, String> RETRIEVAL_SOURCE_NAMES = new LinkedHashMap<>();
+    private static final Map<String, String> WEB_SEARCH_SOURCE_NAMES = new LinkedHashMap<>();
+
+    static {
+        RETRIEVAL_SOURCE_NAMES.put("announcement", "上市公司公告");
+        RETRIEVAL_SOURCE_NAMES.put("research_report", "券商研究报告");
+        WEB_SEARCH_SOURCE_NAMES.put("external_info", "外部资讯搜索");
+    }
 
     private final AgentPromptService promptService;
     private final LangchainPlanningStructuredOutputSettings structuredOutputSettings;
@@ -185,6 +198,11 @@ public class LangchainAiPlanner {
                     // 规划是「决定本轮调多少工具」的时刻：把按当前运行口径读到的真实额度一并给模型。
                     strategyStage = PromptText.concat(strategyStage, PromptText.runtimeData("\n\n"), budgetNote);
                 }
+                PromptText sourceNote = sourceSelectionNote(request);
+                if (!sourceNote.text().isBlank()) {
+                    // 允许使用的来源清单随规划提示交给模型，模板正文不改动。
+                    strategyStage = PromptText.concat(strategyStage, PromptText.runtimeData("\n\n"), sourceNote);
+                }
                 ctx.addUserPrompt(preparation().userMessage(dynamicPrefix, strategyStage, request.getUserGoal(), history));
 
                 AgentContext.setStage("planning_strategy");
@@ -226,6 +244,9 @@ public class LangchainAiPlanner {
 
                 PromptText todosStage = promptService.planningTodosStageInstructionText(
                         effectiveStrategyMode.name(), overallPlan.detail(), toolList, maxTodos);
+                if (!sourceNote.text().isBlank()) {
+                    todosStage = PromptText.concat(todosStage, PromptText.runtimeData("\n\n"), sourceNote);
+                }
                 ctx.addUserPrompt(todosStage);
 
                 AgentContext.setStage("planning_todos");
@@ -301,6 +322,11 @@ public class LangchainAiPlanner {
                 // 单阶段路径没有 strategy 阶段，额度现状随 user message 一并给出。
                 userMessage = PromptText.concat(userMessage, PromptText.runtimeData("\n\n"), singleStageBudgetNote);
             }
+            PromptText singleStageSourceNote = sourceSelectionNote(request);
+            if (!singleStageSourceNote.text().isBlank()) {
+                // 单阶段路径没有 strategy 阶段，允许使用的来源清单随 user message 一并给出。
+                userMessage = PromptText.concat(userMessage, PromptText.runtimeData("\n\n"), singleStageSourceNote);
+            }
             List<PromptMessage> snapshot = List.of(PromptMessage.system(system), PromptMessage.user(userMessage));
             AgentContext.StructuredOutputSpec spec = AgentContext.getStructuredOutputSpec();
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -361,6 +387,66 @@ public class LangchainAiPlanner {
             return PromptText.runtimeData("");
         }
         return preparation().budgetNote(status);
+    }
+
+    /**
+     * 规划提示里的来源限制说明。
+     *
+     * <p>优先读取请求里显式带来的开关与来源清单，缺省时回退到当前线程上下文；
+     * 只有能力已开启且来源清单非空时才生成说明，关闭或没有来源时不附加任何文字。</p>
+     */
+    private PromptText sourceSelectionNote(LangchainPlanningRequest request) {
+        boolean webSearchEnabled = request.getWebSearchEnabled() != null
+                ? request.getWebSearchEnabled()
+                : AgentContext.isWebSearchEnabled();
+        List<String> webSearchSources = request.getWebSearchSources() != null
+                ? request.getWebSearchSources()
+                : AgentContext.getWebSearchSources();
+        boolean smartRetrievalEnabled = request.getSmartRetrievalEnabled() != null
+                ? request.getSmartRetrievalEnabled()
+                : AgentContext.isSmartRetrievalEnabled();
+        List<String> retrievalSources = request.getRetrievalSources() != null
+                ? request.getRetrievalSources()
+                : AgentContext.getRetrievalSources();
+
+        List<String> lines = new ArrayList<>();
+        List<String> cleanRetrieval = cleanSources(retrievalSources);
+        if (smartRetrievalEnabled && !cleanRetrieval.isEmpty()) {
+            lines.add("本轮允许使用的知识库来源：" + formatSourceList(cleanRetrieval, RETRIEVAL_SOURCE_NAMES)
+                    + "；只允许检索上述来源，未列出的来源禁止调用。");
+        }
+        List<String> cleanWeb = cleanSources(webSearchSources);
+        if (webSearchEnabled && !cleanWeb.isEmpty()) {
+            lines.add("本轮允许使用的搜索来源：" + formatSourceList(cleanWeb, WEB_SEARCH_SOURCE_NAMES) + "。");
+        }
+        return PromptText.runtimeData(String.join("\n", lines));
+    }
+
+    private static List<String> cleanSources(List<String> sources) {
+        List<String> result = new ArrayList<>();
+        if (sources == null) {
+            return result;
+        }
+        LinkedHashSet<String> seen = new LinkedHashSet<>();
+        for (String source : sources) {
+            if (source == null) {
+                continue;
+            }
+            String value = source.trim();
+            if (!value.isEmpty() && seen.add(value)) {
+                result.add(value);
+            }
+        }
+        return result;
+    }
+
+    private static String formatSourceList(List<String> sources, Map<String, String> knownNames) {
+        List<String> items = new ArrayList<>();
+        for (String source : sources) {
+            String name = knownNames.get(source);
+            items.add(name == null || name.isBlank() ? source : name + "（" + source + "）");
+        }
+        return String.join("、", items);
     }
 
     private ChatResponse chat(LangchainPlanningRequest request, int attempt, String phase, List<PromptMessage> snapshot) {

@@ -6,9 +6,14 @@ import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
+import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
+import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
 import world.willfrog.agent.platform.treebudget.RootTreeBudgetStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agentlangchain.control.dualpool.RootRunResolver;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.util.Map;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -23,6 +28,10 @@ public class RootTreeCallBudget {
     private final RootRunResolver roots;
     private final AgentRunMapper runs;
     private final AgentRunBudgetService config;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private PerToolCallBudgetStore perToolBudget;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ObjectMapper objectMapper;
 
     public void beforeModelCall(NodeWorkItemIdentity segment, String modelTurn) {
         if (segment == null || modelTurn == null || modelTurn.isBlank()) {
@@ -137,6 +146,76 @@ public class RootTreeCallBudget {
         boolean unlimited = limit <= 0;
         long remaining = unlimited ? 0L : Math.max(0L, limit - used);
         return new ToolCallBudgetStatus("tool_calls", unlimited, used, limit, remaining, scopeNote);
+    }
+
+    /**
+     * 按（根运行、提问轮次、工具名）扣一次单工具额度。超过上限时返回 EXCEEDED，不抛
+     * {@link RunBudgetException}，同轮其它工具可以继续执行。
+     */
+    public PerToolCallBudgetStore.Decision tryConsumePerTool(String runId, String toolName, String toolCallId) {
+        if (perToolBudget == null || runId == null || runId.isBlank() || toolName == null || toolName.isBlank()) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        AgentRun run = runs.findById(runId);
+        if (run == null) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        Map<String, Object> ext = RunCapabilitySnapshot.parseExt(run.getExt(), objectMapper());
+        if (!RunCapabilitySnapshot.appliesPerToolBudget(ext)) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        String rootRunId = resolvePerToolRootRunId(runId, ext);
+        int turnGeneration = RunCapabilitySnapshot.turnGeneration(ext);
+        int limit = RunCapabilitySnapshot.budgetFor(ext, toolName);
+        String operation = RunCapabilitySnapshot.operationId(rootRunId, turnGeneration, toolName, toolCallId);
+        return perToolBudget.tryConsume(rootRunId, turnGeneration, toolName, operation, limit);
+    }
+
+    public void releasePerTool(String runId, String toolName, String toolCallId) {
+        if (perToolBudget == null || runId == null || runId.isBlank() || toolName == null) {
+            return;
+        }
+        AgentRun run = runs.findById(runId);
+        if (run == null) {
+            return;
+        }
+        Map<String, Object> ext = RunCapabilitySnapshot.parseExt(run.getExt(), objectMapper());
+        if (!RunCapabilitySnapshot.appliesPerToolBudget(ext)) {
+            return;
+        }
+        String rootRunId = resolvePerToolRootRunId(runId, ext);
+        int turnGeneration = RunCapabilitySnapshot.turnGeneration(ext);
+        String operation = RunCapabilitySnapshot.operationId(rootRunId, turnGeneration, toolName, toolCallId);
+        perToolBudget.release(rootRunId, turnGeneration, toolName, operation);
+    }
+
+    public int usedPerTool(String runId, String toolName) {
+        if (perToolBudget == null || runId == null || toolName == null) {
+            return 0;
+        }
+        AgentRun run = runs.findById(runId);
+        if (run == null) {
+            return 0;
+        }
+        Map<String, Object> ext = RunCapabilitySnapshot.parseExt(run.getExt(), objectMapper());
+        String rootRunId = resolvePerToolRootRunId(runId, ext);
+        return perToolBudget.usedCount(rootRunId, RunCapabilitySnapshot.turnGeneration(ext), toolName);
+    }
+
+    private String resolvePerToolRootRunId(String runId, Map<String, Object> ext) {
+        String fromExt = RunCapabilitySnapshot.rootRunId(ext, runId);
+        if (roots == null) {
+            return fromExt;
+        }
+        try {
+            return roots.rootRunId(runId);
+        } catch (RuntimeException ignored) {
+            return fromExt;
+        }
+    }
+
+    private ObjectMapper objectMapper() {
+        return objectMapper == null ? new ObjectMapper() : objectMapper;
     }
 
     private static String operationId(String kind, String first, String second) {

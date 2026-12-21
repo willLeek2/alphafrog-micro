@@ -42,6 +42,8 @@ message CreateAgentRunRequest {
   bool generate_artifacts = 12;   // 默认 false；只控制用户可查询/下载的正式产物
   string deployment_id = 13 [deprecated = true]; // 服务端忽略；由实际受理的 Agent 实例写入身份
   string deployment_generation_id = 14 [deprecated = true]; // 服务端忽略
+  string workspace_restore_version_id = 15;
+  string workspace_restore_logical_workspace_id = 16;
 }
 
 message GetAgentRunRequest {
@@ -138,6 +140,7 @@ message GetAgentRunResultRequest {
 message GetAgentRunCostRequest {
   string user_id = 1;
   string id = 2;
+  bool is_admin = 3;
 }
 
 // 内部只读：一次查询一批根运行的状态、时间与总费用。单条 GetRun / GetRunCost 仍保留给旧网关。
@@ -234,6 +237,7 @@ message AgentRunStatusMessage {
   int64 elapsed_ms = 15;
   string observability_summary_json = 16;
   bool observability_full_available = 17;
+  string planning_mode = 18;
 }
 
 // 仅供沙箱网关在取得 Run 关联的持久资源前回查。请求不接受用户或模型提供的
@@ -276,6 +280,7 @@ message AgentArtifactMessage {
   string meta_json = 6;
   string created_at = 7;
   int64 expires_at_millis = 8;
+  optional int64 size_bytes = 9;
 }
 
 message ListAgentArtifactsRequest {
@@ -508,6 +513,7 @@ message SendAgentMessageRequest {
   bool stream = 5;              // 是否流式响应（预留）
   string deployment_id = 6 [deprecated = true]; // 服务端忽略，使用 Run 已保存身份与本机身份核对
   string deployment_generation_id = 7 [deprecated = true];
+  bool debug_mode = 8;
 }
 
 // 发送消息响应
@@ -540,6 +546,7 @@ message GetAgentSnapshotPartsRequest {
   string user_id = 1;
   string id = 2;
   int32 max_part_size = 3;
+  bool is_admin = 4;
 }
 
 message AgentSnapshotPartsMetaMessage {
@@ -560,6 +567,7 @@ message GetAgentSnapshotPartRequest {
   string id = 2;
   int32 part_index = 3;
   int32 max_part_size = 4;
+  bool is_admin = 5;
 }
 
 message AgentSnapshotPartMessage {
@@ -672,4 +680,20 @@ service AgentDubboService {
 service AgentRunPersistentResourceEligibilityService {
   rpc CheckEligibility(CheckRunPersistentResourceEligibilityRequest)
       returns (CheckRunPersistentResourceEligibilityResponse);
+}
+
+message SignWorkspaceArchiveGetRequest {
+  string object_key = 1;
+}
+
+message SignWorkspaceArchiveGetResponse {
+  string url = 1;
+  string expires_at = 2;
+  string error = 3;
+}
+
+// 前端不持有对象存储密钥；管理员阅读链接由 langchain 签发 GET。
+service WorkspaceArchiveSignService {
+  rpc SignGet(SignWorkspaceArchiveGetRequest)
+      returns (SignWorkspaceArchiveGetResponse);
 }

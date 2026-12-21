@@ -27,6 +27,8 @@ public class TraceSpanItem {
 
     // Tool specific
     private String toolName;
+    private String displayName;
+    private String displaySummary;
     private Boolean success;
     private Boolean cacheHit;
     private String decisionLlmTraceId;

@@ -16,6 +16,9 @@ import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResultOrigin;
 import world.willfrog.agent.platform.experiment.AgentExperimentClient;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
+import world.willfrog.alphafrogmicro.externalinfo.idl.GetTodayMarketNewsRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.GetTodayMarketNewsResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.MarketNewsItemMessage;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchHit;
@@ -35,8 +38,12 @@ import world.willfrog.racing.idl.ExperimentUsageReceipt;
 import world.willfrog.racing.idl.RecordExperimentUsageRequest;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,6 +56,9 @@ import java.util.UUID;
  */
 @Component
 public class SearchTools {
+
+    private static final String SEARCH_SOURCE_ID = "external_info";
+    private static final String SEARCH_SOURCE_NAME = "外部资讯搜索";
 
     @Autowired
     @Qualifier("externalInfoDubboService")
@@ -87,6 +97,154 @@ public class SearchTools {
                 skipRagPrefetch, timeRangeStart, timeRangeEnd, maxResults));
     }
 
+    @Tool
+    public String getUsMarketNews(
+            @P(value = "美股 ticker，支持 | 或逗号分隔，如 AAPL.US|MSFT.US；tickers 与 tags 至少填一项", required = false) String tickers,
+            @P(value = "新闻标签，支持 | 或逗号分隔，如 EARNINGS|TECH；tickers 与 tags 至少填一项", required = false) String tags,
+            @P(value = "起始日期 YYYYMMDD 或 ISO-8601，按 UTC 自然日零点起算，可选", required = false) String startDate,
+            @P(value = "结束日期 YYYYMMDD 或 ISO-8601，按 UTC 自然日含当天最后一纳秒，可选", required = false) String endDate,
+            @P(value = "最大返回条数，可选", required = false) Integer limit) {
+        List<String> tickerList = parseNewsTokens(tickers);
+        List<String> tagList = parseNewsTokens(tags);
+        if (tickerList.isEmpty() && tagList.isEmpty()) {
+            return newsFail("INVALID_ARGUMENT", "tickers or tags is required", Map.of(
+                    "tickers", nvl(tickers), "tags", nvl(tags)));
+        }
+        int resolvedLimit = limit == null || limit <= 0 ? 20 : Math.min(limit, 100);
+        String startIso;
+        String endIso;
+        try {
+            startIso = toNewsPublishedDate(startDate, true);
+            endIso = toNewsPublishedDate(endDate, false);
+        } catch (DateTimeParseException e) {
+            return newsFail("INVALID_ARGUMENT", "startDate/endDate 必须是 YYYYMMDD 或 ISO-8601，日期按 UTC 自然日解释", Map.of(
+                    "start_date", nvl(startDate), "end_date", nvl(endDate), "message", nvl(e.getMessage())));
+        }
+        try {
+            GetTodayMarketNewsRequest.Builder builder = GetTodayMarketNewsRequest.newBuilder()
+                    .addAllTickers(tickerList)
+                    .addAllTags(tagList)
+                    .setLimit(resolvedLimit);
+            if (startIso != null) {
+                builder.setStartPublishedDate(startIso);
+            }
+            if (endIso != null) {
+                builder.setEndPublishedDate(endIso);
+            }
+            GetTodayMarketNewsResponse resp = externalInfoDubboService.getTodayMarketNews(builder.build());
+            List<Map<String, Object>> items = new ArrayList<>();
+            for (MarketNewsItemMessage item : resp.getDataList()) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("id", item.getId());
+                row.put("timestamp", item.getTimestamp());
+                row.put("title", item.getTitle());
+                row.put("source", item.getSource());
+                row.put("category", item.getCategory());
+                row.put("url", item.getUrl());
+                items.add(row);
+            }
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("tickers", tickerList);
+            data.put("tags", tagList);
+            data.put("start_date", nvl(startDate));
+            data.put("end_date", nvl(endDate));
+            data.put("limit", resolvedLimit);
+            data.put("provider", resp.getProvider());
+            data.put("updated_at", resp.getUpdatedAt());
+            data.put("count", items.size());
+            data.put("items", items);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("ok", true);
+            payload.put("tool", "getUsMarketNews");
+            payload.put("data", data);
+            payload.put("error", null);
+            return writeJson(payload);
+        } catch (Exception e) {
+            return newsFail("TOOL_ERROR", "Error fetching US market news", Map.of("message", nvl(e.getMessage())));
+        }
+    }
+
+    private String newsFail(String code, String message, Map<String, Object> details) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("ok", false);
+        payload.put("tool", "getUsMarketNews");
+        payload.put("data", Map.of());
+        Map<String, Object> err = new LinkedHashMap<>();
+        err.put("code", code);
+        err.put("message", message);
+        err.put("details", details == null ? Map.of() : details);
+        ToolFailureCategory.putCategoryIfResolved(err, code, null);
+        payload.put("error", err);
+        return writeJson(payload);
+    }
+
+    private List<String> parseNewsTokens(String raw) {
+        String value = nvl(raw).trim();
+        if (value.isEmpty()) {
+            return List.of();
+        }
+        if (value.startsWith("[") && value.endsWith("]")) {
+            try {
+                List<?> parsed = objectMapper.readValue(value, List.class);
+                List<String> tokens = new ArrayList<>();
+                for (Object item : parsed) {
+                    if (item != null && !item.toString().isBlank()) {
+                        tokens.add(item.toString().trim());
+                    }
+                }
+                return tokens;
+            } catch (Exception ignored) {
+                // 非 JSON 数组时按分隔符解析
+            }
+        }
+        List<String> tokens = new ArrayList<>();
+        for (String part : value.split("[,|]")) {
+            if (!part.isBlank()) {
+                tokens.add(part.trim());
+            }
+        }
+        return tokens;
+    }
+
+    private String toNewsPublishedDate(String raw, boolean startOfDay) {
+        String value = nvl(raw).trim();
+        if (value.isEmpty()) {
+            return null;
+        }
+        if (value.contains("T")) {
+            try {
+                return OffsetDateTime.parse(value).toInstant().toString();
+            } catch (DateTimeParseException ignored) {
+                // 再按 UTC Instant 解析
+            }
+            try {
+                return java.time.Instant.parse(value).toString();
+            } catch (DateTimeParseException ignored) {
+                // 无时区本地时间按 UTC 解释
+            }
+            return LocalDateTime.parse(value, DateTimeFormatter.ISO_LOCAL_DATE_TIME)
+                    .atOffset(ZoneOffset.UTC)
+                    .toInstant()
+                    .toString();
+        }
+        if (value.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            return utcDayBound(LocalDate.parse(value, DateTimeFormatter.ISO_LOCAL_DATE), startOfDay);
+        }
+        String digits = value.replaceAll("[^0-9]", "");
+        if (digits.length() != 8) {
+            throw new DateTimeParseException("unsupported news date", value, 0);
+        }
+        LocalDate date = LocalDate.parse(digits, DateTimeFormatter.BASIC_ISO_DATE);
+        return utcDayBound(date, startOfDay);
+    }
+
+    private static String utcDayBound(LocalDate date, boolean startOfDay) {
+        if (startOfDay) {
+            return date.atStartOfDay(ZoneOffset.UTC).toInstant().toString();
+        }
+        return date.plusDays(1).atStartOfDay(ZoneOffset.UTC).minusNanos(1).toInstant().toString();
+    }
+
     /** 缓存读取前固定实际参数，后续执行沿用该快照。 */
     public PreparedSearchArguments prepareArguments(String query, String scene, String backend, String strength,
             boolean skipHotCache, boolean skipRagPrefetch, String timeRangeStart, String timeRangeEnd, int maxResults) {
@@ -94,6 +252,14 @@ public class SearchTools {
         int limit = resolveMaxResults(runConfig.maxResults(), maxResults);
         boolean effectiveSkipHotCache = runConfig.skipHotCache() != null ? runConfig.skipHotCache() : skipHotCache;
         boolean effectiveSkipRagPrefetch = runConfig.skipRagPrefetch() != null ? runConfig.skipRagPrefetch() : skipRagPrefetch;
+        List<String> allowedWebSearchSources = AgentContext.getWebSearchSources();
+        List<String> retrievalSources = AgentContext.getRetrievalSources();
+        // 只有本轮开启智能检索且允许知识库来源非空、且未要求跳过预查时才请求外部资讯服务做预查；
+        // 其余情况明确跳过预查，由服务侧仅按请求字段判断是否预查。
+        boolean ragPrefetchEnabled = AgentContext.isSmartRetrievalEnabled()
+                && !retrievalSources.isEmpty()
+                && !effectiveSkipRagPrefetch;
+        boolean effectiveSkipRagPrefetchFlag = !ragPrefetchEnabled;
         Map<String, Object> details = new LinkedHashMap<>();
         String experimentId = maxResultsExperimentId == null ? "" : maxResultsExperimentId.strip();
         if (!experimentId.isEmpty()) {
@@ -133,24 +299,35 @@ public class SearchTools {
                 details.put("ordinary_default_source_json", source.getBusinessDefaultSourceJson());
             }
         }
-        WebSearchRequest req = WebSearchRequest.newBuilder()
+        WebSearchRequest.Builder requestBuilder = WebSearchRequest.newBuilder()
                 .setQuery(nvl(query))
                 .setScene(nvl(scene))
                 .setBackend(firstText(runConfig.backend(), backend))
                 .setStrength(firstText(runConfig.strength(), strength))
                 .setSkipHotCache(effectiveSkipHotCache)
-                .setSkipRagPrefetch(effectiveSkipRagPrefetch)
+                .setSkipRagPrefetch(effectiveSkipRagPrefetchFlag)
                 .setTimeRangeStart(nvl(timeRangeStart))
                 .setTimeRangeEnd(nvl(timeRangeEnd))
                 .setMaxResults(limit)
                 .setRunId(nvl(AgentContext.getRunId()))
-                .setUserId(nvl(AgentContext.getUserId()))
-                .build();
-        Map<String, Object> actual = Map.of("query", req.getQuery(), "scene", req.getScene(),
-                "backend", req.getBackend(), "strength", req.getStrength(),
-                "skipHotCache", req.getSkipHotCache(), "skipRagPrefetch", req.getSkipRagPrefetch(),
-                "timeRangeStart", req.getTimeRangeStart(), "timeRangeEnd", req.getTimeRangeEnd(),
-                "maxResults", req.getMaxResults());
+                .setUserId(nvl(AgentContext.getUserId()));
+        requestBuilder.addAllAllowedSources(allowedWebSearchSources);
+        if (ragPrefetchEnabled) {
+            requestBuilder.addAllRagPrefetchDocTypes(retrievalSources);
+        }
+        WebSearchRequest req = requestBuilder.build();
+        Map<String, Object> actual = new LinkedHashMap<>();
+        actual.put("query", req.getQuery());
+        actual.put("scene", req.getScene());
+        actual.put("backend", req.getBackend());
+        actual.put("strength", req.getStrength());
+        actual.put("skipHotCache", req.getSkipHotCache());
+        actual.put("skipRagPrefetch", req.getSkipRagPrefetch());
+        actual.put("timeRangeStart", req.getTimeRangeStart());
+        actual.put("timeRangeEnd", req.getTimeRangeEnd());
+        actual.put("maxResults", req.getMaxResults());
+        actual.put("allowedSources", req.getAllowedSourcesList());
+        actual.put("ragPrefetchDocTypes", req.getRagPrefetchDocTypesList());
         String discriminator;
         try {
             discriminator = details.isEmpty() ? "" : objectMapper.writeValueAsString(details);
@@ -162,6 +339,20 @@ public class SearchTools {
 
     public String searchWebPrepared(PreparedSearchArguments prepared) {
         WebSearchRequest req = prepared.request();
+        if (req.getAllowedSourcesList().isEmpty()) {
+            // 没有允许的搜索来源时直接拒绝，不调用外部资讯服务，也不切换到未选来源。
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("ok", false);
+            payload.put("tool", "searchWeb");
+            payload.put("data", preparedDetails(prepared));
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("code", "CAPABILITY_DISABLED");
+            err.put("message", "本轮没有允许的搜索来源");
+            err.put("details", Map.of());
+            err.put("category", ToolFailureCategory.UNSUPPORTED.name());
+            payload.put("error", err);
+            return writeJson(payload);
+        }
         {
             if (promptReader == null) throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
                     "网页搜索缺少原根正文读取组件");
@@ -226,6 +417,8 @@ public class SearchTools {
                 row.put("source", hit.getSource());
                 row.put("published_date", hit.getPublishedDate());
                 row.put("score", hit.getScore());
+                row.put("source_id", SEARCH_SOURCE_ID);
+                row.put("source_name", SEARCH_SOURCE_NAME);
                 hits.add(row);
             }
 
@@ -237,6 +430,8 @@ public class SearchTools {
                 row.put("index", citation.getIndex());
                 row.put("url", citation.getUrl());
                 row.put("title", citation.getTitle());
+                row.put("source_id", SEARCH_SOURCE_ID);
+                row.put("source_name", SEARCH_SOURCE_NAME);
                 citations.add(row);
             }
 

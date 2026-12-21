@@ -75,7 +75,35 @@ class MarketDbQueryToolsTest {
         JsonNode body = read(tools.queryMarketDb("SELECT 1", "INTERACTIVE"));
 
         assertFalse(body.path("ok").asBoolean());
-        assertEquals("NOT_ADMIN", body.path("error").path("code").asText());
+        assertEquals("TOOL_PERMISSION_DENIED", body.path("error").path("code").asText());
+    }
+
+    @Test
+    void allowedToolsWithoutQueryMarketDbIsDeniedEvenIfAdminFlagIsTrue() throws Exception {
+        AgentRun run = new AgentRun();
+        run.setId(RUN_ID);
+        run.setExt("{\"is_admin\":true,\"allowed_tools\":[\"searchWeb\"],"
+                + "\"tool_call_budgets\":{\"queryMarketDb\":0},\"default_tool_call_budget\":50}");
+        when(agentRunMapper.findById(RUN_ID)).thenReturn(run);
+
+        JsonNode body = read(tools.queryMarketDb("SELECT 1", "INTERACTIVE"));
+
+        assertFalse(body.path("ok").asBoolean());
+        assertEquals("TOOL_PERMISSION_DENIED", body.path("error").path("code").asText());
+    }
+
+    @Test
+    void allowedToolsWithQueryMarketDbAndBudgetPassesPermissionCheck() throws Exception {
+        AgentRun run = new AgentRun();
+        run.setId(RUN_ID);
+        run.setExt("{\"is_admin\":false,\"allowed_tools\":[\"queryMarketDb\"],"
+                + "\"tool_call_budgets\":{\"queryMarketDb\":50},\"default_tool_call_budget\":50}");
+        when(agentRunMapper.findById(RUN_ID)).thenReturn(run);
+
+        JsonNode body = read(tools.queryMarketDb("SELECT 1", "INTERACTIVE"));
+
+        assertFalse(body.path("ok").asBoolean());
+        assertEquals("MARKET_DB_UNAVAILABLE", body.path("error").path("code").asText());
     }
 
     @Test

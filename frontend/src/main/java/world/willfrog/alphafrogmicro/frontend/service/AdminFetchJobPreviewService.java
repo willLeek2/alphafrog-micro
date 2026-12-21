@@ -23,10 +23,8 @@ import java.util.stream.Collectors;
 public class AdminFetchJobPreviewService {
 
     private final AdminFetchJobExpansionService expansionService;
-
-    private static final int MAX_LEAF_TASKS = 5000;
-    private static final int DEFAULT_WORKER_THREADS = 4;
-    private static final int DEFAULT_TASK_INTERVAL_MS = 200;
+    private final FetchExecutionOptionsService executionOptionsService;
+    private final world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig adminFetchConfig;
 
     /**
      * 预览入口：校验 mode → 展开叶子任务 → 参数分析 → 行为摘要 → 组装响应。
@@ -38,93 +36,92 @@ public class AdminFetchJobPreviewService {
         List<Map<String, Object>> parameterAnalysis = new ArrayList<>();
         List<Map<String, Object>> behaviorSummary = new ArrayList<>();
 
+        FetchExecutionOptionsService.ValidationResult optionsResult = executionOptionsService.validate(body);
+        for (FetchExecutionOptionsService.OptionError oe : optionsResult.errors()) {
+            errors.add(new PreviewError(oe.path(), oe.code(), oe.message()));
+        }
+
         String mode = expansionService.getString(body, "mode");
         if (mode == null || !Set.of("tasks", "task_sets", "fetch_info", "all").contains(mode)) {
             errors.add(new PreviewError("mode", "INVALID_MODE", "mode 必须是 tasks / task_sets / fetch_info / all 之一"));
-            return buildPreviewResponse(false, errors, warnings, parameterAnalysis, behaviorSummary, body);
+            return buildPreviewResponse(false, errors, warnings, parameterAnalysis, behaviorSummary, optionsResult);
         }
 
         List<LeafTask> leafTasks;
+        List<FetchParamValidationError> paramErrors = new ArrayList<>();
         try {
-            leafTasks = expansionService.expandJobBody(body, mode);
+            leafTasks = expansionService.expandJobBodyCollectingErrors(body, mode, paramErrors);
+        } catch (FetchParamValidationException e) {
+            for (FetchParamValidationError pe : e.getErrors()) {
+                errors.add(new PreviewError(pe.path(), pe.code(), pe.message()));
+            }
+            return buildPreviewResponse(false, errors, warnings, parameterAnalysis, behaviorSummary, optionsResult);
         } catch (IllegalArgumentException e) {
             errors.add(new PreviewError("", "EXPANSION_ERROR", e.getMessage()));
-            return buildPreviewResponse(false, errors, warnings, parameterAnalysis, behaviorSummary, body);
+            return buildPreviewResponse(false, errors, warnings, parameterAnalysis, behaviorSummary, optionsResult);
+        }
+        for (FetchParamValidationError pe : paramErrors) {
+            errors.add(new PreviewError(pe.path() == null ? "" : pe.path(), pe.code(), pe.message()));
         }
 
-        if (leafTasks.isEmpty()) {
+        int maxLeafTasks = Math.max(1, adminFetchConfig.current().maxLeafTasks());
+        if (leafTasks.isEmpty() && errors.isEmpty()) {
             errors.add(new PreviewError("", "NO_TASKS", "没有可执行的任务，请检查请求体中的 tasks / task_sets / fetch_info 配置"));
         }
-
-        if (leafTasks.size() > MAX_LEAF_TASKS) {
+        if (leafTasks.size() > maxLeafTasks) {
             errors.add(new PreviewError("", "EXCEEDS_MAX_LEAF_TASKS",
-                    "展开后的叶子任务数超过上限 " + MAX_LEAF_TASKS + "，当前 " + leafTasks.size()));
+                    "展开后的叶子任务数超过上限 " + maxLeafTasks + "，当前 " + leafTasks.size()));
         }
 
         try {
-            parameterAnalysis.addAll(analyzeBodyParameters(body, mode, errors, warnings));
+            // 参数分析只用于展示「哪些字段生效/被忽略」，错误以统一参数校验结果（上面的 paramErrors）为准
+            List<PreviewError> analysisErrors = new ArrayList<>();
+            List<PreviewWarning> analysisWarnings = new ArrayList<>();
+            parameterAnalysis.addAll(analyzeBodyParameters(body, mode, analysisErrors, analysisWarnings));
+            warnings.addAll(analysisWarnings);
         } catch (Exception e) {
             log.warn("Failed to analyze parameters", e);
         }
 
         behaviorSummary.addAll(buildBehaviorSummary(leafTasks));
 
-        return buildPreviewResponse(errors.isEmpty(), errors, warnings, parameterAnalysis, behaviorSummary, body);
+        return buildPreviewResponse(errors.isEmpty(), errors, warnings, parameterAnalysis, behaviorSummary, optionsResult);
     }
 
     private Map<String, Object> buildPreviewResponse(boolean valid, List<PreviewError> errors,
                                                      List<PreviewWarning> warnings,
                                                      List<Map<String, Object>> parameterAnalysis,
                                                      List<Map<String, Object>> behaviorSummary,
-                                                     Map<String, Object> body) {
+                                                     FetchExecutionOptionsService.ValidationResult optionsResult) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("valid", valid);
-        result.put("errors", errors.stream().map(e -> Map.of("path", e.path(), "code", e.code(), "message", e.message())).toList());
-        result.put("warnings", warnings.stream().map(w -> Map.of("path", w.path(), "code", w.code(), "message", w.message())).toList());
+        result.put("errors", errors.stream().map(e -> Map.of("path", e.path() == null ? "" : e.path(),
+                "code", e.code() == null ? "" : e.code(),
+                "message", e.message() == null ? "" : e.message())).toList());
+        result.put("warnings", warnings.stream().map(w -> Map.of("path", w.path() == null ? "" : w.path(),
+                "code", w.code() == null ? "" : w.code(),
+                "message", w.message() == null ? "" : w.message())).toList());
         result.put("parameterAnalysis", parameterAnalysis);
         result.put("behaviorSummary", behaviorSummary);
-        result.put("executionPlan", buildExecutionPlan(body));
+        result.put("executionOptions", optionsResult.values());
+        result.put("executionPlan", buildExecutionPlan(optionsResult));
         return result;
     }
 
-    private Map<String, Object> buildExecutionPlan(Map<String, Object> body) {
-        Map<String, Object> opts = parseExecutionOptions(body);
+    private Map<String, Object> buildExecutionPlan(FetchExecutionOptionsService.ValidationResult optionsResult) {
+        Map<String, Object> opts = optionsResult == null ? Map.of() : optionsResult.values();
         Map<String, Object> plan = new LinkedHashMap<>();
         plan.put("orchestrationMode", "SERVER_ASYNC");
         plan.put("workerThreads", opts.get("workerThreads"));
         plan.put("taskIntervalMs", opts.get("taskIntervalMs"));
+        plan.put("maxRuntimeSeconds", opts.get("maxRuntimeSeconds"));
+        plan.put("maxPages", opts.get("maxPages"));
+        plan.put("maxItems", opts.get("maxItems"));
+        plan.put("maxConcurrentRequests", opts.get("maxConcurrentRequests"));
+        plan.put("maxResponseBytes", opts.get("maxResponseBytes"));
+        plan.put("logMaxChars", opts.get("logMaxChars"));
         plan.put("note", "任务提交后由服务端继续派发，关闭页面不影响执行。");
         return plan;
-    }
-
-    /** 解析 execution_options，提供 workerThreads / taskIntervalMs 默认值及范围校验 */
-    private Map<String, Object> parseExecutionOptions(Map<String, Object> body) {
-        Map<String, Object> defaults = new LinkedHashMap<>();
-        defaults.put("workerThreads", DEFAULT_WORKER_THREADS);
-        defaults.put("taskIntervalMs", DEFAULT_TASK_INTERVAL_MS);
-
-        Object eoRaw = body.get("execution_options");
-        if (!(eoRaw instanceof Map<?, ?> eoMap)) {
-            return defaults;
-        }
-        @SuppressWarnings("unchecked")
-        Map<String, Object> eo = (Map<String, Object>) eoMap;
-
-        Object wt = eo.get("worker_threads");
-        if (wt != null) {
-            int w = expansionService.getIntValue(wt, DEFAULT_WORKER_THREADS);
-            if (w >= 1 && w <= 20) {
-                defaults.put("workerThreads", w);
-            }
-        }
-        Object ti = eo.get("task_interval_ms");
-        if (ti != null) {
-            int t = expansionService.getIntValue(ti, DEFAULT_TASK_INTERVAL_MS);
-            if (t >= 0 && t <= 300000) {
-                defaults.put("taskIntervalMs", t);
-            }
-        }
-        return defaults;
     }
 
     /** 对 body 中的每个任务源（tasks / task_sets / fetch_info）做参数分析 */

@@ -43,6 +43,11 @@ public class ResponseWrapper<T> implements Serializable {
      * 请求ID，用于链路追踪
      */
     private String requestId;
+
+    /**
+     * 业务错误码。权限拒绝时为 AGENT_PERMISSION_DENIED。
+     */
+    private String errorCode;
     
     /**
      * 成功响应
@@ -139,5 +144,18 @@ public class ResponseWrapper<T> implements Serializable {
      */
     public boolean isSuccess() {
         return ResponseCode.SUCCESS.getCode().equals(this.code);
+    }
+
+    /**
+     * 业务角色无权使用请求参数时的拒绝响应。调用方应通过 ResponseEntity 把 HTTP 状态设为 403。
+     */
+    public static <T> ResponseWrapper<T> permissionDenied(String message, T data) {
+        return ResponseWrapper.<T>builder()
+                .code(ResponseCode.FORBIDDEN.getCode())
+                .errorCode("AGENT_PERMISSION_DENIED")
+                .message(message)
+                .data(data)
+                .timestamp(System.currentTimeMillis())
+                .build();
     }
 }

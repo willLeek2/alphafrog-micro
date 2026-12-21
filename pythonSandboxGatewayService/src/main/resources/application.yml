@@ -52,6 +52,9 @@ sandbox:
     # 查询与长任务之间；默认 2 分钟。启动期校验要求
     # short-read-timeout-millis < workspace-read-timeout-millis < long-read-timeout-millis。
     workspace-read-timeout-millis: ${AF_SANDBOX_WORKSPACE_READ_TIMEOUT_MILLIS:120000}
+    # 归档客户端读超时：保存、恢复、列出版本、按短期删除链接清理。默认 10 分钟，
+    # 必须满足 short < workspace < archive < long。
+    archive-read-timeout-millis: ${AF_SANDBOX_ARCHIVE_READ_TIMEOUT_MILLIS:600000}
     # 260809-26Q3-stage1-w3 D13 MUST-FIX 3 (Cindy 91490076 #3 + 6a6e6158):
     # Platform max task timeout. Gateway rejects createTask requests whose
     # effective timeout (timeoutSeconds * 1000, conservative ceil; V1.5 req 02

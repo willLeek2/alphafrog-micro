@@ -1,0 +1,273 @@
+syntax = "proto3";
+
+option java_multiple_files = true;
+
+package world.willfrog.alphafrogmicro.asset.idl.onexchange;
+
+/**
+  场内资产核心查询：标的统一信息、跨市场检索、日线合并查询、ETF 复权与份额、Tiingo 外汇与加密日线。
+
+  说明：
+  - 数值与时间戳字段统一使用 optional：数据库里行情列、估值列、份额列都可为空（骨架行），
+    proto3 的 optional 才能区分「没有值」与「值等于 0」。
+  - Tiingo 美股、外汇、加密对应的表在需求 10 建表；本轮只定义接口，查询时缺表要安全返回空。
+ */
+
+/**
+  场内标的基础信息
+ */
+
+message GetAssetInfoRequest {
+  // 完整代码，如 000001.SZ / 510300.SH / 000300.SH / AAPL.US / USDCNY.FX；按代码精确查询
+  string tsCode = 1;
+  // stock / etf / index / us_stock / fx / crypto；为空时按代码后缀与各表查询结果判断
+  string assetType = 2;
+  // cn / us / all；为空时按后缀推断（.US/.FX/.CRYPTO→us，其余→cn）
+  string marketScope = 3;
+}
+
+message AssetInfoItem {
+  // stock / etf / index
+  string assetType = 1;
+  string tsCode = 2;
+  string symbol = 3;
+  string name = 4;
+  string fullName = 5;
+  // 股票字段
+  string enName = 6;
+  string cnspell = 7;
+  string area = 8;
+  string industry = 9;
+  string market = 10;
+  string exchange = 11;
+  string currType = 12;
+  string listStatus = 13;
+  optional int64 listDate = 14;
+  // 缺省表示未退市。库里为空、-1 或 0 时不设置本字段。
+  // 这一版新增该字段，字段清单版本号从 3 升到 4。
+  // 老版本调用方读不到这个字段时，同样按未退市处理。
+  optional int64 delistDate = 15;
+  string isHs = 16;
+  string actName = 17;
+  string actEntType = 18;
+  // ETF 字段
+  string mgrName = 19;
+  string etfType = 20;
+  string indexCode = 21;
+  string indexName = 22;
+  optional int64 setupDate = 23;
+  // 指数字段
+  string publisher = 24;
+  string indexType = 25;
+  string category = 26;
+  optional int64 baseDate = 27;
+  optional double basePoint = 28;
+  string weightRule = 29;
+  string description = 30;
+  optional int64 expDate = 31;
+  // 扩展 JSON 原样返回（ETF/基金信息的 extended 列）
+  string extended = 32;
+}
+
+message GetAssetInfoResponse {
+  AssetInfoItem item = 1;
+}
+
+/**
+  跨市场检索
+ */
+
+message SearchAssetsRequest {
+  string query = 1;
+  // cn / us / all；为空按 cn
+  string marketScope = 2;
+  // stock / etf / index；为空时默认 stock + etf（指数检索走 OnExchangeIndexCalendarService）
+  repeated string assetTypes = 3;
+  int32 offset = 4;
+  int32 limit = 5;
+}
+
+message SearchAssetsResponse {
+  repeated AssetInfoItem items = 1;
+}
+
+/**
+  日线合并查询（A 股、ETF、Tiingo 美股）
+ */
+
+message GetAssetDailyRequest {
+  string tsCode = 1;
+  // stock / etf / us_stock / fx / crypto；为空时按代码判断
+  string assetType = 2;
+  int64 startDate = 3;
+  int64 endDate = 4;
+  // 可选列：adj_factor / valuation / share_turnover / div_cash / split_factor
+  repeated string includeColumns = 5;
+  // raw_ohlc（默认，空值等于 raw_ohlc）或 adjusted；adjusted 只对 us_stock 生效
+  string priceMode = 6;
+  // ISO-8601 带偏移的决策时点；与 availableBefore 都为空时不过滤
+  optional string decisionTime = 7;
+  // 额外截止时点；两个都有值时取更早的那个
+  optional string availableBefore = 8;
+}
+
+message AssetDailyItem {
+  string assetType = 1;
+  string tsCode = 2;
+  int64 tradeDate = 3;
+  // 四价与成交量全部 optional：骨架行（只写了估值或复权因子）这些列为 NULL
+  optional double close = 4;
+  optional double open = 5;
+  optional double high = 6;
+  optional double low = 7;
+  optional double preClose = 8;
+  optional double change = 9;
+  optional double pctChg = 10;
+  optional double vol = 11;
+  optional double amount = 12;
+  optional double adjFactor = 13;
+  string valuation = 14;
+  string shareTurnover = 15;
+  // 四价齐全时为 true；骨架行为 false，调用方据此区分「停牌/无行情」与「正常行情」
+  bool hasOhlc = 16;
+  // 计价货币：CNY / USD 等
+  string currency = 17;
+  // 每股分红金额；includeColumns 含 div_cash 时填写
+  optional double divCash = 18;
+  // 拆股比例；includeColumns 含 split_factor 时填写
+  optional double splitFactor = 19;
+  // 回显口径：raw_ohlc / adjusted
+  string priceMode = 20;
+  // CRSP 复权收盘价；raw_ohlc 与 adjusted 都返回
+  optional double adjClose = 21;
+  // 写入时刻，东八区 ISO-8601；库里为空时不设置本字段
+  optional string writtenAt = 22;
+  optional int64 dataRevision = 23;
+  // 插入时钟，不是可用时间；没有 created_at 列时返回空字符串
+  string createdAt = 24;
+}
+
+message GetAssetDailyResponse {
+  repeated AssetDailyItem items = 1;
+}
+
+/**
+  ETF 复权因子与份额规模
+ */
+
+message GetEtfAdjFactorsRequest {
+  string tsCode = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+  optional string decisionTime = 4;
+  optional string availableBefore = 5;
+}
+
+message EtfAdjFactorItem {
+  string tsCode = 1;
+  int64 tradeDate = 2;
+  optional double adjFactor = 3;
+  optional string writtenAt = 4;
+  optional int64 dataRevision = 5;
+  string createdAt = 6;
+}
+
+message GetEtfAdjFactorsResponse {
+  repeated EtfAdjFactorItem items = 1;
+}
+
+message GetEtfShareSizesRequest {
+  string tsCode = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+}
+
+message EtfShareSizeItem {
+  string tsCode = 1;
+  int64 tradeDate = 2;
+  string etfName = 3;
+  optional double totalShare = 4;
+  optional double totalSize = 5;
+  optional double nav = 6;
+  optional double close = 7;
+  string exchange = 8;
+  string extended = 9;
+}
+
+message GetEtfShareSizesResponse {
+  repeated EtfShareSizeItem items = 1;
+}
+
+/**
+  Tiingo 外汇与加密货币日线（需求 10 建表与写入；本轮缺表安全返回空）
+ */
+
+message GetFxDailyRequest {
+  string tsCode = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+}
+
+message FxDailyItem {
+  string tsCode = 1;
+  int64 tradeDate = 2;
+  optional double open = 3;
+  optional double high = 4;
+  optional double low = 5;
+  optional double close = 6;
+}
+
+message GetFxDailyResponse {
+  repeated FxDailyItem items = 1;
+}
+
+message GetCryptoDailyRequest {
+  string tsCode = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+}
+
+message CryptoDailyItem {
+  string tsCode = 1;
+  int64 tradeDate = 2;
+  optional double open = 3;
+  optional double high = 4;
+  optional double low = 5;
+  optional double close = 6;
+  optional double volume = 7;
+}
+
+message GetCryptoDailyResponse {
+  repeated CryptoDailyItem items = 1;
+}
+
+message TriggerSearchIndexSyncRequest {
+}
+
+message TriggerSearchIndexSyncResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
+/**
+  服务定义
+ */
+
+service OnExchangeAssetCoreService {
+  // 场内标的精确查询（股票 / ETF / 指数）
+  rpc getAssetInfo(GetAssetInfoRequest) returns (GetAssetInfoResponse);
+  // 跨市场关键词检索（A 股与 ETF 走 MeiliSearch 主查 + 数据库精确兜底）
+  rpc searchAssets(SearchAssetsRequest) returns (SearchAssetsResponse);
+  // 日线合并查询（A 股、ETF、Tiingo 美股）
+  rpc getAssetDaily(GetAssetDailyRequest) returns (GetAssetDailyResponse);
+  // ETF 复权因子
+  rpc getEtfAdjFactors(GetEtfAdjFactorsRequest) returns (GetEtfAdjFactorsResponse);
+  // ETF 份额规模（从基金域收回）
+  rpc getEtfShareSizes(GetEtfShareSizesRequest) returns (GetEtfShareSizesResponse);
+  // Tiingo 外汇日线只读
+  rpc getFxDaily(GetFxDailyRequest) returns (GetFxDailyResponse);
+  // Tiingo 加密货币日线只读
+  rpc getCryptoDaily(GetCryptoDailyRequest) returns (GetCryptoDailyResponse);
+  // 采集写库后异步触发 us_stocks 全量同步；正在同步时 accepted=false
+  rpc triggerUsStocksIndexSync(TriggerSearchIndexSyncRequest) returns (TriggerSearchIndexSyncResponse);
+}
