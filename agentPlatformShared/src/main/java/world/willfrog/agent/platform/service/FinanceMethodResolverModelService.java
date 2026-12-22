@@ -564,6 +564,11 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
         if (recorder == null) {
             return;
         }
+        // OpenRouter / DashScope 在 HTTP 前失败时自身跳过写入；Finance 再补记会把预算拒绝写成 PROVIDER_ERROR。
+        if (selected.model() instanceof OpenRouterProviderRoutedChatModel
+                || selected.model() instanceof DashScopeChatModel) {
+            return;
+        }
         String alreadyRecorded = AgentContext.peekLastRecordedCostTraceId();
         if (alreadyRecorded != null && !alreadyRecorded.isBlank()) {
             return;

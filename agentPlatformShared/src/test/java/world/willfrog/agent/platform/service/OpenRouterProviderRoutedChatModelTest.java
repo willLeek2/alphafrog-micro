@@ -8,6 +8,7 @@ import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.openai.internal.OpenAiUtils;
+import dev.langchain4j.model.output.TokenUsage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -543,6 +544,7 @@ class OpenRouterProviderRoutedChatModelTest {
         List<Map<String, Object>> attempts = List.of(
                 Map.of("error", "HttpTimeoutException: request timed out"));
         assertTrue(OpenRouterProviderRoutedChatModel.isLlmCallTimeout(withoutCause, attempts));
+        assertFalse(OpenRouterProviderRoutedChatModel.isLlmCallTimeout(null, attempts));
         assertFalse(OpenRouterProviderRoutedChatModel.isLlmCallTimeout(
                 new IllegalStateException("HTTP 429"),
                 List.of(Map.of("error", "HTTP 429 Too Many Requests"))));
@@ -571,6 +573,46 @@ class OpenRouterProviderRoutedChatModelTest {
         method.invoke(model, "trace-empty", List.of(), null, null, null, null, null, null, null,
                 "budget rejected", null, 12L);
         verify(recorder, never()).record(any());
+    }
+
+    @Test
+    void recordLlmCallCostOnce_shouldOmitHistoricalAttemptErrorsOnSuccess() throws Exception {
+        OpenRouterProviderRoutedChatModel model = createMinimalModel(List.of("deepseek"));
+        AgentRunLlmCallCostRecorder recorder = mock(AgentRunLlmCallCostRecorder.class);
+        model.setLlmCallCostRecorder(recorder);
+        java.lang.reflect.Method method = OpenRouterProviderRoutedChatModel.class.getDeclaredMethod(
+                "recordLlmCallCostOnce",
+                String.class,
+                List.class,
+                TokenUsage.class,
+                Integer.class,
+                java.math.BigDecimal.class,
+                java.math.BigDecimal.class,
+                java.math.BigDecimal.class,
+                Boolean.class,
+                String.class,
+                String.class,
+                Throwable.class,
+                long.class);
+        method.setAccessible(true);
+        List<Map<String, Object>> attempts = List.of(
+                Map.of("error", "HttpTimeoutException: request timed out"),
+                Map.of("status", 200));
+        TokenUsage tokenUsage = new TokenUsage(12, 4, 16);
+        method.invoke(model, "trace-success-after-timeout", attempts, tokenUsage, null, null, null, null, null, null,
+                null, null, 40L);
+
+        ArgumentCaptor<AgentRunLlmCallCostRecordRequest> captor =
+                ArgumentCaptor.forClass(AgentRunLlmCallCostRecordRequest.class);
+        verify(recorder).record(captor.capture());
+        AgentRunLlmCallCostRecordRequest recorded = captor.getValue();
+        List<String> attemptErrors = recorded.getAttemptErrors();
+        assertTrue(attemptErrors == null || attemptErrors.isEmpty(),
+                attemptErrors == null ? "null" : attemptErrors.toString());
+        assertFalse(recorded.isProviderFailed());
+        assertEquals(12L, recorded.getInputTokens());
+        assertEquals(4L, recorded.getOutputTokens());
+        assertEquals(attempts.size(), recorded.getAttemptCount());
     }
 
     @Test

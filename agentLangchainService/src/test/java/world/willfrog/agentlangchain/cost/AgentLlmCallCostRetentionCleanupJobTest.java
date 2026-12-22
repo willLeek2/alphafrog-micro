@@ -51,6 +51,8 @@ class AgentLlmCallCostRetentionCleanupJobTest {
     private final AgentLlmCallCostProperties properties = new AgentLlmCallCostProperties();
     private final FakeCleanupDatabase database = new FakeCleanupDatabase();
     private final List<Long> pauses = new ArrayList<>();
+    private final AgentLlmCallCostMetrics metrics =
+            new AgentLlmCallCostMetrics((io.micrometer.core.instrument.MeterRegistry) null);
 
     private Level savedJobLevel;
     private Level savedMetricsLevel;
@@ -164,9 +166,24 @@ class AgentLlmCallCostRetentionCleanupJobTest {
                 .toList();
         assertThat(failedEvents).hasSize(1);
         assertThat(failedEvents.get(0).getFormattedMessage()).matches(
-                FAILED_PREFIX + " stage=delete_batch deleted=2 batches=1 remainingDueRows=unknown "
+                FAILED_PREFIX + " stage=archive_delete deleted=2 batches=1 remainingDueRows=unknown "
                         + "durationMs=\\d+ reason=IllegalStateException");
         assertThat(onlySummaryMessage()).contains("remainingDueRows=unknown");
+        assertThat(metrics.snapshot().cleanupFailures()).isEqualTo(1);
+    }
+
+    @Test
+    void recomputesCutoffFromCurrentRetentionDaysEachBatch() {
+        properties.getCleanup().setBatchSize(2);
+        properties.getCleanup().setPauseMillis(0L);
+        when(settings.retentionDays()).thenReturn(365, 30);
+        database.session.deleteOutcomes(2L, 0L);
+
+        jobWith(Runnable::run).cleanupOnce();
+
+        assertThat(database.session.cutoffs).containsExactly(NOW.minusDays(365), NOW.minusDays(30));
+        assertThat(onlySummaryMessage()).matches(
+                SUMMARY_PREFIX + " deleted=2 batches=2 remainingDueRows=0 durationMs=\\d+");
     }
 
     @Test
@@ -225,7 +242,7 @@ class AgentLlmCallCostRetentionCleanupJobTest {
 
     private AgentLlmCallCostRetentionCleanupJob jobWith(Executor executor) {
         return new AgentLlmCallCostRetentionCleanupJob(
-                settings, properties, database, executor, pauses::add, null, () -> NOW);
+                settings, properties, database, executor, pauses::add, metrics, () -> NOW);
     }
 
     private List<ILoggingEvent> metricsAt(Level level) {

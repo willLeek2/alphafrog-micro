@@ -400,16 +400,9 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                 AgentContext.setStreamingProgress(progressSnapshot);
             }
             
-            // 上报成功观测：minimal billing trace 始终记录，raw HTTP/detail 仍由 capture 开关控制。
             // 响应完成时间：用于长期留存的 occurred_at，不包含后续观测与实时事件上报耗时。
             OffsetDateTime occurredAt = OffsetDateTime.now();
-            String observabilityTraceId = null;
-            if (observabilityService != null) {
-                observabilityTraceId = reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs, null,
-                        reasoningContent, progressSnapshot, attempts);
-            }
-
-            // SSE live event: LLM call finished (success)
+            // 先抽出计费字段，再上报观测：观测异常不得进入外层 catch 把本次成功调用写成 PROVIDER_ERROR。
             Double actualCost = extractActualCostFromUsage(aggregateResult.lastUsage());
             String generationId = aggregateResult.lastId();
             costTokenUsage = tokenUsage;
@@ -420,6 +413,17 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             costProviderUpstream = providerCost.upstream();
             costProviderCacheDiscount = providerCost.cacheDiscount();
             costIsByok = providerCost.isByok();
+
+            String observabilityTraceId = null;
+            if (observabilityService != null) {
+                try {
+                    observabilityTraceId = reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs, null,
+                            reasoningContent, progressSnapshot, attempts);
+                } catch (RuntimeException e) {
+                    log.warn("OpenRouter observability record failed (ignored for cost recording): {}", e.getMessage());
+                }
+            }
+
             emitLlmCallFinished(llmTraceId, tokenUsage, durationMs, actualCost, generationId, null,
                     observabilityTraceId, attempts);
 
@@ -1507,18 +1511,14 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
         if (attempts == null || attempts.isEmpty()) {
             return;
         }
-        if (failure instanceof RunBudgetException && !hasHttpAttempt(attempts)) {
-            return;
-        }
-        if (ModelSendBlocks.isBlocked(failure) && !hasHttpAttempt(attempts)) {
-            return;
-        }
         try {
             boolean timedOut = isLlmCallTimeout(failure, attempts);
             boolean providerFailed = failure != null
                     && !(failure instanceof RunBudgetException)
                     && !ModelSendBlocks.isBlocked(failure)
                     && !timedOut;
+            boolean callSucceeded = failure == null && (errorMessage == null || errorMessage.isBlank());
+            List<String> recordedAttemptErrors = callSucceeded ? List.of() : attemptErrorTexts(attempts);
             recorder.record(AgentRunLlmCallCostRecordRequest.builder()
                     .runId(AgentContext.getRunId())
                     .traceId(llmTraceId)
@@ -1539,7 +1539,7 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                     .errorMessage(errorMessage)
                     .durationMs(durationMs)
                     .error(failure)
-                    .attemptErrors(attemptErrorTexts(attempts))
+                    .attemptErrors(recordedAttemptErrors)
                     .providerFailed(providerFailed)
                     .build());
         } catch (RuntimeException e) {
@@ -1548,7 +1548,7 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
     }
 
     static boolean isLlmCallTimeout(Throwable error, List<Map<String, Object>> attempts) {
-        if (attempts != null) {
+        if (error != null && attempts != null) {
             for (Map<String, Object> attempt : attempts) {
                 if (attempt == null) {
                     continue;
@@ -1588,10 +1588,6 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                 || lowered.contains("timed out")
                 || lowered.contains("timeout")
                 || lowered.contains("sse stream idle timeout");
-    }
-
-    private static boolean hasHttpAttempt(List<Map<String, Object>> attempts) {
-        return attempts != null && !attempts.isEmpty();
     }
 
     static List<String> attemptErrorTexts(List<Map<String, Object>> attempts) {

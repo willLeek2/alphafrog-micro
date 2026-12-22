@@ -9,6 +9,8 @@ final class AgentLlmCallCostUniqueViolations {
 
     static final String RUN_TRACE = "uq_agent_llm_call_cost_run_trace";
     static final String RUN_REQUEST = "uq_agent_llm_call_cost_run_request";
+    static final String PRICE_VERSION = "uq_agent_model_price_model_version";
+    static final String PRICE_EFFECTIVE = "uq_agent_model_price_model_effective";
 
     private AgentLlmCallCostUniqueViolations() {
     }
@@ -19,6 +21,14 @@ final class AgentLlmCallCostUniqueViolations {
 
     static boolean isRequestConflict(Throwable error) {
         return isUniqueViolation(error, RUN_REQUEST);
+    }
+
+    static boolean isPriceVersionConflict(Throwable error) {
+        return isUniqueViolation(error, PRICE_VERSION);
+    }
+
+    static boolean isPriceEffectiveConflict(Throwable error) {
+        return isUniqueViolation(error, PRICE_EFFECTIVE);
     }
 
     static boolean isUniqueViolation(Throwable error) {

@@ -109,7 +109,9 @@ public class AgentRunLlmCallCostRecorder {
             log.warn("AF_LLM_CALL_COST event=SKIP reason=missing_trace_id runId={}", runId);
             return AgentRunLlmCallCostRecordResult.skipped();
         }
-        if (negativeTokens(request.getInputTokens()) || negativeTokens(request.getOutputTokens())) {
+        if (negativeTokens(request.getInputTokens())
+                || negativeTokens(request.getOutputTokens())
+                || negativeTokens(request.getCachedTokens())) {
             log.warn("AF_LLM_CALL_COST event=SKIP reason=negative_tokens runId={} traceId={}", runId, traceId);
             return AgentRunLlmCallCostRecordResult.skipped();
         }
@@ -205,7 +207,6 @@ public class AgentRunLlmCallCostRecorder {
             billingStatus = AgentLlmCallBillingStatus.OK;
         }
 
-        Long billedCached = cachedTokens;
         boolean truncated = false;
         boolean cachePriceFallback = false;
         BigDecimal costAmount = null;
@@ -218,7 +219,6 @@ public class AgentRunLlmCallCostRecorder {
                 cached = inputTokens;
                 truncated = true;
             }
-            billedCached = cachedTokens == null && cached == 0L ? null : cached;
             BigDecimal cachedPrice = price.getCachedInputUnitPrice();
             if (cached > 0L && cachedPrice == null) {
                 log.warn("AF_LLM_CALL_COST event=CACHE_PRICE_FALLBACK runId={} traceId={}", runId, traceId);
@@ -242,7 +242,7 @@ public class AgentRunLlmCallCostRecorder {
         row.setTodoId(firstNonBlank(request.getTodoId(), AgentContext.getTodoId()));
         row.setInputTokens(inputTokens);
         row.setOutputTokens(outputTokens);
-        row.setCachedTokens(AgentLlmCallBillingStatus.OK.equals(billingStatus) ? billedCached : cachedTokens);
+        row.setCachedTokens(cachedTokens);
         if (AgentLlmCallBillingStatus.OK.equals(billingStatus) && price != null) {
             row.setPriceVersion(price.getPriceVersion());
             row.setPriceUnit(AgentModelPrice.UNIT_PER_MILLION_TOKENS);
@@ -272,15 +272,27 @@ public class AgentRunLlmCallCostRecorder {
         if (matchesTimeoutText(request.getErrorMessage())) {
             return true;
         }
-        List<String> attemptErrors = request.getAttemptErrors();
-        if (attemptErrors != null) {
-            for (String attemptError : attemptErrors) {
-                if (matchesTimeoutText(attemptError)) {
-                    return true;
+        if (logicalCallFailed(request)) {
+            List<String> attemptErrors = request.getAttemptErrors();
+            if (attemptErrors != null) {
+                for (String attemptError : attemptErrors) {
+                    if (matchesTimeoutText(attemptError)) {
+                        return true;
+                    }
                 }
             }
         }
         return isTimeoutCause(request.getError());
+    }
+
+    private static boolean logicalCallFailed(AgentRunLlmCallCostRecordRequest request) {
+        if (request == null) {
+            return false;
+        }
+        String errorMessage = request.getErrorMessage();
+        return request.isProviderFailed()
+                || request.getError() != null
+                || (errorMessage != null && !errorMessage.isBlank());
     }
 
     static boolean isTimeoutCause(Throwable error) {

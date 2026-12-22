@@ -1211,18 +1211,16 @@ public class DashScopeChatModel implements ChatModel {
         if (attempts == null || attempts.isEmpty()) {
             return;
         }
-        if (failure instanceof RunBudgetException && attempts.isEmpty()) {
-            return;
-        }
-        if (ModelSendBlocks.isBlocked(failure) && attempts.isEmpty()) {
-            return;
-        }
         try {
             boolean timedOut = OpenRouterProviderRoutedChatModel.isLlmCallTimeout(failure, attempts);
             boolean providerFailed = failure != null
                     && !(failure instanceof RunBudgetException)
                     && !ModelSendBlocks.isBlocked(failure)
                     && !timedOut;
+            boolean callSucceeded = failure == null && (errorMessage == null || errorMessage.isBlank());
+            List<String> recordedAttemptErrors = callSucceeded
+                    ? List.of()
+                    : OpenRouterProviderRoutedChatModel.attemptErrorTexts(attempts);
             recorder.record(AgentRunLlmCallCostRecordRequest.builder()
                     .runId(AgentContext.getRunId())
                     .traceId(llmTraceId)
@@ -1242,7 +1240,7 @@ public class DashScopeChatModel implements ChatModel {
                     .errorMessage(errorMessage)
                     .durationMs(durationMs)
                     .error(failure)
-                    .attemptErrors(OpenRouterProviderRoutedChatModel.attemptErrorTexts(attempts))
+                    .attemptErrors(recordedAttemptErrors)
                     .providerFailed(providerFailed)
                     .build());
         } catch (RuntimeException e) {

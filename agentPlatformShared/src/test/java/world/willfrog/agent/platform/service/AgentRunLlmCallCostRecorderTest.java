@@ -85,7 +85,7 @@ class AgentRunLlmCallCostRecorderTest {
                 .thenReturn(AgentModelPriceService.EffectivePrice.found(price));
         when(costMapper.insert(any())).thenAnswer(invocation -> {
             AgentRunLlmCallCost row = invocation.getArgument(0);
-            assertThat(row.getCachedTokens()).isEqualTo(100L);
+            assertThat(row.getCachedTokens()).isEqualTo(250L);
             assertThat(row.getBillingStatus()).isEqualTo(AgentLlmCallBillingStatus.OK);
             BigDecimal expected = AgentLlmCallCostCalculator.calculate(
                     100L, 10L, 100L,
@@ -141,6 +141,33 @@ class AgentRunLlmCallCostRecorderTest {
     }
 
     @Test
+    void successIgnoresAttemptTimeoutTextAndKeepsOkBilling() {
+        AgentModelPrice price = priced("20261222-1", "1.00000000", "2.00000000", "0.50000000");
+        when(priceService.resolveEffectivePrice(any(), any()))
+                .thenReturn(AgentModelPriceService.EffectivePrice.found(price));
+        when(costMapper.insert(any())).thenAnswer(invocation -> {
+            AgentRunLlmCallCost row = invocation.getArgument(0);
+            assertThat(row.getAttemptCount()).isEqualTo(2);
+            assertThat(row.getBillingStatus()).isEqualTo(AgentLlmCallBillingStatus.OK);
+            return 1;
+        });
+
+        AgentRunLlmCallCostRecordResult result = recorder.record(baseRequest()
+                .inputTokens(1_000_000L)
+                .outputTokens(0L)
+                .cachedTokens(0L)
+                .attemptCount(2)
+                .attemptErrors(List.of("HttpTimeoutException: request timed out"))
+                .build());
+
+        assertThat(result.billingStatus()).isEqualTo(AgentLlmCallBillingStatus.OK);
+        assertThat(result.costAmount()).isNotNull();
+        assertThat(result.written()).isTrue();
+        verify(costMapper).insert(any());
+        assertThat(markedTraceIds).containsExactly("trace-1");
+    }
+
+    @Test
     void timeoutBeatsProviderErrorAndTokensMissing() {
         AgentRunLlmCallCostRecordResult result = recorder.record(baseRequest()
                 .providerFailed(true)
@@ -188,6 +215,20 @@ class AgentRunLlmCallCostRecorderTest {
     }
 
     @Test
+    void skipsNegativeCachedTokensButStillSetsMarker() {
+        AgentRunLlmCallCostRecordResult result = recorder.record(baseRequest()
+                .inputTokens(10L)
+                .outputTokens(2L)
+                .cachedTokens(-1L)
+                .build());
+
+        assertThat(result.written()).isFalse();
+        assertThat(result.recordId()).isNull();
+        verify(costMapper, never()).insert(any());
+        assertThat(markedTraceIds).containsExactly("trace-1");
+    }
+
+    @Test
     void idempotentRunAndTraceKeepsFirstRow() {
         AgentRunLlmCallCost existing = new AgentRunLlmCallCost();
         existing.setRecordId("first-record");
@@ -212,6 +253,35 @@ class AgentRunLlmCallCostRecorderTest {
         verify(costMapper, never()).insert(any());
         verify(metrics).recordDuplicate("run_trace");
         verify(metrics).recordContentConflict("run_trace");
+        assertThat(markedTraceIds).containsExactly("trace-1");
+    }
+
+    @Test
+    void existingRowWithOriginalCachedTokensDoesNotRecordContentConflict() {
+        AgentRunLlmCallCost existing = new AgentRunLlmCallCost();
+        existing.setRecordId("first-record");
+        existing.setPriceVersion("20261222-1");
+        existing.setCostAmount(new BigDecimal("0.01000000"));
+        existing.setCurrency("USD");
+        existing.setBillingStatus(AgentLlmCallBillingStatus.OK);
+        existing.setModelName("deepseek/deepseek-v4.1-flash-1214");
+        existing.setInputTokens(100L);
+        existing.setOutputTokens(10L);
+        existing.setCachedTokens(250L);
+        when(costMapper.selectByRunIdAndTraceId("run-1", "trace-1")).thenReturn(existing);
+
+        AgentRunLlmCallCostRecordResult result = recorder.record(baseRequest()
+                .inputTokens(100L)
+                .outputTokens(10L)
+                .cachedTokens(250L)
+                .build());
+
+        assertThat(result.existingHit()).isTrue();
+        assertThat(result.written()).isFalse();
+        assertThat(result.recordId()).isEqualTo("first-record");
+        verify(costMapper, never()).insert(any());
+        verify(metrics).recordDuplicate("run_trace");
+        verify(metrics, never()).recordContentConflict(any());
         assertThat(markedTraceIds).containsExactly("trace-1");
     }
 

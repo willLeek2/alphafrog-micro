@@ -25,9 +25,9 @@ import java.util.Objects;
  * 选取 {@code effective_from <= calledAt} 的最新一行。配置冲突只检查选中的那一个最新生效时间
  * 是否出现两行，不把历史上多个正常版本算进冲突。</p>
  *
- * <p>{@link #insertVersion} 在同一事务里对该模型已有行加行锁，再校验生效时间并生成
+ * <p>{@link #insertVersion} 每次尝试在独立事务里对该模型已有行加行锁，再校验生效时间并生成
  * {@code yyyyMMdd-序号}。某个模型还没有任何历史行时，{@code FOR UPDATE} 锁不到不存在的行；
- * 首版并发写入靠唯一约束拦住，本服务捕获后重取序号再插入一次，不把生成失败抛给调用方重试。</p>
+ * 版本号唯一约束冲突时结束当前事务，再开新事务重取序号插入一次。同一生效时间的唯一约束冲突直接拒绝。</p>
  */
 @Component
 public class AgentModelPriceService {
@@ -79,7 +79,7 @@ public class AgentModelPriceService {
 
     /**
      * 插入一条新单价版本。新生效时间早于该模型已有最大 {@code effective_from} 时拒绝。
-     * 唯一约束冲突时在同一把锁语义下重取序号再插入一次。
+     * 版本号唯一约束冲突时结束当前事务，再开新事务重取序号插入一次。
      */
     public AgentModelPrice insertVersion(String modelName,
                                          OffsetDateTime effectiveFrom,
@@ -88,13 +88,37 @@ public class AgentModelPriceService {
                                          BigDecimal cachedInputUnitPrice,
                                          String createdBy) {
         requireInsertArgs(modelName, effectiveFrom, inputUnitPrice, outputUnitPrice);
-        if (transactionTemplate != null) {
-            return transactionTemplate.execute(status ->
-                    insertVersionInTransaction(modelName, effectiveFrom, inputUnitPrice,
-                            outputUnitPrice, cachedInputUnitPrice, createdBy));
+        if (transactionTemplate == null) {
+            throw new IllegalStateException("insertVersion 需要数据库事务");
         }
-        return insertVersionInTransaction(modelName, effectiveFrom, inputUnitPrice,
-                outputUnitPrice, cachedInputUnitPrice, createdBy);
+        RuntimeException pendingUnique = null;
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                return transactionTemplate.execute(status ->
+                        insertVersionInTransaction(modelName, effectiveFrom, inputUnitPrice,
+                                outputUnitPrice, cachedInputUnitPrice, createdBy));
+            } catch (AgentModelPriceRejectedException rejected) {
+                throw rejected;
+            } catch (RuntimeException failure) {
+                if (AgentLlmCallCostUniqueViolations.isPriceEffectiveConflict(failure)) {
+                    throw new AgentModelPriceRejectedException(
+                            "该模型已存在相同生效时间的单价: modelName=" + modelName
+                                    + " effectiveFrom=" + effectiveFrom);
+                }
+                boolean retryable = AgentLlmCallCostUniqueViolations.isPriceVersionConflict(failure)
+                        || AgentLlmCallCostUniqueViolations.isUniqueViolation(failure);
+                if (retryable && attempt < 2) {
+                    log.warn("AF_LLM_CALL_COST event=PRICE_INSERT_CONFLICT modelName={} error={}",
+                            modelName, failure.getClass().getSimpleName());
+                    pendingUnique = failure;
+                    continue;
+                }
+                throw failure;
+            }
+        }
+        throw pendingUnique != null
+                ? pendingUnique
+                : new IllegalStateException("insertVersion 未完成");
     }
 
     private AgentModelPrice insertVersionInTransaction(String modelName,
@@ -107,21 +131,8 @@ public class AgentModelPriceService {
         rejectIfEarlierThanExisting(modelName, effectiveFrom);
         AgentModelPrice row = newRow(modelName, effectiveFrom, inputUnitPrice, outputUnitPrice,
                 cachedInputUnitPrice, createdBy, nextVersion(modelName, effectiveFrom));
-        try {
-            mapper.insert(row);
-            return row;
-        } catch (RuntimeException first) {
-            if (!AgentLlmCallCostUniqueViolations.isUniqueViolation(first)) {
-                throw first;
-            }
-            log.warn("AF_LLM_CALL_COST event=PRICE_INSERT_CONFLICT modelName={} error={}",
-                    modelName, first.getClass().getSimpleName());
-            mapper.lockByModelName(modelName);
-            rejectIfEarlierThanExisting(modelName, effectiveFrom);
-            row.setPriceVersion(nextVersion(modelName, effectiveFrom));
-            mapper.insert(row);
-            return row;
-        }
+        mapper.insert(row);
+        return row;
     }
 
     private void rejectIfEarlierThanExisting(String modelName, OffsetDateTime effectiveFrom) {

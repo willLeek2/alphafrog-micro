@@ -29,6 +29,7 @@ public class AgentLlmCallCostMetrics {
     public static final String COUNTER_DUPLICATE = "alphafrog.agent.llm_call_cost.duplicate.total";
     public static final String COUNTER_REQUEST_CONFLICT = "alphafrog.agent.llm_call_cost.request_conflict.total";
     public static final String COUNTER_CONTENT_CONFLICT = "alphafrog.agent.llm_call_cost.content_conflict.total";
+    public static final String COUNTER_CLEANUP_FAILURE = "alphafrog.agent.llm_call_cost.cleanup.failure.total";
 
     public static final String TAG_REASON = "reason";
 
@@ -42,6 +43,7 @@ public class AgentLlmCallCostMetrics {
     private final LongAdder duplicateCount = new LongAdder();
     private final LongAdder requestConflictCount = new LongAdder();
     private final LongAdder contentConflictCount = new LongAdder();
+    private final LongAdder cleanupFailureCount = new LongAdder();
 
     @Autowired
     public AgentLlmCallCostMetrics(ObjectProvider<MeterRegistry> registryProvider) {
@@ -76,6 +78,10 @@ public class AgentLlmCallCostMetrics {
         record(Event.CONTENT_CONFLICT, reason);
     }
 
+    public void recordCleanupFailure(String reason) {
+        record(Event.CLEANUP_FAILURE, reason);
+    }
+
     public MetricsSnapshot snapshot() {
         return new MetricsSnapshot(
                 writeFailureCount.sum(),
@@ -83,7 +89,8 @@ public class AgentLlmCallCostMetrics {
                 tokensMissingCount.sum(),
                 duplicateCount.sum(),
                 requestConflictCount.sum(),
-                contentConflictCount.sum());
+                contentConflictCount.sum(),
+                cleanupFailureCount.sum());
     }
 
     private void record(Event event, String reason) {
@@ -105,6 +112,7 @@ public class AgentLlmCallCostMetrics {
             case DUPLICATE -> duplicateCount.increment();
             case REQUEST_CONFLICT -> requestConflictCount.increment();
             case CONTENT_CONFLICT -> contentConflictCount.increment();
+            case CLEANUP_FAILURE -> cleanupFailureCount.increment();
         }
     }
 
@@ -129,7 +137,8 @@ public class AgentLlmCallCostMetrics {
                                   long tokensMissing,
                                   long duplicates,
                                   long requestConflicts,
-                                  long contentConflicts) {
+                                  long contentConflicts,
+                                  long cleanupFailures) {
     }
 
     private enum Event {
@@ -138,7 +147,8 @@ public class AgentLlmCallCostMetrics {
         TOKENS_MISSING(COUNTER_TOKENS_MISSING),
         DUPLICATE(COUNTER_DUPLICATE),
         REQUEST_CONFLICT(COUNTER_REQUEST_CONFLICT),
-        CONTENT_CONFLICT(COUNTER_CONTENT_CONFLICT);
+        CONTENT_CONFLICT(COUNTER_CONTENT_CONFLICT),
+        CLEANUP_FAILURE(COUNTER_CLEANUP_FAILURE);
 
         private final String counterName;
 

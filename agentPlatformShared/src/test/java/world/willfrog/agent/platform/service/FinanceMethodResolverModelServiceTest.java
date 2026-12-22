@@ -13,9 +13,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.stubbing.Answer;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StageLlmConfig;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.finance.FinanceMethodResolverClient;
 import world.willfrog.agent.platform.finance.FinanceMethodResolverClient.ErrorKind;
 import world.willfrog.agent.platform.finance.FinanceMethodResolverClient.Ok;
@@ -788,6 +790,46 @@ class FinanceMethodResolverModelServiceTest {
     }
 
     @Test
+    void resolve_shouldSkipFallbackCostWhenOpenRouterThrowsRunBudgetException() {
+        AgentContext.setRunId("run-fin-cost-openrouter-budget");
+        OpenRouterProviderRoutedChatModel openRouter = mock(OpenRouterProviderRoutedChatModel.class);
+        doThrow(new RunBudgetException("cost", 100L, 50L, false)).when(openRouter).chat(anyList());
+        FinanceMethodResolverModelService service = serviceWithDirectModel(openRouter);
+        AgentRunLlmCallCostRecorder recorder = mock(AgentRunLlmCallCostRecorder.class);
+        service.setLlmCallCostRecorder(recorder);
+
+        ResolverResult result = service.resolve("query", null, "catalog-text");
+
+        TechnicalError error = assertInstanceOf(TechnicalError.class, result);
+        assertEquals(ErrorKind.CALL_FAILED, error.kind());
+        verify(recorder, never()).record(any());
+    }
+
+    @Test
+    void resolve_shouldRecordFallbackCostWhenPlainChatModelThrowsRunBudgetException() {
+        AgentContext.setRunId("run-fin-cost-plain-budget");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        when(model.chat(anyList())).thenThrow(new RunBudgetException("cost", 100L, 50L, false));
+        AgentRunLlmCallCostRecorder recorder = mock(AgentRunLlmCallCostRecorder.class);
+        service.setLlmCallCostRecorder(recorder);
+
+        ResolverResult result = service.resolve("query", null, "catalog-text");
+
+        TechnicalError error = assertInstanceOf(TechnicalError.class, result);
+        assertEquals(ErrorKind.CALL_FAILED, error.kind());
+        ArgumentCaptor<AgentRunLlmCallCostRecordRequest> captor =
+                ArgumentCaptor.forClass(AgentRunLlmCallCostRecordRequest.class);
+        verify(recorder).record(captor.capture());
+        AgentRunLlmCallCostRecordRequest request = captor.getValue();
+        assertEquals("run-fin-cost-plain-budget", request.getRunId());
+        assertNotNull(request.getTraceId());
+        assertFalse(request.getTraceId().isBlank());
+        assertTrue(request.isProviderFailed());
+        assertNotNull(request.getError());
+        assertInstanceOf(RunBudgetException.class, request.getError());
+    }
+
+    @Test
     void resolve_shouldSkipFallbackCostWhenProviderAlreadyRecordedCost() {
         AgentContext.setRunId("run-fin-cost-skip");
         FinanceMethodResolverModelService service = serviceWithModel();
@@ -848,6 +890,15 @@ class FinanceMethodResolverModelServiceTest {
     }
 
     private FinanceMethodResolverModelService serviceWithModel() {
+        return serviceWithBuiltModel(call -> versioned.archived(model,
+                call.getArgument(0, AgentLlmResolver.ResolvedLlm.class).endpointName()));
+    }
+
+    private FinanceMethodResolverModelService serviceWithDirectModel(ChatModel chatModel) {
+        return serviceWithBuiltModel(call -> chatModel);
+    }
+
+    private FinanceMethodResolverModelService serviceWithBuiltModel(Answer<ChatModel> buildModel) {
         StageLlmConfig stage = new StageLlmConfig();
         stage.setEndpointName("resolver-endpoint");
         stage.setModelName("resolver-model");
@@ -858,8 +909,7 @@ class FinanceMethodResolverModelServiceTest {
                 "resolver-endpoint", "https://example.com/v1", "resolver-model", "key", "", List.of(), null);
         when(aiServiceFactory.resolveLlm("resolver-endpoint", "resolver-model")).thenReturn(resolved);
         when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
-                any(), anyList(), anyDouble(), anyInt())).thenAnswer(call -> versioned.archived(model,
-                        call.getArgument(0, AgentLlmResolver.ResolvedLlm.class).endpointName()));
+                any(), anyList(), anyDouble(), anyInt())).thenAnswer(buildModel);
         return newService();
     }
 

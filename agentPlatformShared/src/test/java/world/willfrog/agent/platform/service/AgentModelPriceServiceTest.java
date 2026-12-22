@@ -3,6 +3,8 @@ package world.willfrog.agent.platform.service;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.entity.AgentModelPrice;
 import world.willfrog.agent.platform.exception.AgentModelPriceRejectedException;
@@ -24,18 +26,23 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.mock;
 
 /**
- * 单价解析只检查选中的那个生效时间；写入拒绝更早生效时间，首版唯一约束冲突后重取序号。
+ * 单价解析只检查选中的那个生效时间；写入拒绝更早生效时间，版本号冲突后在新事务里重取序号。
  */
 class AgentModelPriceServiceTest {
 
     private final AgentModelPriceMapper mapper = mock(AgentModelPriceMapper.class);
-    private final AgentModelPriceService service = new AgentModelPriceService(mapper, (TransactionTemplate) null);
+    private final TransactionTemplate transactionTemplate = mock(TransactionTemplate.class);
+    private final AgentModelPriceService service = new AgentModelPriceService(mapper, transactionTemplate);
     private final OffsetDateTime calledAt = OffsetDateTime.parse("2026-12-22T08:00:00Z");
     private final OffsetDateTime earlier = OffsetDateTime.parse("2026-12-01T00:00:00Z");
     private final OffsetDateTime latest = OffsetDateTime.parse("2026-12-20T00:00:00Z");
 
     @BeforeEach
     void stubSeq() {
+        when(transactionTemplate.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<?> callback = inv.getArgument(0, TransactionCallback.class);
+            return callback.doInTransaction(mock(TransactionStatus.class));
+        });
         when(mapper.selectMaxSeqForDay(any(), any())).thenReturn(0);
         when(mapper.lockByModelName(any())).thenReturn(List.of());
     }
@@ -114,7 +121,7 @@ class AgentModelPriceServiceTest {
         when(mapper.selectMaxEffectiveFrom("m1")).thenReturn(null);
         when(mapper.selectMaxSeqForDay(eq("m1"), any())).thenReturn(0, 1);
         SQLException sql = new SQLException(
-                "duplicate key value violates unique constraint \"alphafrog_agent_model_price_model_name_price_version_key\"",
+                "duplicate key value violates unique constraint \"uq_agent_model_price_model_version\"",
                 "23505");
         when(mapper.insert(any()))
                 .thenThrow(new DuplicateKeyException("conflict", sql))
@@ -127,6 +134,34 @@ class AgentModelPriceServiceTest {
         verify(mapper, times(2)).insert(any());
         verify(mapper, times(2)).lockByModelName("m1");
         verify(mapper, times(2)).selectMaxSeqForDay(eq("m1"), any());
+        verify(transactionTemplate, times(2)).execute(any());
+    }
+
+    @Test
+    void insertVersionRejectsDuplicateEffectiveFromConstraint() {
+        when(mapper.lockByModelName("m1")).thenReturn(List.of());
+        when(mapper.selectMaxEffectiveFrom("m1")).thenReturn(null);
+        SQLException sql = new SQLException(
+                "duplicate key value violates unique constraint \"uq_agent_model_price_model_effective\"",
+                "23505");
+        when(mapper.insert(any())).thenThrow(new DuplicateKeyException("conflict", sql));
+
+        assertThatThrownBy(() -> service.insertVersion(
+                "m1", latest, BigDecimal.ONE, BigDecimal.TEN, null, "tester"))
+                .isInstanceOf(AgentModelPriceRejectedException.class)
+                .hasMessageContaining("相同生效时间");
+        verify(mapper, times(1)).insert(any());
+        verify(transactionTemplate, times(1)).execute(any());
+    }
+
+    @Test
+    void insertVersionRequiresTransactionTemplate() {
+        AgentModelPriceService noTx = new AgentModelPriceService(mapper, (TransactionTemplate) null);
+        assertThatThrownBy(() -> noTx.insertVersion(
+                "m1", latest, BigDecimal.ONE, BigDecimal.TEN, null, "tester"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("数据库事务");
+        verify(mapper, never()).insert(any());
     }
 
     private static AgentModelPrice price(String model, String version, OffsetDateTime from) {

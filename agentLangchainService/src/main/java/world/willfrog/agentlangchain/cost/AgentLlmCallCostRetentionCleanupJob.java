@@ -194,7 +194,6 @@ public class AgentLlmCallCostRetentionCleanupJob {
         }
         long startedAtNanos = System.nanoTime();
         CleanupConfig config = resolveCleanupConfig();
-        OffsetDateTime cutoff = clock.get().minusDays(retentionDays());
         RunStats stats = new RunStats();
 
         AgentLlmCallCostCleanupDatabase.Session session;
@@ -214,9 +213,9 @@ public class AgentLlmCallCostRetentionCleanupJob {
 
         RuntimeException cleanupFailure = null;
         try {
-            archiveAndDeleteDueRows(session, config, cutoff, stats);
+            archiveAndDeleteDueRows(session, config, stats);
             if (stats.reachedMaxBatches) {
-                recordRemainingDueRows(session, config, cutoff, stats);
+                recordRemainingDueRows(session, config, stats);
             }
         } catch (RuntimeException failure) {
             cleanupFailure = failure;
@@ -230,16 +229,16 @@ public class AgentLlmCallCostRetentionCleanupJob {
             }
         }
         if (cleanupFailure != null) {
-            logCleanupFailed("delete_batch", stats, startedAtNanos, cleanupFailure);
+            logCleanupFailed(archiveLoopFailureStage(cleanupFailure), stats, startedAtNanos, cleanupFailure);
         }
         logSummary(stats, startedAtNanos);
     }
 
     private void archiveAndDeleteDueRows(AgentLlmCallCostCleanupDatabase.Session session,
                                          CleanupConfig config,
-                                         OffsetDateTime cutoff,
                                          RunStats stats) {
         while (true) {
+            OffsetDateTime cutoff = clock.get().minusDays(retentionDays());
             long affected = session.archiveAndDeleteDueBatch(
                     cutoff, config.batchSize(), config.lockTimeoutMs(), config.statementTimeoutMs());
             stats.batches++;
@@ -258,9 +257,9 @@ public class AgentLlmCallCostRetentionCleanupJob {
 
     private void recordRemainingDueRows(AgentLlmCallCostCleanupDatabase.Session session,
                                         CleanupConfig config,
-                                        OffsetDateTime cutoff,
                                         RunStats stats) {
         try {
+            OffsetDateTime cutoff = clock.get().minusDays(retentionDays());
             long remaining = session.countDue(cutoff, config.lockTimeoutMs(), config.statementTimeoutMs());
             stats.remainingDueRows = Long.toString(remaining);
         } catch (RuntimeException countFailure) {
@@ -292,6 +291,18 @@ public class AgentLlmCallCostRetentionCleanupJob {
                         + "remainingDueRows=unknown durationMs={} reason={}",
                 stage, stats.deleted, stats.batches,
                 durationMs, failure.getClass().getSimpleName(), failure);
+        AgentLlmCallCostMetrics captured = metrics;
+        if (captured != null) {
+            captured.recordCleanupFailure(stage);
+        }
+    }
+
+    private static String archiveLoopFailureStage(RuntimeException failure) {
+        if (failure instanceof IllegalStateException
+                && failure.getCause() instanceof InterruptedException) {
+            return "pause_interrupted";
+        }
+        return "archive_delete";
     }
 
     private void logSummary(RunStats stats, long startedAtNanos) {
