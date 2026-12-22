@@ -772,15 +772,13 @@ class DashScopeChatModelTest {
                                     && "ds-nonstream-header-1".equals(e.getValue())),
                     rawHttp.responseHeaders().toString());
 
-            // 非流式路径不在本批补齐 generation_id / usageMap：事件里不带 generation_id 与 actual_cost，
-            // 保持补齐前的行为；分词用量计数仍照常上报。
             ArgumentCaptor<Object> payloadCaptor = ArgumentCaptor.forClass(Object.class);
             verify(eventService).append(eq("run-ds-nonstream"), eq("user-ds"), eq("LLM_CALL_FINISHED"),
                     payloadCaptor.capture());
             @SuppressWarnings("unchecked")
             Map<String, Object> finishedPayload = (Map<String, Object>) payloadCaptor.getValue();
-            assertNull(finishedPayload.get("generation_id"));
-            assertNull(finishedPayload.get("actual_cost"));
+            assertEquals("chatcmpl-ds-nonstream", finishedPayload.get("generation_id"));
+            assertEquals(0.0123D, finishedPayload.get("actual_cost"));
             assertEquals(8, finishedPayload.get("input_tokens"));
             assertEquals(2, finishedPayload.get("output_tokens"));
             assertEquals(10, finishedPayload.get("total_tokens"));

@@ -314,6 +314,7 @@ class FinanceMethodResolverModelServiceTest {
             capturedInCall.put("meta", AgentContext.peekLlmCallRequestMeta());
             capturedInCall.put("providerTraceId", AgentContext.peekProviderLlmTraceId());
             capturedInCall.put("lastRecordedTraceId", AgentContext.peekLastRecordedLlmTraceId());
+            capturedInCall.put("lastRecordedCostTraceId", AgentContext.peekLastRecordedCostTraceId());
             return jsonResponse("{\"status\":\"NO_ADVICE\",\"candidates\":[]}");
         });
         presetOuterContext();
@@ -331,6 +332,7 @@ class FinanceMethodResolverModelServiceTest {
         // resolver 内不得继承外层 provider/lastRecorded trace（observability 会消费它们）
         assertNull(capturedInCall.get("providerTraceId"));
         assertNull(capturedInCall.get("lastRecordedTraceId"));
+        assertNull(capturedInCall.get("lastRecordedCostTraceId"));
         assertOuterContextRestored();
     }
 
@@ -759,6 +761,50 @@ class FinanceMethodResolverModelServiceTest {
                 anyLong(), anyString(), anyString(), any(), any(), anyString());
     }
 
+    @Test
+    void resolve_shouldRecordFallbackCostWhenErrorMessageHasNoThrowable() {
+        AgentContext.setRunId("run-fin-cost-bad-json");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        when(model.chat(anyList())).thenReturn(jsonResponse("不是 JSON"));
+        when(observabilityService.recordLlmCall(anyString(), anyString(), any(), anyLong(), anyLong(), anyLong(),
+                anyString(), anyString(), any(), any(), anyString())).thenReturn("trace-fin-cost-1");
+        AgentRunLlmCallCostRecorder recorder = mock(AgentRunLlmCallCostRecorder.class);
+        service.setLlmCallCostRecorder(recorder);
+
+        ResolverResult result = service.resolve("query", null, "catalog-text");
+
+        TechnicalError error = assertInstanceOf(TechnicalError.class, result);
+        assertEquals(ErrorKind.BAD_JSON, error.kind());
+        ArgumentCaptor<AgentRunLlmCallCostRecordRequest> captor =
+                ArgumentCaptor.forClass(AgentRunLlmCallCostRecordRequest.class);
+        verify(recorder).record(captor.capture());
+        AgentRunLlmCallCostRecordRequest request = captor.getValue();
+        assertEquals("run-fin-cost-bad-json", request.getRunId());
+        assertEquals("trace-fin-cost-1", request.getTraceId());
+        assertTrue(request.isProviderFailed());
+        assertNotNull(request.getErrorMessage());
+        assertFalse(request.getErrorMessage().isBlank());
+        assertEquals(Integer.valueOf(1), request.getAttemptCount());
+    }
+
+    @Test
+    void resolve_shouldSkipFallbackCostWhenProviderAlreadyRecordedCost() {
+        AgentContext.setRunId("run-fin-cost-skip");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        when(model.chat(anyList())).thenAnswer(invocation -> {
+            AgentContext.setLastRecordedLlmTraceId("provider-trace-cost");
+            AgentContext.setLastRecordedCostTraceId("provider-trace-cost");
+            return jsonResponse(VALID_JSON);
+        });
+        AgentRunLlmCallCostRecorder recorder = mock(AgentRunLlmCallCostRecorder.class);
+        service.setLlmCallCostRecorder(recorder);
+
+        ResolverResult result = service.resolve("query", null, "catalog-text");
+
+        assertInstanceOf(Ok.class, result);
+        verify(recorder, never()).record(any());
+    }
+
     private ChatResponse jsonResponseWithThinking(String text, String thinking) {
         AiMessage message = AiMessage.builder().text(text).thinking(thinking).build();
         return ChatResponse.builder().aiMessage(message).build();
@@ -773,6 +819,7 @@ class FinanceMethodResolverModelServiceTest {
         AgentContext.setProviderLlmTraceId("outer-provider-trace");
         AgentContext.setLlmCallRequestMeta(Map.of("outer_key", "outer_value"));
         AgentContext.setLastRecordedLlmTraceId("outer-last-recorded");
+        AgentContext.setLastRecordedCostTraceId("outer-last-recorded-cost");
     }
 
     private void assertOuterContextRestored() {
@@ -784,6 +831,7 @@ class FinanceMethodResolverModelServiceTest {
         assertEquals("outer-provider-trace", AgentContext.peekProviderLlmTraceId());
         assertEquals(Map.of("outer_key", "outer_value"), AgentContext.peekLlmCallRequestMeta());
         assertEquals("outer-last-recorded", AgentContext.peekLastRecordedLlmTraceId());
+        assertEquals("outer-last-recorded-cost", AgentContext.peekLastRecordedCostTraceId());
     }
 
     private ChatResponse jsonResponse(String text) {

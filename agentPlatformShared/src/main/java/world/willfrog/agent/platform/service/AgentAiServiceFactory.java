@@ -35,6 +35,9 @@ public class AgentAiServiceFactory {
     @Autowired(required = false)
     private AgentRunTraceDetailWriter traceDetailWriter;
 
+    @Autowired(required = false)
+    private AgentRunLlmCallCostRecorder llmCallCostRecorder;
+
     @Value("${langchain4j.open-ai.api-key}")
     private String openAiApiKey;
 
@@ -146,6 +149,7 @@ public class AgentAiServiceFactory {
             );
             model.setBudgetService(budgetService);
             model.setTraceDetailWriter(traceDetailWriter);
+            model.setLlmCallCostRecorder(llmCallCostRecorder);
             return model;
         }
         return buildChatModelWithTemperature(resolved, temperatureOverride, maxTokensOverride);
@@ -189,6 +193,7 @@ public class AgentAiServiceFactory {
             );
             model.setBudgetService(budgetService);
             model.setTraceDetailWriter(traceDetailWriter);
+            model.setLlmCallCostRecorder(llmCallCostRecorder);
             return model;
         }
 
@@ -314,6 +319,7 @@ public class AgentAiServiceFactory {
         );
         model.setBudgetService(budgetService);
         model.setTraceDetailWriter(traceDetailWriter);
+        model.setLlmCallCostRecorder(llmCallCostRecorder);
         return model;
     }
 

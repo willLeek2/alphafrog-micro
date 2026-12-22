@@ -27,12 +27,16 @@ import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.math.BigDecimal;
 import java.net.ProxySelector;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -41,6 +45,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 
 /**
  * OpenRouter Provider 路由的 ChatModel 实现 (ALP-25)。
@@ -118,6 +123,10 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
     @Setter
     private AgentRunTraceDetailWriter traceDetailWriter;
 
+    // 模型调用成本记录：可空注入，测试未设置时跳过写入。
+    @Setter
+    private AgentRunLlmCallCostRecorder llmCallCostRecorder;
+
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {
         /*
@@ -150,7 +159,16 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
         String curlCommand = null;
         int statusCode = -1;
         String responseJson = null;
-        List<Map<String, Object>> attempts = List.of();
+        List<Map<String, Object>> attempts = new ArrayList<>();
+        TokenUsage costTokenUsage = null;
+        Integer costCachedTokens = null;
+        BigDecimal costProviderActual = null;
+        BigDecimal costProviderUpstream = null;
+        BigDecimal costProviderCacheDiscount = null;
+        Boolean costIsByok = null;
+        String costGenerationId = null;
+        String costErrorMessage = null;
+        Throwable costFailure = null;
         
         // 这个 id 是前端看到的 llm_call_id，同时也是 observability traceId override。
         // 保持二者一致后，UI 可以从 SSE 卡片懒加载 safe detail，而不需要再猜 provider generation_id。
@@ -270,8 +288,7 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             // 消耗过多 wall-clock。
             LlmRequestRetryPolicy retryPolicy = resolveRetryPolicy();
             AttemptResult attemptResult = sendWithRetry(requestJson, requestUrl, apiKey, customHeaders,
-                    shouldCapture, requestStartedAt, retryPolicy, requestTimeout, llmTraceId);
-            attempts = attemptResult.attempts();
+                    shouldCapture, requestStartedAt, retryPolicy, requestTimeout, llmTraceId, attempts);
             HttpResponse<java.io.InputStream> httpResponse = attemptResult.response();
             responseRecord = attemptResult.responseRecord();
             statusCode = attemptResult.statusCode();
@@ -389,14 +406,22 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             String observabilityTraceId = null;
             if (observabilityService != null) {
                 observabilityTraceId = reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs, null,
-                        reasoningContent, progressSnapshot, attemptResult.attempts());
+                        reasoningContent, progressSnapshot, attempts);
             }
 
             // SSE live event: LLM call finished (success)
             Double actualCost = extractActualCostFromUsage(aggregateResult.lastUsage());
             String generationId = aggregateResult.lastId();
+            costTokenUsage = tokenUsage;
+            costCachedTokens = extractCachedTokensFromUsageMap(aggregateResult.lastUsage());
+            costGenerationId = generationId;
+            ProviderCostSnapshot providerCost = extractProviderCostSnapshot(aggregateResult.lastUsage(), actualCost);
+            costProviderActual = providerCost.actual();
+            costProviderUpstream = providerCost.upstream();
+            costProviderCacheDiscount = providerCost.cacheDiscount();
+            costIsByok = providerCost.isByok();
             emitLlmCallFinished(llmTraceId, tokenUsage, durationMs, actualCost, generationId, null,
-                    observabilityTraceId, attemptResult.attempts());
+                    observabilityTraceId, attempts);
 
             // 运行轨迹长期留存：仅在成功路径、现有上报之后写入完整内容；失败 catch 路径不挂写入。
             recordModelCallTrace(llmTraceId, requestUrl, requestHeaders, requestJson, statusCode,
@@ -414,12 +439,14 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             // SSE live event: LLM call finished (typed error)
             long durationMs = System.currentTimeMillis() - requestStartedAt;
             String errorType = e.getClass().getSimpleName();
-            emitLlmCallFinished(llmTraceId, null, durationMs, null, null, errorType + ": " + e.getMessage(), null, attempts);
+            costFailure = e;
+            costErrorMessage = errorType + ": " + e.getMessage();
+            emitLlmCallFinished(llmTraceId, null, durationMs, null, null, costErrorMessage, null, attempts);
 
             // ALP-25：上报 typed 异常
             if (shouldCapture && observabilityService != null) {
                 reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs,
-                        errorType + ": " + e.getMessage(), null, null, attempts);
+                        costErrorMessage, null, null, attempts);
             }
 
             throw e;
@@ -429,6 +456,8 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
 
             // SSE live event: LLM call finished (interrupted)
             long durationMs = System.currentTimeMillis() - requestStartedAt;
+            costFailure = e;
+            costErrorMessage = "INTERRUPTED";
             emitLlmCallFinished(llmTraceId, null, durationMs, null, null, "INTERRUPTED", null, attempts);
 
             // ALP-25：上报中断错误
@@ -443,18 +472,23 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             throw new IllegalStateException(detail, e);
             
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
+            if (ModelSendBlocks.isBlocked(e) && attempts.isEmpty()) {
+                ModelSendBlocks.rethrowIfBlocked(e);
+            }
             // SSE live event: LLM call finished (error)
             long durationMs = System.currentTimeMillis() - requestStartedAt;
             String errorType = e.getClass().getSimpleName();
-            emitLlmCallFinished(llmTraceId, null, durationMs, null, null, errorType + ": " + e.getMessage(), null, attempts);
+            costFailure = e;
+            costErrorMessage = errorType + ": " + e.getMessage();
+            emitLlmCallFinished(llmTraceId, null, durationMs, null, null, costErrorMessage, null, attempts);
 
             // ALP-25：上报异常
             if (shouldCapture && observabilityService != null) {
                 reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs,
-                            errorType + ": " + e.getMessage(), null, null, attempts);
+                            costErrorMessage, null, null, attempts);
             }
 
+            ModelSendBlocks.rethrowIfBlocked(e);
             String detail = "OpenRouter provider routed chat completion failed"
                     + " (providers=" + providerOrder
                     + ", model=" + OpenAiCompatibleChatModelSupport.nvl(modelName)
@@ -462,6 +496,20 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                     + ", request=" + OpenAiCompatibleChatModelSupport.shorten(requestJson) + ")";
             log.warn(detail, e);
             throw new IllegalStateException(detail, e);
+        } finally {
+            recordLlmCallCostOnce(
+                    llmTraceId,
+                    attempts,
+                    costTokenUsage,
+                    costCachedTokens,
+                    costProviderActual,
+                    costProviderUpstream,
+                    costProviderCacheDiscount,
+                    costIsByok,
+                    costGenerationId,
+                    costErrorMessage,
+                    costFailure,
+                    System.currentTimeMillis() - requestStartedAt);
         }
     }
     
@@ -679,7 +727,8 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                                         long logicalStartedAt,
                                         LlmRequestRetryPolicy retryPolicy,
                                         Duration requestTimeout,
-                                        String llmTraceId) throws IOException, InterruptedException {
+                                        String llmTraceId,
+                                        List<Map<String, Object>> attempts) throws IOException, InterruptedException {
         /*
          * 这里把多个 HTTP attempt 包装成一个 AttemptResult 返回给 doChat。
          * 调用方只看到一次 ChatResponse；observability 才会看到每次 attempt 的细节。
@@ -695,7 +744,6 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
          * 一返回就结束 retry，导致 stream 中途断开不会重试；现在只有完整聚合
          * SSE 成功才算 attempt 成功。
          */
-        List<Map<String, Object>> attempts = new ArrayList<>();
         Exception lastException = null;
         RawHttpLogger.HttpResponseRecord lastResponseRecord = null;
         String lastErrorBody = null;
@@ -1438,6 +1486,213 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             return n.doubleValue();
         }
         return null;
+    }
+
+    private void recordLlmCallCostOnce(String llmTraceId,
+                                       List<Map<String, Object>> attempts,
+                                       TokenUsage tokenUsage,
+                                       Integer cachedTokens,
+                                       BigDecimal providerActualCost,
+                                       BigDecimal providerUpstreamCost,
+                                       BigDecimal providerCacheDiscount,
+                                       Boolean isByok,
+                                       String requestId,
+                                       String errorMessage,
+                                       Throwable failure,
+                                       long durationMs) {
+        AgentRunLlmCallCostRecorder recorder = llmCallCostRecorder;
+        if (recorder == null) {
+            return;
+        }
+        if (attempts == null || attempts.isEmpty()) {
+            return;
+        }
+        if (failure instanceof RunBudgetException && !hasHttpAttempt(attempts)) {
+            return;
+        }
+        if (ModelSendBlocks.isBlocked(failure) && !hasHttpAttempt(attempts)) {
+            return;
+        }
+        try {
+            boolean timedOut = isLlmCallTimeout(failure, attempts);
+            boolean providerFailed = failure != null
+                    && !(failure instanceof RunBudgetException)
+                    && !ModelSendBlocks.isBlocked(failure)
+                    && !timedOut;
+            recorder.record(AgentRunLlmCallCostRecordRequest.builder()
+                    .runId(AgentContext.getRunId())
+                    .traceId(llmTraceId)
+                    .requestId(blankToNull(requestId))
+                    .endpointName(endpointName)
+                    .modelName(modelName)
+                    .phase(AgentContext.getPhase())
+                    .todoId(AgentContext.getTodoId())
+                    .inputTokens(tokenCount(tokenUsage, true))
+                    .outputTokens(tokenCount(tokenUsage, false))
+                    .cachedTokens(cachedTokens == null ? null : cachedTokens.longValue())
+                    .providerActualCost(providerActualCost)
+                    .providerUpstreamCost(providerUpstreamCost)
+                    .providerCacheDiscount(providerCacheDiscount)
+                    .byok(isByok)
+                    .calledAt(OffsetDateTime.now())
+                    .attemptCount(attempts.size())
+                    .errorMessage(errorMessage)
+                    .durationMs(durationMs)
+                    .error(failure)
+                    .attemptErrors(attemptErrorTexts(attempts))
+                    .providerFailed(providerFailed)
+                    .build());
+        } catch (RuntimeException e) {
+            log.warn("LLM call cost record failed (ignored): {}", e.getMessage());
+        }
+    }
+
+    static boolean isLlmCallTimeout(Throwable error, List<Map<String, Object>> attempts) {
+        if (attempts != null) {
+            for (Map<String, Object> attempt : attempts) {
+                if (attempt == null) {
+                    continue;
+                }
+                Object rawError = attempt.get("error");
+                if (rawError != null && containsTimeoutHint(String.valueOf(rawError))) {
+                    return true;
+                }
+            }
+        }
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof HttpTimeoutException
+                    || current instanceof HttpConnectTimeoutException
+                    || current instanceof SocketTimeoutException
+                    || current instanceof TimeoutException) {
+                return true;
+            }
+            if (containsTimeoutHint(current.getClass().getSimpleName())
+                    || containsTimeoutHint(current.getMessage())) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return containsTimeoutHint(error == null ? null : error.getMessage());
+    }
+
+    static boolean containsTimeoutHint(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String lowered = text.toLowerCase(Locale.ROOT);
+        return lowered.contains("httptimeoutexception")
+                || lowered.contains("httpconnecttimeoutexception")
+                || lowered.contains("sockettimeoutexception")
+                || lowered.contains("timeoutexception")
+                || lowered.contains("timed out")
+                || lowered.contains("timeout")
+                || lowered.contains("sse stream idle timeout");
+    }
+
+    private static boolean hasHttpAttempt(List<Map<String, Object>> attempts) {
+        return attempts != null && !attempts.isEmpty();
+    }
+
+    static List<String> attemptErrorTexts(List<Map<String, Object>> attempts) {
+        if (attempts == null || attempts.isEmpty()) {
+            return List.of();
+        }
+        List<String> errors = new ArrayList<>();
+        for (Map<String, Object> attempt : attempts) {
+            if (attempt == null) {
+                continue;
+            }
+            Object error = attempt.get("error");
+            if (error != null) {
+                errors.add(String.valueOf(error));
+            }
+        }
+        return errors;
+    }
+
+    private static Long tokenCount(TokenUsage tokenUsage, boolean input) {
+        if (tokenUsage == null) {
+            return null;
+        }
+        Integer value = input ? tokenUsage.inputTokenCount() : tokenUsage.outputTokenCount();
+        return value == null ? null : value.longValue();
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    private Integer extractCachedTokensFromUsageMap(Map<String, Object> usage) {
+        if (usage == null) {
+            return null;
+        }
+        Object details = usage.get("prompt_tokens_details");
+        if (details instanceof Map<?, ?> detailsMap) {
+            Object cached = detailsMap.get("cached_tokens");
+            if (cached instanceof Number number) {
+                return number.intValue();
+            }
+        }
+        return null;
+    }
+
+    private ProviderCostSnapshot extractProviderCostSnapshot(Map<String, Object> usage, Double actualCost) {
+        BigDecimal actual = toBigDecimal(actualCost);
+        BigDecimal upstream = null;
+        BigDecimal cacheDiscount = null;
+        Boolean isByok = null;
+        if (usage != null) {
+            if (actual == null) {
+                actual = toBigDecimal(usage.get("cost"));
+            }
+            Object byok = usage.get("is_byok");
+            if (byok instanceof Boolean bool) {
+                isByok = bool;
+            }
+            Object details = usage.get("cost_details");
+            if (details instanceof Map<?, ?> detailsMap) {
+                upstream = toBigDecimal(detailsMap.get("upstream_inference_cost"));
+                cacheDiscount = toBigDecimal(detailsMap.get("cache_discount"));
+                if (upstream == null) {
+                    BigDecimal promptCost = toBigDecimal(detailsMap.get("upstream_inference_prompt_cost"));
+                    BigDecimal completionCost = toBigDecimal(detailsMap.get("upstream_inference_completions_cost"));
+                    if (promptCost != null || completionCost != null) {
+                        upstream = (promptCost == null ? BigDecimal.ZERO : promptCost)
+                                .add(completionCost == null ? BigDecimal.ZERO : completionCost);
+                    }
+                }
+            }
+        }
+        return new ProviderCostSnapshot(actual, upstream, cacheDiscount, isByok);
+    }
+
+    private static BigDecimal toBigDecimal(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof BigDecimal decimal) {
+            return decimal;
+        }
+        if (value instanceof Number number) {
+            return new BigDecimal(number.toString());
+        }
+        if (value instanceof String text && !text.isBlank()) {
+            try {
+                return new BigDecimal(text.trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private record ProviderCostSnapshot(
+            BigDecimal actual,
+            BigDecimal upstream,
+            BigDecimal cacheDiscount,
+            Boolean isByok
+    ) {
     }
 
     private String nvl(String value) {

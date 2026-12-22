@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.AgentRunLlmCallCostArchiveMapper">
+
+    <resultMap id="AgentRunLlmCallCostArchiveResultMap"
+               type="world.willfrog.agent.platform.entity.AgentRunLlmCallCostArchive">
+        <id property="id" column="id"/>
+        <result property="recordId" column="record_id"/>
+        <result property="runId" column="run_id"/>
+        <result property="userId" column="user_id"/>
+        <result property="traceId" column="trace_id"/>
+        <result property="requestId" column="request_id"/>
+        <result property="endpointName" column="endpoint_name"/>
+        <result property="modelName" column="model_name"/>
+        <result property="phase" column="phase"/>
+        <result property="todoId" column="todo_id"/>
+        <result property="inputTokens" column="input_tokens"/>
+        <result property="outputTokens" column="output_tokens"/>
+        <result property="cachedTokens" column="cached_tokens"/>
+        <result property="priceVersion" column="price_version"/>
+        <result property="priceUnit" column="price_unit"/>
+        <result property="inputUnitPrice" column="input_unit_price"/>
+        <result property="outputUnitPrice" column="output_unit_price"/>
+        <result property="cachedInputUnitPrice" column="cached_input_unit_price"/>
+        <result property="providerActualCost" column="provider_actual_cost"/>
+        <result property="providerUpstreamCost" column="provider_upstream_cost"/>
+        <result property="providerCacheDiscount" column="provider_cache_discount"/>
+        <result property="byok" column="is_byok"/>
+        <result property="costAmount" column="cost_amount"/>
+        <result property="costSource" column="cost_source"/>
+        <result property="billingStatus" column="billing_status"/>
+        <result property="currency" column="currency"/>
+        <result property="calledAt" column="called_at"/>
+        <result property="attemptCount" column="attempt_count"/>
+        <result property="errorMessage" column="error_message"/>
+        <result property="createdAt" column="created_at"/>
+        <result property="ext" column="ext"/>
+        <result property="archivedAt" column="archived_at"/>
+    </resultMap>
+
+    <insert id="insertIgnore">
+        INSERT INTO alphafrog_agent_run_llm_call_cost_archive
+        (id, record_id, run_id, user_id, trace_id, request_id, endpoint_name, model_name,
+         phase, todo_id, input_tokens, output_tokens, cached_tokens, price_version, price_unit,
+         input_unit_price, output_unit_price, cached_input_unit_price,
+         provider_actual_cost, provider_upstream_cost, provider_cache_discount, is_byok,
+         cost_amount, cost_source, billing_status, currency, called_at, attempt_count,
+         error_message, created_at, ext, archived_at)
+        VALUES
+        (#{id}, #{recordId}, #{runId}, #{userId}, #{traceId}, #{requestId}, #{endpointName}, #{modelName},
+         #{phase}, #{todoId}, #{inputTokens}, #{outputTokens}, #{cachedTokens}, #{priceVersion}, #{priceUnit},
+         #{inputUnitPrice}, #{outputUnitPrice}, #{cachedInputUnitPrice},
+         #{providerActualCost}, #{providerUpstreamCost}, #{providerCacheDiscount}, #{byok},
+         #{costAmount}, #{costSource}, #{billingStatus}, COALESCE(#{currency}, 'USD'), #{calledAt},
+         #{attemptCount}, #{errorMessage}, #{createdAt}, CAST(#{ext} AS jsonb),
+         COALESCE(#{archivedAt}, CURRENT_TIMESTAMP))
+        ON CONFLICT (record_id) DO NOTHING
+    </insert>
+
+    <select id="selectByRecordId" resultMap="AgentRunLlmCallCostArchiveResultMap">
+        SELECT id, record_id, run_id, user_id, trace_id, request_id, endpoint_name, model_name,
+               phase, todo_id, input_tokens, output_tokens, cached_tokens, price_version, price_unit,
+               input_unit_price, output_unit_price, cached_input_unit_price,
+               provider_actual_cost, provider_upstream_cost, provider_cache_discount, is_byok,
+               cost_amount, cost_source, billing_status, currency, called_at, attempt_count,
+               error_message, created_at, ext::text AS ext, archived_at
+        FROM alphafrog_agent_run_llm_call_cost_archive
+        WHERE record_id = #{recordId}
+        LIMIT 1
+    </select>
+</mapper>

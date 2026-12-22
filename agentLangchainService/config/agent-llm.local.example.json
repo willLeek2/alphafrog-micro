@@ -377,6 +377,12 @@
     "redisFlushStaleMs": 3000
   },
   "agent": {
+    "llmCallCost": {
+      "retentionDays": 365,
+      "cleanup": {
+        "enabled": true
+      }
+    },
     "python-workspace": {
       "enabled": false,
       "retention-hours": 24

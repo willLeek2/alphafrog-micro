@@ -173,6 +173,13 @@ public class AgentLlmProperties {
         /** 运行轨迹长期留存的四项热配置与清理停用开关；整份快照随 agent-llm.json 热刷新。 */
         @JsonAlias({"run-trace", "run_trace"})
         private RunTrace runTrace = new RunTrace();
+        /**
+         * 模型调用成本明细的热配置段。规范键 {@code llmCallCost}，同时识别
+         * {@code llm-call-cost} 与 {@code llm_call_cost}；读取时由
+         * {@code AgentLlmCallCostSettings} 按规范键优先取第一个非空段。
+         */
+        @JsonAlias({"llm-call-cost", "llm_call_cost"})
+        private LlmCallCost llmCallCost;
 
         public CallRawContent getCallRawContent() {
             return callRawContent;
@@ -212,6 +219,14 @@ public class AgentLlmProperties {
 
         public void setRunTrace(RunTrace runTrace) {
             this.runTrace = runTrace == null ? new RunTrace() : runTrace;
+        }
+
+        public LlmCallCost getLlmCallCost() {
+            return llmCallCost;
+        }
+
+        public void setLlmCallCost(LlmCallCost llmCallCost) {
+            this.llmCallCost = llmCallCost;
         }
     }
 
@@ -268,6 +283,36 @@ public class AgentLlmProperties {
 
         public void setToolOutputMaxChars(Integer toolOutputMaxChars) {
             this.toolOutputMaxChars = toolOutputMaxChars;
+        }
+
+        public Cleanup getCleanup() {
+            return cleanup;
+        }
+
+        public void setCleanup(Cleanup cleanup) {
+            this.cleanup = cleanup == null ? new Cleanup() : cleanup;
+        }
+    }
+
+    /**
+     * 模型调用成本明细的热配置段，对应 agent-llm.json 里的 {@code agent.llmCallCost}。
+     *
+     * <p>字段全部可空：没写时由 {@code AgentLlmCallCostSettings} 回退到默认值。调用方每次使用都从
+     * {@code AgentLlmLocalConfigLoader.current()} 取当前快照，因此 Nacos 改值后下一次写入或清理就生效。</p>
+     */
+    public static class LlmCallCost {
+        /** 保留天数，默认 365；允许 0 用于测试环境验证到期清理。 */
+        @JsonAlias({"retention-days", "retention_days"})
+        private Integer retentionDays;
+        /** 清理任务停用开关；默认开启（true），热读，每次执行前读取。 */
+        private Cleanup cleanup = new Cleanup();
+
+        public Integer getRetentionDays() {
+            return retentionDays;
+        }
+
+        public void setRetentionDays(Integer retentionDays) {
+            this.retentionDays = retentionDays;
         }
 
         public Cleanup getCleanup() {

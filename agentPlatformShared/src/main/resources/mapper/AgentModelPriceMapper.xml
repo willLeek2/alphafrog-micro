@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.AgentModelPriceMapper">
+
+    <resultMap id="AgentModelPriceResultMap" type="world.willfrog.agent.platform.entity.AgentModelPrice">
+        <id property="id" column="id"/>
+        <result property="modelName" column="model_name"/>
+        <result property="endpointName" column="endpoint_name"/>
+        <result property="priceVersion" column="price_version"/>
+        <result property="effectiveFrom" column="effective_from"/>
+        <result property="inputUnitPrice" column="input_unit_price"/>
+        <result property="outputUnitPrice" column="output_unit_price"/>
+        <result property="cachedInputUnitPrice" column="cached_input_unit_price"/>
+        <result property="priceUnit" column="price_unit"/>
+        <result property="currency" column="currency"/>
+        <result property="createdAt" column="created_at"/>
+        <result property="createdBy" column="created_by"/>
+    </resultMap>
+
+    <sql id="priceColumns">
+        id, model_name, endpoint_name, price_version, effective_from,
+        input_unit_price, output_unit_price, cached_input_unit_price,
+        price_unit, currency, created_at, created_by
+    </sql>
+
+    <insert id="insert" parameterType="world.willfrog.agent.platform.entity.AgentModelPrice"
+            useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_agent_model_price
+        (model_name, endpoint_name, price_version, effective_from,
+         input_unit_price, output_unit_price, cached_input_unit_price,
+         price_unit, currency, created_at, created_by)
+        VALUES
+        (#{modelName}, #{endpointName}, #{priceVersion}, #{effectiveFrom},
+         #{inputUnitPrice}, #{outputUnitPrice}, #{cachedInputUnitPrice},
+         COALESCE(#{priceUnit}, 'PER_MILLION_TOKENS'), COALESCE(#{currency}, 'USD'),
+         COALESCE(#{createdAt}, CURRENT_TIMESTAMP), #{createdBy})
+    </insert>
+
+    <select id="lockByModelName" resultMap="AgentModelPriceResultMap">
+        SELECT
+        <include refid="priceColumns"/>
+        FROM alphafrog_agent_model_price
+        WHERE model_name = #{modelName}
+        FOR UPDATE
+    </select>
+
+    <select id="selectMaxEffectiveFrom" resultType="java.time.OffsetDateTime">
+        SELECT MAX(effective_from)
+        FROM alphafrog_agent_model_price
+        WHERE model_name = #{modelName}
+    </select>
+
+    <select id="selectMaxSeqForDay" resultType="int">
+        SELECT COALESCE(MAX(CAST(split_part(price_version, '-', 2) AS INTEGER)), 0)
+        FROM alphafrog_agent_model_price
+        WHERE model_name = #{modelName}
+          AND price_version LIKE #{dayPrefix} || '-%'
+    </select>
+
+    <select id="selectLatestEffectiveFrom" resultType="java.time.OffsetDateTime">
+        SELECT MAX(effective_from)
+        FROM alphafrog_agent_model_price
+        WHERE model_name = #{modelName}
+          AND effective_from &lt;= #{calledAt}
+    </select>
+
+    <select id="selectByModelAndEffectiveFrom" resultMap="AgentModelPriceResultMap">
+        SELECT
+        <include refid="priceColumns"/>
+        FROM alphafrog_agent_model_price
+        WHERE model_name = #{modelName}
+          AND effective_from = #{effectiveFrom}
+    </select>
+</mapper>

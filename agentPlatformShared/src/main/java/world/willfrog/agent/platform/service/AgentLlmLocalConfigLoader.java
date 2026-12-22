@@ -407,6 +407,7 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
                     agentObj.remove("llm");
                 }
             }
+            collapseLlmCallCostAliases(agentObj);
         }
 
         return obj;
@@ -415,6 +416,31 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
     private boolean runtimeHasRequest(ObjectNode root) {
         JsonNode runtime = root.path("runtime");
         return runtime.isObject() && runtime.has("request");
+    }
+
+    /**
+     * 把三种成本配置段名收成规范键 {@code llmCallCost}。
+     * 同时存在时按 {@code llmCallCost} &gt; {@code llm-call-cost} &gt; {@code llm_call_cost} 取第一个非空段。
+     */
+    private void collapseLlmCallCostAliases(ObjectNode agentObj) {
+        JsonNode camel = agentObj.get("llmCallCost");
+        JsonNode kebab = agentObj.get("llm-call-cost");
+        JsonNode snake = agentObj.get("llm_call_cost");
+        if (camel != null && !camel.isNull() && !camel.isMissingNode()) {
+            agentObj.remove("llm-call-cost");
+            agentObj.remove("llm_call_cost");
+            return;
+        }
+        if (kebab != null && !kebab.isNull() && !kebab.isMissingNode()) {
+            agentObj.set("llmCallCost", kebab);
+            agentObj.remove("llm-call-cost");
+            agentObj.remove("llm_call_cost");
+            return;
+        }
+        if (snake != null && !snake.isNull() && !snake.isMissingNode()) {
+            agentObj.set("llmCallCost", snake);
+            agentObj.remove("llm_call_cost");
+        }
     }
 
     /**

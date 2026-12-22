@@ -285,6 +285,64 @@ class AgentContextTest {
         assertTrue(AgentContext.getRetrievalSources().isEmpty());
     }
 
+    @Test
+    void lastRecordedCostTraceId_shouldPeekSetClearAndGetAndClearIndependentlyFromLlmTraceId() {
+        AgentContext.setLastRecordedLlmTraceId("obs-trace");
+        AgentContext.setLastRecordedCostTraceId("cost-trace");
+
+        assertEquals("obs-trace", AgentContext.peekLastRecordedLlmTraceId());
+        assertEquals("cost-trace", AgentContext.peekLastRecordedCostTraceId());
+
+        AgentContext.clearLastRecordedCostTraceId();
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+        assertEquals("obs-trace", AgentContext.peekLastRecordedLlmTraceId());
+
+        AgentContext.setLastRecordedCostTraceId("cost-2");
+        assertEquals("cost-2", AgentContext.getAndClearLastRecordedCostTraceId());
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+
+        AgentContext.setLastRecordedCostTraceId("cost-3");
+        AgentContext.setLastRecordedCostTraceId("   ");
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+    }
+
+    @Test
+    void clear_shouldRemoveLastRecordedCostTraceId() {
+        AgentContext.setLastRecordedCostTraceId("cost-trace");
+        AgentContext.clear();
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+    }
+
+    @Test
+    void lastRecordedCostTraceId_shouldPeekSetClearAndGetAndClear() {
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+
+        AgentContext.setLastRecordedCostTraceId("cost-trace-1");
+        assertEquals("cost-trace-1", AgentContext.peekLastRecordedCostTraceId());
+        assertEquals("cost-trace-1", AgentContext.peekLastRecordedCostTraceId());
+
+        AgentContext.clearLastRecordedCostTraceId();
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+
+        AgentContext.setLastRecordedCostTraceId("cost-trace-2");
+        assertEquals("cost-trace-2", AgentContext.getAndClearLastRecordedCostTraceId());
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+
+        AgentContext.setLastRecordedCostTraceId("   ");
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+        AgentContext.setLastRecordedCostTraceId(null);
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+    }
+
+    @Test
+    void captureRunContext_shouldNotIncludeLastRecordedCostTraceId() {
+        AgentContext.setLastRecordedCostTraceId("cost-trace-snapshot");
+        AgentContext.ContextSnapshot snapshot = AgentContext.captureRunContext();
+        AgentContext.clear();
+        AgentContext.restoreRunContext(snapshot);
+        assertNull(AgentContext.peekLastRecordedCostTraceId());
+    }
+
     // ── helper ──
 
     private static AgentLlmProperties.DataFreshness freshness(String start, String end, String asOf, String desc) {

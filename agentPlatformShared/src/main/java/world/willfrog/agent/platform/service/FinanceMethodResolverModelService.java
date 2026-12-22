@@ -25,8 +25,6 @@ import world.willfrog.alphafrogmicro.common.racing.prompt.PromptTemplateRenderer
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
 
-import java.net.SocketTimeoutException;
-import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.OffsetDateTime;
@@ -34,7 +32,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeoutException;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -63,6 +61,11 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
     @Autowired(required = false)
     @Setter
     private AgentRunTraceDetailWriter traceDetailWriter;
+
+    // 模型调用成本记录：可空注入，测试未设置时跳过写入。
+    @Autowired(required = false)
+    @Setter
+    private AgentRunLlmCallCostRecorder llmCallCostRecorder;
 
     /** Finance 补记缺少 RAW_HTTP 时的降级次数（仅用于日志与单元测试观察，不伪造原始请求响应）。 */
     private final AtomicLong rawHttpDegradedCount = new AtomicLong();
@@ -136,11 +139,13 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
         String previousProviderTraceId = AgentContext.peekProviderLlmTraceId();
         Map<String, Object> previousRequestMeta = copyMeta(AgentContext.peekLlmCallRequestMeta());
         String previousLastRecordedTraceId = AgentContext.peekLastRecordedLlmTraceId();
+        String previousLastRecordedCostTraceId = AgentContext.peekLastRecordedCostTraceId();
 
         long startedAtMillis = System.currentTimeMillis();
         ChatResponse lastResponse = null;
         ErrorKind lastKind = ErrorKind.CALL_FAILED;
         String lastError = "";
+        Throwable lastFailure = null;
 
         try {
             AgentContext.setPhase(STAGE);
@@ -150,6 +155,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
             // 轻量 resolver 必须显式清除，不能沿用外层执行模型的推理模式。
             AgentContext.clearReasoningEffort();
             AgentContext.clearLastRecordedLlmTraceId();
+            AgentContext.clearLastRecordedCostTraceId();
             // observability 记录会 consumeProviderLlmTraceId()；进入时清空外层值，
             // 避免 resolver 未写新 trace 时错记/重复归属外层 trace（finally 会逐字恢复）。
             AgentContext.setProviderLlmTraceId(null);
@@ -171,18 +177,20 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                     if (rejection == null) {
                         long durationMs = System.currentTimeMillis() - startedAtMillis;
                         recordObservability(selected, durationMs, startedAtMillis, safeQuery,
-                                null, lastResponse.tokenUsage(), text,
+                                null, null, lastResponse.tokenUsage(), text,
                                 systemPrompt, userPayload, thinkingOf(lastResponse), providerLongTermWritten);
                         return new Ok(text, selected.route(), resolverPromptVersion);
                     }
                     lastKind = ErrorKind.BAD_JSON;
                     lastError = rejection;
+                    lastFailure = null;
                     log.warn("Finance method resolver attempt {}/{} rejected response: {}", attempt, maxAttempts, rejection);
                 } catch (Exception e) {
                     ModelSendBlocks.rethrowIfBlocked(e);
                     ModelCallTraceHooks.clearProviderTraceWritten();
                     lastKind = isTimeout(e) ? ErrorKind.TIMEOUT : ErrorKind.CALL_FAILED;
                     lastError = nvl(e.getMessage());
+                    lastFailure = e;
                     log.warn("Finance method resolver attempt {}/{} failed: {}", attempt, maxAttempts, e.getMessage());
                 }
             }
@@ -190,6 +198,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
             long durationMs = System.currentTimeMillis() - startedAtMillis;
             recordObservability(selected, durationMs, startedAtMillis, safeQuery,
                     lastError.isBlank() ? "RESOLVER_ATTEMPTS_EXHAUSTED" : lastError,
+                    lastFailure,
                     lastResponse == null ? null : lastResponse.tokenUsage(),
                     lastResponse == null ? null
                             : (lastResponse.aiMessage() == null ? null : lastResponse.aiMessage().text()),
@@ -199,13 +208,14 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
             ModelSendBlocks.rethrowIfBlocked(e);
             long durationMs = System.currentTimeMillis() - startedAtMillis;
             log.warn("Finance method resolver failed: {}", e.getMessage());
-            recordObservability(selected, durationMs, startedAtMillis, safeQuery, nvl(e.getMessage()), null, null,
+            recordObservability(selected, durationMs, startedAtMillis, safeQuery, nvl(e.getMessage()), e, null, null,
                     systemPrompt, userPayload, null, false);
             return new TechnicalError(isTimeout(e) ? ErrorKind.TIMEOUT : ErrorKind.CALL_FAILED, nvl(e.getMessage()));
         } finally {
             ModelCallTraceHooks.clearProviderTraceWritten();
             restoreContext(previousPhase, previousStage, previousSpec, previousReasoning,
-                    previousProviderTraceId, previousRequestMeta, previousLastRecordedTraceId);
+                    previousProviderTraceId, previousRequestMeta, previousLastRecordedTraceId,
+                    previousLastRecordedCostTraceId);
         }
     }
 
@@ -373,6 +383,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                                      long startedAtMillis,
                                      String query,
                                      String errorMessage,
+                                     Throwable error,
                                      TokenUsage tokenUsage,
                                      String responseText,
                                      PromptText systemPrompt,
@@ -381,6 +392,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                                      boolean providerLongTermWritten) {
         // 响应完成时间：用于长期留存的 occurred_at，不包含后续观测补记耗时。
         OffsetDateTime occurredAt = OffsetDateTime.now();
+        String costTraceId = null;
         try {
             String runId = AgentContext.getRunId();
             if (runId == null || runId.isBlank()) {
@@ -394,6 +406,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
             String providerTraceId = AgentContext.getAndClearLastRecordedLlmTraceId();
             if (providerTraceId != null) {
                 observabilityService.enrichLlmTrace(runId, providerTraceId, errorMessage, responseText, meta);
+                costTraceId = providerTraceId;
                 return;
             }
             Map<String, Object> requestSnapshot = new LinkedHashMap<>(meta);
@@ -410,6 +423,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                     errorMessage,
                     requestSnapshot,
                     responseText);
+            costTraceId = traceId;
             // 仅成功补记分支写长期明细：providerTraceId 非空走 enrich；provider 入口已写时用标记跳过，避免重复。
             if (errorMessage == null && !providerLongTermWritten) {
                 writeFallbackModelCallTrace(runId, traceId, occurredAt, systemPrompt, userPayload,
@@ -417,6 +431,8 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
             }
         } catch (Exception e) {
             log.warn("Finance method resolver observability failed: {}", e.getMessage());
+        } finally {
+            recordFallbackCostIfNeeded(selected, tokenUsage, errorMessage, error, durationMs, costTraceId);
         }
     }
 
@@ -505,7 +521,8 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
     private void restoreContext(String previousPhase, String previousStage,
                                 AgentContext.StructuredOutputSpec previousSpec, String previousReasoning,
                                 String previousProviderTraceId, Map<String, Object> previousRequestMeta,
-                                String previousLastRecordedTraceId) {
+                                String previousLastRecordedTraceId,
+                                String previousLastRecordedCostTraceId) {
         if (previousPhase == null || previousPhase.isBlank()) {
             AgentContext.clearPhase();
         } else {
@@ -530,19 +547,57 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
         AgentContext.setProviderLlmTraceId(previousProviderTraceId);
         AgentContext.setLlmCallRequestMeta(previousRequestMeta);
         AgentContext.setLastRecordedLlmTraceId(previousLastRecordedTraceId);
+        AgentContext.setLastRecordedCostTraceId(previousLastRecordedCostTraceId);
     }
 
     private boolean isTimeout(Throwable error) {
-        Throwable current = error;
-        while (current != null) {
-            if (current instanceof SocketTimeoutException
-                    || current instanceof TimeoutException
-                    || current instanceof HttpTimeoutException) {
-                return true;
-            }
-            current = current.getCause();
+        return OpenRouterProviderRoutedChatModel.isLlmCallTimeout(error, List.of());
+    }
+
+    private void recordFallbackCostIfNeeded(SelectionAndModel selected,
+                                            TokenUsage tokenUsage,
+                                            String errorMessage,
+                                            Throwable error,
+                                            long durationMs,
+                                            String traceId) {
+        AgentRunLlmCallCostRecorder recorder = llmCallCostRecorder;
+        if (recorder == null) {
+            return;
         }
-        return false;
+        String alreadyRecorded = AgentContext.peekLastRecordedCostTraceId();
+        if (alreadyRecorded != null && !alreadyRecorded.isBlank()) {
+            return;
+        }
+        String costTraceId = traceId;
+        if (costTraceId == null || costTraceId.isBlank()) {
+            costTraceId = UUID.randomUUID().toString().replace("-", "");
+        }
+        boolean timedOut = isTimeout(error)
+                || OpenRouterProviderRoutedChatModel.containsTimeoutHint(errorMessage);
+        boolean modelCallFailed = error != null
+                || (errorMessage != null && !errorMessage.isBlank());
+        try {
+            recorder.record(AgentRunLlmCallCostRecordRequest.builder()
+                    .runId(AgentContext.getRunId())
+                    .traceId(costTraceId)
+                    .endpointName(selected.endpointName())
+                    .modelName(selected.route().model())
+                    .phase(STAGE)
+                    .todoId(AgentContext.getTodoId())
+                    .inputTokens(tokenUsage == null || tokenUsage.inputTokenCount() == null
+                            ? null : tokenUsage.inputTokenCount().longValue())
+                    .outputTokens(tokenUsage == null || tokenUsage.outputTokenCount() == null
+                            ? null : tokenUsage.outputTokenCount().longValue())
+                    .calledAt(OffsetDateTime.now())
+                    .attemptCount(1)
+                    .errorMessage(modelCallFailed ? errorMessage : null)
+                    .durationMs(durationMs)
+                    .error(error)
+                    .providerFailed(modelCallFailed && !timedOut)
+                    .build());
+        } catch (RuntimeException e) {
+            log.warn("Finance method resolver cost record failed (ignored): {}", e.getMessage());
+        }
     }
 
     private Map<String, Object> copyMeta(Map<String, Object> meta) {

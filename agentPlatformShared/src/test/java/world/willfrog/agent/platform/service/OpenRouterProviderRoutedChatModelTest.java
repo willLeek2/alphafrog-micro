@@ -538,6 +538,42 @@ class OpenRouterProviderRoutedChatModelTest {
     }
 
     @Test
+    void isLlmCallTimeout_shouldReadAttemptErrorWhenCauseMissing() {
+        IllegalStateException withoutCause = new IllegalStateException("status=-1");
+        List<Map<String, Object>> attempts = List.of(
+                Map.of("error", "HttpTimeoutException: request timed out"));
+        assertTrue(OpenRouterProviderRoutedChatModel.isLlmCallTimeout(withoutCause, attempts));
+        assertFalse(OpenRouterProviderRoutedChatModel.isLlmCallTimeout(
+                new IllegalStateException("HTTP 429"),
+                List.of(Map.of("error", "HTTP 429 Too Many Requests"))));
+    }
+
+    @Test
+    void recordLlmCallCostOnce_shouldSkipWhenAttemptsEmpty() throws Exception {
+        OpenRouterProviderRoutedChatModel model = createMinimalModel(List.of("deepseek"));
+        AgentRunLlmCallCostRecorder recorder = mock(AgentRunLlmCallCostRecorder.class);
+        model.setLlmCallCostRecorder(recorder);
+        java.lang.reflect.Method method = OpenRouterProviderRoutedChatModel.class.getDeclaredMethod(
+                "recordLlmCallCostOnce",
+                String.class,
+                List.class,
+                dev.langchain4j.model.output.TokenUsage.class,
+                Integer.class,
+                java.math.BigDecimal.class,
+                java.math.BigDecimal.class,
+                java.math.BigDecimal.class,
+                Boolean.class,
+                String.class,
+                String.class,
+                Throwable.class,
+                long.class);
+        method.setAccessible(true);
+        method.invoke(model, "trace-empty", List.of(), null, null, null, null, null, null, null,
+                "budget rejected", null, 12L);
+        verify(recorder, never()).record(any());
+    }
+
+    @Test
     void isRetryableStreamingException_shouldNotRetryProviderErrorChunk() {
         OpenRouterProviderRoutedChatModel model = createMinimalModel(List.of("deepseek", "fireworks"));
         IllegalStateException providerError = new IllegalStateException("SSE 流中收到错误 chunk: {}");

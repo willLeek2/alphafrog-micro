@@ -22,9 +22,11 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.exception.RunBudgetException;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.math.BigDecimal;
 import java.net.ProxySelector;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -79,6 +81,10 @@ public class DashScopeChatModel implements ChatModel {
     @Setter
     private AgentRunTraceDetailWriter traceDetailWriter;
 
+    // 模型调用成本记录：可空注入，测试未设置时跳过写入。
+    @Setter
+    private AgentRunLlmCallCostRecorder llmCallCostRecorder;
+
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {
         List<ChatMessage> messages = chatRequest.messages();
@@ -95,9 +101,13 @@ public class DashScopeChatModel implements ChatModel {
         RawHttpLogger.HttpRequestRecord requestRecord = null;
         RawHttpLogger.HttpResponseRecord responseRecord = null;
         String curlCommand = null;
-        List<Map<String, Object>> attempts = List.of();
+        List<Map<String, Object>> attempts = new ArrayList<>();
         TokenUsage billedTokenUsage = null;
         Integer billedCachedTokens = null;
+        String costGenerationId = null;
+        Double costActual = null;
+        String costErrorMessage = null;
+        Throwable costFailure = null;
 
         try {
             if (budgetService != null) {
@@ -161,8 +171,7 @@ public class DashScopeChatModel implements ChatModel {
             liveEventStarted = true;
             LlmRequestRetryPolicy retryPolicy = resolveRetryPolicy();
             AttemptResult attemptResult = sendWithRetry(httpRequestBuilder, requestJson, shouldCapture, requestRecord, requestStartedAt,
-                    retryPolicy, requestTimeout);
-            attempts = attemptResult.attempts();
+                    retryPolicy, requestTimeout, attempts);
             HttpResponse<java.io.InputStream> httpResponse = attemptResult.response();
 
             int statusCode = attemptResult.statusCode();
@@ -237,6 +246,8 @@ public class DashScopeChatModel implements ChatModel {
                 }
 
                 completion = objectMapper.readValue(responseJson, ChatCompletionResponse.class);
+                generationId = extractGenerationId(completion, responseJson);
+                usageMap = extractUsageMap(completion);
                 // 非流式响应也可能包含 reasoning_content
                 reasoningContent = extractReasoningContentFromResponse(responseJson);
                 // 非流式完整正文：供成功路径的长期留存使用，保持模型原始正文（含 <think> 标签）。
@@ -271,7 +282,9 @@ public class DashScopeChatModel implements ChatModel {
             billedTokenUsage = OpenAiUtils.tokenUsageFrom(completion.usage());
             billedCachedTokens = extractCachedTokensFromUsage(usageMap != null ? usageMap : completion.usage());
             FinishReason finishReason = OpenAiCompatibleChatModelSupport.extractFinishReason(completion);
-            Double actualCost = extractActualCostFromUsage(usageMap);
+            Double actualCost = extractActualCostFromUsageOrJson(usageMap, responseJson);
+            costGenerationId = generationId;
+            costActual = actualCost;
             // 响应完成时间：用于长期留存的 occurred_at，不包含后续观测与实时事件上报耗时。
             OffsetDateTime occurredAt = OffsetDateTime.now();
 
@@ -307,6 +320,8 @@ public class DashScopeChatModel implements ChatModel {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             long durationMs = System.currentTimeMillis() - requestStartedAt;
+            costFailure = e;
+            costErrorMessage = "INTERRUPTED";
             String observabilityTraceId = recordObservability(
                     shouldCapture,
                     llmTraceId,
@@ -329,9 +344,13 @@ public class DashScopeChatModel implements ChatModel {
             throw new IllegalStateException(detail, e);
 
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
+            if (ModelSendBlocks.isBlocked(e) && attempts.isEmpty()) {
+                ModelSendBlocks.rethrowIfBlocked(e);
+            }
             long durationMs = System.currentTimeMillis() - requestStartedAt;
             String errorType = e.getClass().getSimpleName();
+            costFailure = e;
+            costErrorMessage = errorType + ": " + e.getMessage();
             String observabilityTraceId = recordObservability(
                     shouldCapture,
                     llmTraceId,
@@ -342,20 +361,32 @@ public class DashScopeChatModel implements ChatModel {
                     curlCommand,
                     requestStartedAt,
                     durationMs,
-                    errorType + ": " + e.getMessage(),
+                    costErrorMessage,
                     null,
                     null,
                     attempts);
             if (liveEventStarted) {
                 emitLlmCallFinished(llmTraceId, null, durationMs, null, null,
-                        errorType + ": " + e.getMessage(), observabilityTraceId, attempts);
+                        costErrorMessage, observabilityTraceId, attempts);
             }
+            ModelSendBlocks.rethrowIfBlocked(e);
             String detail = "DashScope chat completion failed"
                     + " (model=" + OpenAiCompatibleChatModelSupport.nvl(modelName)
                     + ", error=" + OpenAiCompatibleChatModelSupport.shorten(e.getMessage())
                     + ", request=" + OpenAiCompatibleChatModelSupport.shorten(requestJson) + ")";
             log.warn(detail, e);
             throw new IllegalStateException(detail, e);
+        } finally {
+            recordLlmCallCostOnce(
+                    llmTraceId,
+                    attempts,
+                    billedTokenUsage,
+                    billedCachedTokens,
+                    costActual,
+                    costGenerationId,
+                    costErrorMessage,
+                    costFailure,
+                    System.currentTimeMillis() - requestStartedAt);
         }
     }
 
@@ -457,8 +488,8 @@ public class DashScopeChatModel implements ChatModel {
                                         RawHttpLogger.HttpRequestRecord requestRecord,
                                         long logicalStartedAt,
                                         LlmRequestRetryPolicy retryPolicy,
-                                        Duration requestTimeout) throws IOException, InterruptedException {
-        List<Map<String, Object>> attempts = new ArrayList<>();
+                                        Duration requestTimeout,
+                                        List<Map<String, Object>> attempts) throws IOException, InterruptedException {
         RawHttpLogger.HttpResponseRecord lastResponseRecord = null;
         String lastErrorBody = null;
         int lastStatusCode = -1;
@@ -1098,5 +1129,124 @@ public class DashScopeChatModel implements ChatModel {
             return n.doubleValue();
         }
         return null;
+    }
+
+    private Double extractActualCostFromUsageOrJson(Map<String, Object> usage, String responseJson) {
+        Double fromUsage = extractActualCostFromUsage(usage);
+        if (fromUsage != null) {
+            return fromUsage;
+        }
+        if (responseJson == null || responseJson.isBlank()) {
+            return null;
+        }
+        try {
+            Map<String, Object> json = objectMapper.readValue(responseJson, new TypeReference<>() {
+            });
+            Object usageNode = json.get("usage");
+            if (usageNode instanceof Map<?, ?> map) {
+                Object cost = map.get("cost");
+                if (cost instanceof Number n) {
+                    return n.doubleValue();
+                }
+            }
+        } catch (Exception e) {
+            log.debug("从非流式响应提取 cost 失败: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    private String extractGenerationId(ChatCompletionResponse completion, String responseJson) {
+        if (completion != null) {
+            String id = completion.id();
+            if (id != null && !id.isBlank()) {
+                return id;
+            }
+        }
+        return extractIdFromResponseJson(responseJson);
+    }
+
+    private String extractIdFromResponseJson(String responseJson) {
+        if (responseJson == null || responseJson.isBlank()) {
+            return null;
+        }
+        try {
+            Map<String, Object> json = objectMapper.readValue(responseJson, new TypeReference<>() {
+            });
+            Object id = json.get("id");
+            if (id instanceof String text && !text.isBlank()) {
+                return text;
+            }
+        } catch (Exception e) {
+            log.debug("从非流式响应提取 id 失败: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    private Map<String, Object> extractUsageMap(ChatCompletionResponse completion) {
+        if (completion == null || completion.usage() == null) {
+            return null;
+        }
+        try {
+            return objectMapper.convertValue(completion.usage(), new TypeReference<>() {
+            });
+        } catch (Exception e) {
+            log.debug("从非流式响应提取 usage 失败: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private void recordLlmCallCostOnce(String llmTraceId,
+                                       List<Map<String, Object>> attempts,
+                                       TokenUsage tokenUsage,
+                                       Integer cachedTokens,
+                                       Double actualCost,
+                                       String requestId,
+                                       String errorMessage,
+                                       Throwable failure,
+                                       long durationMs) {
+        AgentRunLlmCallCostRecorder recorder = llmCallCostRecorder;
+        if (recorder == null) {
+            return;
+        }
+        if (attempts == null || attempts.isEmpty()) {
+            return;
+        }
+        if (failure instanceof RunBudgetException && attempts.isEmpty()) {
+            return;
+        }
+        if (ModelSendBlocks.isBlocked(failure) && attempts.isEmpty()) {
+            return;
+        }
+        try {
+            boolean timedOut = OpenRouterProviderRoutedChatModel.isLlmCallTimeout(failure, attempts);
+            boolean providerFailed = failure != null
+                    && !(failure instanceof RunBudgetException)
+                    && !ModelSendBlocks.isBlocked(failure)
+                    && !timedOut;
+            recorder.record(AgentRunLlmCallCostRecordRequest.builder()
+                    .runId(AgentContext.getRunId())
+                    .traceId(llmTraceId)
+                    .requestId(requestId == null || requestId.isBlank() ? null : requestId)
+                    .endpointName(endpointName)
+                    .modelName(modelName)
+                    .phase(AgentContext.getPhase())
+                    .todoId(AgentContext.getTodoId())
+                    .inputTokens(tokenUsage == null || tokenUsage.inputTokenCount() == null
+                            ? null : tokenUsage.inputTokenCount().longValue())
+                    .outputTokens(tokenUsage == null || tokenUsage.outputTokenCount() == null
+                            ? null : tokenUsage.outputTokenCount().longValue())
+                    .cachedTokens(cachedTokens == null ? null : cachedTokens.longValue())
+                    .providerActualCost(actualCost == null ? null : new BigDecimal(actualCost.toString()))
+                    .calledAt(OffsetDateTime.now())
+                    .attemptCount(attempts.size())
+                    .errorMessage(errorMessage)
+                    .durationMs(durationMs)
+                    .error(failure)
+                    .attemptErrors(OpenRouterProviderRoutedChatModel.attemptErrorTexts(attempts))
+                    .providerFailed(providerFailed)
+                    .build());
+        } catch (RuntimeException e) {
+            log.warn("LLM call cost record failed (ignored): {}", e.getMessage());
+        }
     }
 }

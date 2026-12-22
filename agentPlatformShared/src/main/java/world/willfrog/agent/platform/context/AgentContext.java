@@ -96,6 +96,11 @@ public class AgentContext {
      */
     private static final ThreadLocal<String> LAST_RECORDED_LLM_TRACE_ID_HOLDER = new ThreadLocal<>();
     /**
+     * 当前线程最近一次成本明细写入的 traceId。
+     * 与观测用的 {@link #LAST_RECORDED_LLM_TRACE_ID_HOLDER} 分开，避免 Finance 补记时重复写成本行。
+     */
+    private static final ThreadLocal<String> LAST_RECORDED_COST_TRACE_ID_HOLDER = new ThreadLocal<>();
+    /**
      * 结构化输出(JSON Schema)规范,LLM 包装器在请求时若发现此项非空,
      * 会自动注入 response_format 以强制模型输出符合 schema 的 JSON。
      */
@@ -893,6 +898,30 @@ public class AgentContext {
         return traceId;
     }
 
+    /** 非破坏读取最近一次成本明细写入的 traceId（不清理）。 */
+    public static String peekLastRecordedCostTraceId() {
+        return LAST_RECORDED_COST_TRACE_ID_HOLDER.get();
+    }
+
+    public static void clearLastRecordedCostTraceId() {
+        LAST_RECORDED_COST_TRACE_ID_HOLDER.remove();
+    }
+
+    public static void setLastRecordedCostTraceId(String traceId) {
+        if (traceId == null || traceId.isBlank()) {
+            LAST_RECORDED_COST_TRACE_ID_HOLDER.remove();
+            return;
+        }
+        LAST_RECORDED_COST_TRACE_ID_HOLDER.set(traceId);
+    }
+
+    /** 一次性读取并清理最近一次成本明细写入的 traceId。 */
+    public static String getAndClearLastRecordedCostTraceId() {
+        String traceId = LAST_RECORDED_COST_TRACE_ID_HOLDER.get();
+        LAST_RECORDED_COST_TRACE_ID_HOLDER.remove();
+        return traceId;
+    }
+
     /** 清理结构化输出规范。 */
     public static void clearStructuredOutputSpec() {
         STRUCTURED_OUTPUT_SPEC_HOLDER.remove();
@@ -1094,6 +1123,7 @@ public class AgentContext {
         PROVIDER_LLM_TRACE_ID_HOLDER.remove();
         LLM_CALL_REQUEST_META_HOLDER.remove();
         LAST_RECORDED_LLM_TRACE_ID_HOLDER.remove();
+        LAST_RECORDED_COST_TRACE_ID_HOLDER.remove();
         clearStructuredOutputSpec();
         clearDebugMode();
         clearWebSearchEnabled();
