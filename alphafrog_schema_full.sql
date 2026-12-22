@@ -221,19 +221,36 @@ CREATE TABLE IF NOT EXISTS alphafrog_portfolio (
     UNIQUE (user_id, name, status)
 );
 
+-- 分仓：每个组合固定拆成 MANUAL（手工仓）和 DISCIPLINE（纪律仓）两个分仓。
+CREATE TABLE IF NOT EXISTS alphafrog_portfolio_silo (
+    id BIGSERIAL PRIMARY KEY,
+    portfolio_id BIGINT NOT NULL REFERENCES alphafrog_portfolio(id) ON DELETE CASCADE,
+    user_id VARCHAR(64) NOT NULL,
+    silo VARCHAR(16) NOT NULL CHECK (silo IN ('MANUAL', 'DISCIPLINE')),
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_portfolio_silo UNIQUE (portfolio_id, silo),
+    CONSTRAINT uq_portfolio_silo_portfolio_id UNIQUE (portfolio_id, id)
+);
+
 CREATE TABLE IF NOT EXISTS alphafrog_portfolio_holding (
     id BIGSERIAL PRIMARY KEY,
     portfolio_id BIGINT NOT NULL REFERENCES alphafrog_portfolio(id) ON DELETE CASCADE,
     user_id VARCHAR(64) NOT NULL,
     symbol VARCHAR(64) NOT NULL,
-    symbol_type VARCHAR(32) NOT NULL CHECK (symbol_type IN ('stock', 'etf', 'index', 'fund')),
+    symbol_type VARCHAR(32) NOT NULL CHECK (symbol_type IN ('stock', 'etf', 'index', 'fund', 'us_stock', 'us_fund')),
+    currency VARCHAR(16) NOT NULL DEFAULT 'CNY',
     exchange VARCHAR(32),
     position_side VARCHAR(16) NOT NULL DEFAULT 'LONG' CHECK (position_side IN ('LONG', 'SHORT')),
-    quantity NUMERIC(20, 2) NOT NULL DEFAULT 0,
-    avg_cost NUMERIC(20, 2) NOT NULL DEFAULT 0,
+    quantity NUMERIC(24, 6) NOT NULL DEFAULT 0,
+    avg_cost NUMERIC(24, 6) NOT NULL DEFAULT 0,
+    silo_id BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    ext JSONB NOT NULL DEFAULT '{}'::jsonb
+    ext JSONB NOT NULL DEFAULT '{}'::jsonb,
+    CONSTRAINT fk_portfolio_holding_silo FOREIGN KEY (portfolio_id, silo_id)
+        REFERENCES alphafrog_portfolio_silo (portfolio_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS alphafrog_portfolio_trade (
@@ -241,18 +258,44 @@ CREATE TABLE IF NOT EXISTS alphafrog_portfolio_trade (
     portfolio_id BIGINT NOT NULL REFERENCES alphafrog_portfolio(id) ON DELETE CASCADE,
     user_id VARCHAR(64) NOT NULL,
     symbol VARCHAR(64) NOT NULL,
+    symbol_type VARCHAR(32) NOT NULL DEFAULT 'stock' CHECK (symbol_type IN ('stock', 'etf', 'index', 'fund', 'us_stock', 'us_fund')),
+    currency VARCHAR(16) NOT NULL DEFAULT 'CNY',
     event_type VARCHAR(32) NOT NULL CHECK (
         event_type IN ('BUY', 'SELL', 'DIVIDEND_CASH', 'DIVIDEND_STOCK', 'SPLIT', 'FEE', 'CASH_IN', 'CASH_OUT')
     ),
-    quantity NUMERIC(20, 2) NOT NULL,
-    price NUMERIC(20, 2),
-    fee NUMERIC(20, 2) NOT NULL DEFAULT 0,
-    slippage NUMERIC(20, 2),
+    quantity NUMERIC(24, 6) NOT NULL,
+    price NUMERIC(24, 6),
+    fee NUMERIC(24, 6) NOT NULL DEFAULT 0,
+    slippage NUMERIC(24, 6),
     trade_time TIMESTAMPTZ NOT NULL,
+    trade_date VARCHAR(10) NOT NULL,
     settle_date TIMESTAMPTZ,
     note VARCHAR(500),
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    silo_id BIGINT,
+    CONSTRAINT fk_portfolio_trade_silo FOREIGN KEY (portfolio_id, silo_id)
+        REFERENCES alphafrog_portfolio_silo (portfolio_id, id)
+);
+
+-- 分仓级现金流：金额只存正值，方向用 direction 区分 CASH_IN / CASH_OUT。
+CREATE TABLE IF NOT EXISTS alphafrog_portfolio_cash_flow (
+    id BIGSERIAL PRIMARY KEY,
+    portfolio_id BIGINT NOT NULL REFERENCES alphafrog_portfolio(id) ON DELETE CASCADE,
+    user_id VARCHAR(64) NOT NULL,
+    silo_id BIGINT NOT NULL,
+    direction VARCHAR(16) NOT NULL CHECK (direction IN ('CASH_IN', 'CASH_OUT')),
+    amount NUMERIC(24, 6) NOT NULL CHECK (amount > 0),
+    currency VARCHAR(16) NOT NULL DEFAULT 'CNY',
+    business_date VARCHAR(10) NOT NULL,
+    trade_id BIGINT REFERENCES alphafrog_portfolio_trade(id) ON DELETE SET NULL,
+    source VARCHAR(32) NOT NULL CHECK (source IN ('DEPOSIT', 'TRADE', 'DISCIPLINE_RULE')),
+    note VARCHAR(500),
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_portfolio_cash_flow_silo FOREIGN KEY (portfolio_id, silo_id)
+        REFERENCES alphafrog_portfolio_silo (portfolio_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS alphafrog_strategy_definition (
@@ -448,10 +491,15 @@ CREATE INDEX IF NOT EXISTS idx_user_invite_code_expires ON alphafrog_user_invite
 
 CREATE INDEX IF NOT EXISTS idx_portfolio_holding_portfolio ON alphafrog_portfolio_holding(portfolio_id);
 CREATE INDEX IF NOT EXISTS idx_portfolio_holding_symbol ON alphafrog_portfolio_holding(symbol);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_portfolio_holding_symbol_silo ON alphafrog_portfolio_holding(portfolio_id, silo_id, symbol, symbol_type, currency);
 CREATE INDEX IF NOT EXISTS idx_portfolio_trade_portfolio ON alphafrog_portfolio_trade(portfolio_id);
 CREATE INDEX IF NOT EXISTS idx_portfolio_trade_symbol ON alphafrog_portfolio_trade(symbol);
 CREATE INDEX IF NOT EXISTS idx_portfolio_trade_time ON alphafrog_portfolio_trade(trade_time);
 CREATE INDEX IF NOT EXISTS idx_portfolio_trade_event ON alphafrog_portfolio_trade(event_type);
+CREATE INDEX IF NOT EXISTS idx_portfolio_trade_replay ON alphafrog_portfolio_trade(portfolio_id, trade_date ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_portfolio_trade_replay_silo ON alphafrog_portfolio_trade(portfolio_id, silo_id, trade_date ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_portfolio_silo_user_portfolio ON alphafrog_portfolio_silo(user_id, portfolio_id);
+CREATE INDEX IF NOT EXISTS idx_portfolio_cash_flow_silo ON alphafrog_portfolio_cash_flow(portfolio_id, silo_id, business_date, id);
 CREATE INDEX IF NOT EXISTS idx_strategy_definition_portfolio ON alphafrog_strategy_definition(portfolio_id);
 CREATE INDEX IF NOT EXISTS idx_strategy_definition_user ON alphafrog_strategy_definition(user_id);
 CREATE INDEX IF NOT EXISTS idx_strategy_target_strategy ON alphafrog_strategy_target(strategy_id);
