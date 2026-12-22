@@ -47,6 +47,26 @@
         LIMIT 1
     </select>
 
+    <select id="findAnyByIdAndUser" resultMap="PortfolioResultMap">
+        SELECT id,
+               user_id,
+               name,
+               visibility,
+               tags::text AS tags_json,
+               portfolio_type,
+               base_currency,
+               benchmark_symbol,
+               status,
+               timezone,
+               ext::text AS ext_json,
+               created_at,
+               updated_at
+        FROM alphafrog_portfolio
+        WHERE id = #{id}
+          AND user_id = #{userId}
+        LIMIT 1
+    </select>
+
     <select id="list" resultMap="PortfolioResultMap">
         SELECT id,
                user_id,

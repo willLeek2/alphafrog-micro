@@ -21,6 +21,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.domain.*;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.*;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.StrategyService;
 
 import java.math.BigDecimal;
@@ -46,6 +47,7 @@ public class StrategyServiceImpl implements StrategyService {
     private final StrategyBacktestPublisher backtestPublisher;
     private final DefaultBacktestCostSettings costSettings;
     private final TransactionTemplate publishFailureTransaction;
+    private final PortfolioSiloService siloService;
 
     @Autowired
     public StrategyServiceImpl(StrategyDefinitionMapper strategyDefinitionMapper,
@@ -55,9 +57,10 @@ public class StrategyServiceImpl implements StrategyService {
                                PortfolioMapper portfolioMapper,
                                StrategyBacktestPublisher backtestPublisher,
                                DefaultBacktestCostSettings costSettings,
+                               PortfolioSiloService siloService,
                                PlatformTransactionManager transactionManager) {
         this(strategyDefinitionMapper, strategyTargetMapper, strategyBacktestRunMapper, strategyNavMapper,
-                portfolioMapper, backtestPublisher, costSettings, requiresNew(transactionManager));
+                portfolioMapper, backtestPublisher, costSettings, requiresNew(transactionManager), siloService);
     }
 
     StrategyServiceImpl(StrategyDefinitionMapper strategyDefinitionMapper,
@@ -67,7 +70,8 @@ public class StrategyServiceImpl implements StrategyService {
                         PortfolioMapper portfolioMapper,
                         StrategyBacktestPublisher backtestPublisher,
                         DefaultBacktestCostSettings costSettings,
-                        TransactionTemplate publishFailureTransaction) {
+                        TransactionTemplate publishFailureTransaction,
+                        PortfolioSiloService siloService) {
         this.strategyDefinitionMapper = strategyDefinitionMapper;
         this.strategyTargetMapper = strategyTargetMapper;
         this.strategyBacktestRunMapper = strategyBacktestRunMapper;
@@ -76,6 +80,7 @@ public class StrategyServiceImpl implements StrategyService {
         this.backtestPublisher = backtestPublisher;
         this.costSettings = costSettings;
         this.publishFailureTransaction = publishFailureTransaction;
+        this.siloService = siloService;
     }
 
     @Override
@@ -97,6 +102,8 @@ public class StrategyServiceImpl implements StrategyService {
         portfolio.setTimezone(PortfolioConstants.DEFAULT_TIMEZONE);
         portfolio.setExtJson("{}");
         portfolioMapper.insert(portfolio);
+        // 策略类型的组合同样在同一事务里建两个分仓，旧策略组合由迁移补建。
+        siloService.createSilos(portfolio.getId(), userId);
 
         StrategyDefinitionPo po = new StrategyDefinitionPo();
         po.setPortfolioId(portfolio.getId());

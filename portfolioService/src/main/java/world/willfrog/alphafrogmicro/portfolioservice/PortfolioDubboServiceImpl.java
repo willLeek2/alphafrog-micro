@@ -8,9 +8,12 @@ import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.market.MarketQuotePort;
+import world.willfrog.alphafrogmicro.portfolioservice.service.CashFlowService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioMetricsService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
+import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 
@@ -33,19 +36,28 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     private final ValuationService valuationService;
     private final PortfolioMetricsService portfolioMetricsService;
     private final MarketQuotePort marketQuotePort;
+    private final PortfolioSiloService siloService;
+    private final CashFlowService cashFlowService;
+    private final TradeBatchImportService tradeBatchImportService;
 
     public PortfolioDubboServiceImpl(PortfolioService portfolioService,
                                      HoldingService holdingService,
                                      TradeService tradeService,
                                      ValuationService valuationService,
                                      PortfolioMetricsService portfolioMetricsService,
-                                     MarketQuotePort marketQuotePort) {
+                                     MarketQuotePort marketQuotePort,
+                                     PortfolioSiloService siloService,
+                                     CashFlowService cashFlowService,
+                                     TradeBatchImportService tradeBatchImportService) {
         this.portfolioService = portfolioService;
         this.holdingService = holdingService;
         this.tradeService = tradeService;
         this.valuationService = valuationService;
         this.portfolioMetricsService = portfolioMetricsService;
         this.marketQuotePort = marketQuotePort;
+        this.siloService = siloService;
+        this.cashFlowService = cashFlowService;
+        this.tradeBatchImportService = tradeBatchImportService;
     }
 
     @Override
@@ -124,13 +136,15 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
 
     @Override
     public HoldingsListResponse holdingsList(HoldingsListRequest request) {
-        return call(() -> toHoldingsProto(holdingService.listHoldings(request.getPortfolioId(), request.getUserId())));
+        return call(() -> toHoldingsProto(
+                holdingService.listHoldings(request.getPortfolioId(), request.getUserId(), request.getSilo())));
     }
 
     @Override
     public TradesCreateResponse tradesCreate(TradesCreateRequest request) {
         return call(() -> {
             TradeCreateRequest dto = new TradeCreateRequest();
+            dto.setSilo(request.getSilo());
             dto.setItems(request.getItemsList().stream().map(this::toTradeItem).collect(Collectors.toList()));
             TradesCreateResponse.Builder builder = TradesCreateResponse.newBuilder();
             tradeService.createTrades(request.getPortfolioId(), request.getUserId(), dto)
@@ -149,6 +163,7 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                     request.getTo(),
                     request.getEventType(),
                     request.getSymbol(),
+                    request.getSilo(),
                     request.getPage(),
                     request.getSize()
             );
@@ -233,13 +248,125 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     @Override
     public world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse valuation(ValuationRequest request) {
         return call(() -> toValuationProto(valuationService.valuate(
-                request.getPortfolioId(), request.getUserId(), request.getDate())));
+                request.getPortfolioId(), request.getUserId(), request.getDate(), request.getSilo())));
     }
 
     @Override
     public world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse metrics(MetricsRequest request) {
         return call(() -> toMetricsProto(portfolioMetricsService.metrics(
-                request.getPortfolioId(), request.getUserId(), request.getFrom(), request.getTo())));
+                request.getPortfolioId(), request.getUserId(), request.getFrom(), request.getTo(), request.getSilo())));
+    }
+
+    @Override
+    public ListPortfolioSilosResponse listPortfolioSilos(ListPortfolioSilosRequest request) {
+        return call(() -> {
+            ListPortfolioSilosResponse.Builder builder = ListPortfolioSilosResponse.newBuilder();
+            siloService.snapshots(request.getPortfolioId(), request.getUserId(), request.getDate())
+                    .forEach(snapshot -> builder.addItems(toSiloProto(snapshot)));
+            return builder.build();
+        });
+    }
+
+    @Override
+    public CashFlowMessage createCashFlow(CreateCashFlowRequest request) {
+        return call(() -> {
+            CashFlowCreateRequest dto = new CashFlowCreateRequest();
+            dto.setSilo(request.getSilo());
+            dto.setAmount(toDecimal(request.getAmount()));
+            dto.setCurrency(request.getCurrency());
+            dto.setBusinessDate(request.getBusinessDate());
+            dto.setNote(request.getNote());
+            CashFlowResponse created = cashFlowService.createDeposit(request.getPortfolioId(), request.getUserId(), dto);
+            return CashFlowMessage.newBuilder()
+                    .setId(nvl(created.getId()))
+                    .setPortfolioId(nvl(created.getPortfolioId()))
+                    .setSilo(nvl(created.getSilo()))
+                    .setDirection(nvl(created.getDirection()))
+                    .setAmount(toStr(created.getAmount()))
+                    .setCurrency(nvl(created.getCurrency()))
+                    .setBusinessDate(nvl(created.getBusinessDate()))
+                    .setTradeId(nvl(created.getTradeId()))
+                    .setSource(nvl(created.getSource()))
+                    .setNote(nvl(created.getNote()))
+                    .setCreatedAt(created.getCreatedAt() != null ? created.getCreatedAt().toString() : "")
+                    .build();
+        });
+    }
+
+    @Override
+    public TradesBatchCreateResponse tradesBatchCreate(TradesBatchCreateRequest request) {
+        return call(() -> {
+            TradeBatchCreateRequest dto = new TradeBatchCreateRequest();
+            dto.setSilo(request.getSilo());
+            dto.setItems(request.getItemsList().stream().map(this::toTradeItem).collect(Collectors.toList()));
+            TradeBatchCreateResponse result = tradeBatchImportService.importBatch(
+                    request.getPortfolioId(), request.getUserId(), dto);
+            TradesBatchCreateResponse.Builder builder = TradesBatchCreateResponse.newBuilder()
+                    .setBatchId(nvl(result.getBatchId()))
+                    .setCashBalance(toStr(result.getCashBalance()))
+                    .setNetValue(toStr(result.getNetValue()));
+            if (result.getItems() != null) {
+                result.getItems().forEach(item -> builder.addItems(TradeBatchItemMessage.newBuilder()
+                        .setRow(item.getRow() == null ? 0 : item.getRow())
+                        .setTrade(toTradeMessage(item.getTrade()))
+                        .setCashAfter(toStr(item.getCashAfter()))
+                        .setQuantityAfter(toStr(item.getQuantityAfter()))
+                        .build()));
+            }
+            if (result.getPositions() != null) {
+                result.getPositions().forEach(position -> builder.addPositions(toValuationPosition(position)));
+            }
+            return builder.build();
+        });
+    }
+
+    private SiloMessage toSiloProto(SiloSnapshot snapshot) {
+        SiloMessage.Builder builder = SiloMessage.newBuilder()
+                .setPortfolioId(nvl(snapshot.getPortfolioId()))
+                .setSilo(nvl(snapshot.getSilo()))
+                .setCurrency(nvl(snapshot.getCurrency()))
+                .setCashBalance(toStr(snapshot.getCashBalance()))
+                .setMarketValue(toStr(snapshot.getMarketValue()))
+                .setNetValue(toStr(snapshot.getNetValue()))
+                .setValuationDate(nvl(snapshot.getValuationDate()))
+                .setMultiCurrencyMixed(Boolean.TRUE.equals(snapshot.getMultiCurrencyMixed()));
+        if (snapshot.getCurrencyTotals() != null) {
+            snapshot.getCurrencyTotals().forEach(total -> builder.addCurrencyTotals(toCurrencyTotal(total)));
+        }
+        if (snapshot.getPositions() != null) {
+            snapshot.getPositions().forEach(position -> builder.addPositions(toValuationPosition(position)));
+        }
+        return builder.build();
+    }
+
+    private CurrencyValuationTotal toCurrencyTotal(world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse.CurrencyTotal total) {
+        return CurrencyValuationTotal.newBuilder()
+                .setCurrency(nvl(total.getCurrency()))
+                .setTotalMarketValue(toStr(total.getTotalMarketValue()))
+                .setTotalCost(toStr(total.getTotalCost()))
+                .setUnrealizedPnl(toStr(total.getUnrealizedPnl()))
+                .setUnrealizedPnlPct(toStr(total.getUnrealizedPnlPct()))
+                .setCashBalance(toStr(total.getCashBalance()))
+                .setNetValue(toStr(total.getNetValue()))
+                .build();
+    }
+
+    private ValuationPositionMessage toValuationPosition(world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse.ValuationPosition position) {
+        return ValuationPositionMessage.newBuilder()
+                .setSilo(nvl(position.getSilo()))
+                .setSymbol(nvl(position.getSymbol()))
+                .setSymbolName(nvl(position.getSymbolName()))
+                .setSymbolType(nvl(position.getSymbolType()))
+                .setCurrency(nvl(position.getCurrency()))
+                .setQuantity(toStr(position.getQuantity()))
+                .setAvgCost(toStr(position.getAvgCost()))
+                .setLastPrice(toStr(position.getLastPrice()))
+                .setPriceDate(nvl(position.getPriceDate()))
+                .setPriceStatus(nvl(position.getPriceStatus()))
+                .setMarketValue(toStr(position.getMarketValue()))
+                .setUnrealizedPnl(toStr(position.getUnrealizedPnl()))
+                .setUnrealizedPnlPct(toStr(position.getUnrealizedPnlPct()))
+                .build();
     }
 
     private PortfolioMessage toProto(PortfolioResponse resp) {
@@ -265,6 +392,7 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
         HoldingsListResponse.Builder b = HoldingsListResponse.newBuilder();
         list.forEach(h -> b.addItems(
                 HoldingMessage.newBuilder()
+                        .setSilo(nvl(h.getSilo()))
                         .setId(nvl(h.getId()))
                         .setPortfolioId(nvl(h.getPortfolioId()))
                         .setSymbol(nvl(h.getSymbol()))
@@ -305,11 +433,13 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
         item.setSettleDate(parseTime(msg.getSettleDate()));
         item.setNote(msg.getNote());
         item.setPayloadJson(msg.getPayloadJson());
+        item.setSilo(msg.getSilo());
         return item;
     }
 
     private TradeMessage toTradeMessage(TradeResponse resp) {
         return TradeMessage.newBuilder()
+                .setSilo(nvl(resp.getSilo()))
                 .setId(nvl(resp.getId()))
                 .setPortfolioId(nvl(resp.getPortfolioId()))
                 .setSymbol(nvl(resp.getSymbol()))
@@ -374,6 +504,9 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                         .setPositionRatio(nvl(dto.getPositionRatio()))
                         .setDaysSinceLastRebalance(nvl(dto.getDaysSinceLastRebalance()))
                         .setNote(nvl(dto.getNote()))
+                        .setBeginNetValue(nvl(dto.getBeginNetValue()))
+                        .setEndNetValue(nvl(dto.getEndNetValue()))
+                        .setProfit(nvl(dto.getProfit()))
                         .setFrom(nvl(dto.getFromDate()))
                         .setTo(nvl(dto.getToDate()));
         if (dto.getFieldReasons() != null) {
@@ -392,33 +525,15 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                         .setCurrency(nvl(dto.getCurrency()))
                         .setTotalValue(mixed ? "" : toStr(dto.getTotalValue()))
                         .setPnlAbs(mixed ? "" : toStr(dto.getPnlAbs()))
-                        .setPnlPct(mixed ? "" : toStr(dto.getPnlPct()));
+                        .setPnlPct(mixed ? "" : toStr(dto.getPnlPct()))
+                        .setSilo(nvl(dto.getSilo()))
+                        .setCashBalance(mixed ? "" : toStr(dto.getCashBalance()))
+                        .setNetValue(mixed ? "" : toStr(dto.getNetValue()));
         if (dto.getCurrencyTotals() != null) {
-            dto.getCurrencyTotals().forEach(total -> builder.addCurrencyTotals(
-                    CurrencyValuationTotal.newBuilder()
-                            .setCurrency(nvl(total.getCurrency()))
-                            .setTotalMarketValue(toStr(total.getTotalMarketValue()))
-                            .setTotalCost(toStr(total.getTotalCost()))
-                            .setUnrealizedPnl(toStr(total.getUnrealizedPnl()))
-                            .setUnrealizedPnlPct(toStr(total.getUnrealizedPnlPct()))
-                            .build()));
+            dto.getCurrencyTotals().forEach(total -> builder.addCurrencyTotals(toCurrencyTotal(total)));
         }
         if (dto.getPositions() != null) {
-            dto.getPositions().forEach(position -> builder.addPositions(
-                    ValuationPositionMessage.newBuilder()
-                            .setSymbol(nvl(position.getSymbol()))
-                            .setSymbolName(nvl(position.getSymbolName()))
-                            .setSymbolType(nvl(position.getSymbolType()))
-                            .setCurrency(nvl(position.getCurrency()))
-                            .setQuantity(toStr(position.getQuantity()))
-                            .setAvgCost(toStr(position.getAvgCost()))
-                            .setLastPrice(toStr(position.getLastPrice()))
-                            .setPriceDate(nvl(position.getPriceDate()))
-                            .setPriceStatus(nvl(position.getPriceStatus()))
-                            .setMarketValue(toStr(position.getMarketValue()))
-                            .setUnrealizedPnl(toStr(position.getUnrealizedPnl()))
-                            .setUnrealizedPnlPct(toStr(position.getUnrealizedPnlPct()))
-                            .build()));
+            dto.getPositions().forEach(position -> builder.addPositions(toValuationPosition(position)));
         }
         return builder.build();
     }

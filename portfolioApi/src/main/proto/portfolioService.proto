@@ -83,6 +83,7 @@ message HoldingMessage {
   string avg_cost = 8; // decimal as string
   string updated_at = 9;
   string currency = 10;
+  string silo = 11; // 所属分仓：MANUAL / DISCIPLINE
 }
 
 message HoldingsBulkUpsertRequest {
@@ -94,6 +95,7 @@ message HoldingsBulkUpsertRequest {
 message HoldingsListRequest {
   string user_id = 1;
   int64 portfolio_id = 2;
+  string silo = 3; // 可选，按分仓过滤
 }
 
 message HoldingsListResponse {
@@ -116,12 +118,14 @@ message TradeMessage {
   string symbol_type = 13;
   string currency = 14;
   string trade_date = 15;
+  string silo = 16; // 所属分仓：MANUAL / DISCIPLINE
 }
 
 message TradesCreateRequest {
   string user_id = 1;
   int64 portfolio_id = 2;
   repeated TradeMessage items = 3;
+  string silo = 4; // 可选，省略按手动分仓；手工买卖只接受手动分仓
 }
 
 message TradesListRequest {
@@ -133,6 +137,7 @@ message TradesListRequest {
   int32 page = 6;
   int32 size = 7;
   string symbol = 8;
+  string silo = 9; // 可选，按分仓过滤
 }
 
 message TradesListResponse {
@@ -155,6 +160,7 @@ message ValuationPositionMessage {
   string unrealized_pnl = 10;
   string unrealized_pnl_pct = 11;
   string symbol_name = 12;
+  string silo = 13; // 持仓所属分仓
 }
 
 message CurrencyValuationTotal {
@@ -163,10 +169,12 @@ message CurrencyValuationTotal {
   string total_cost = 3;
   string unrealized_pnl = 4;
   string unrealized_pnl_pct = 5;
+  string cash_balance = 6; // 该币种现金余额
+  string net_value = 7;    // 该币种净值 = 持仓市值 + 现金
 }
 
 message ValuationResponse {
-  string total_value = 1;
+  string total_value = 1; // 持仓市值，含义不变
   string pnl_abs = 2;
   string pnl_pct = 3;
   repeated ValuationPositionMessage positions = 4;
@@ -174,12 +182,16 @@ message ValuationResponse {
   bool multi_currency_mixed = 6;
   string currency = 7;
   repeated CurrencyValuationTotal currency_totals = 8;
+  string silo = 9;          // 按单个分仓查询时的分仓取值，合计时为空
+  string cash_balance = 10; // 多币种或合计时为空字符串
+  string net_value = 11;
 }
 
 message ValuationRequest {
   string user_id = 1;
   int64 portfolio_id = 2;
   string date = 4;
+  string silo = 5; // 可选，按分仓估值；省略为两个分仓分别估值后相加
 }
 
 message MetricsRequest {
@@ -187,6 +199,7 @@ message MetricsRequest {
   int64 portfolio_id = 2;
   string from = 3;
   string to = 4;
+  string silo = 5; // 可选；省略按两个分仓合计
 }
 
 message MetricsResponse {
@@ -200,6 +213,78 @@ message MetricsResponse {
   string position_ratio = 8;
   string days_since_last_rebalance = 9;
   map<string, string> field_reasons = 10;
+  string begin_net_value = 11; // 期初净值
+  string end_net_value = 12;   // 期末净值
+  string profit = 13;          // 收益额 = 期末 − 期初
+}
+
+message ListPortfolioSilosRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  string date = 3; // 可选估值日期，省略为当天
+}
+
+message SiloMessage {
+  int64 portfolio_id = 1;
+  string silo = 2;
+  string currency = 3;
+  string cash_balance = 4;
+  string market_value = 5;
+  string net_value = 6;
+  string valuation_date = 7;
+  bool multi_currency_mixed = 8;
+  repeated CurrencyValuationTotal currency_totals = 9;
+  repeated ValuationPositionMessage positions = 10;
+}
+
+message ListPortfolioSilosResponse {
+  repeated SiloMessage items = 1;
+}
+
+message CreateCashFlowRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  string silo = 3;        // 必填：MANUAL / DISCIPLINE
+  string amount = 4;      // decimal as string，必须大于 0
+  string currency = 5;    // 可选，缺省用组合基准币种
+  string business_date = 6; // yyyy-MM-dd
+  string note = 7;
+}
+
+message CashFlowMessage {
+  int64 id = 1;
+  int64 portfolio_id = 2;
+  string silo = 3;
+  string direction = 4;
+  string amount = 5;
+  string currency = 6;
+  string business_date = 7;
+  int64 trade_id = 8;
+  string source = 9;
+  string note = 10;
+  string created_at = 11;
+}
+
+message TradesBatchCreateRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  string silo = 3; // 可选，只能是手动分仓
+  repeated TradeMessage items = 4;
+}
+
+message TradeBatchItemMessage {
+  int32 row = 1;             // 请求里的行号，从 1 开始
+  TradeMessage trade = 2;    // 保存后的流水
+  string cash_after = 3;     // 记账后该币种的现金余额
+  string quantity_after = 4; // 记账后该标的在手动分仓的持仓数量
+}
+
+message TradesBatchCreateResponse {
+  string batch_id = 1;
+  repeated TradeBatchItemMessage items = 2;
+  string cash_balance = 3; // 多币种时为空字符串
+  string net_value = 4;
+  repeated ValuationPositionMessage positions = 5;
 }
 
 message StrategyMessage {
@@ -449,6 +534,9 @@ service PortfolioDubboService {
   rpc GetAssetDayQuote(AssetDayQuoteRequest) returns (AssetDayQuoteResponse);
   rpc Valuation(ValuationRequest) returns (ValuationResponse);
   rpc Metrics(MetricsRequest) returns (MetricsResponse);
+  rpc ListPortfolioSilos(ListPortfolioSilosRequest) returns (ListPortfolioSilosResponse);
+  rpc CreateCashFlow(CreateCashFlowRequest) returns (CashFlowMessage);
+  rpc TradesBatchCreate(TradesBatchCreateRequest) returns (TradesBatchCreateResponse);
 }
 
 service StrategyDubboService {

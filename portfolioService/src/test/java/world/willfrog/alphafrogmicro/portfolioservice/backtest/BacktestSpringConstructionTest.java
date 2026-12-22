@@ -12,6 +12,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyBacktestRun
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyDefinitionMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyNavMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyTargetMapper;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.impl.StrategyServiceImpl;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -30,6 +31,7 @@ class BacktestSpringConstructionTest {
             context.registerBean(StrategyDefinitionMapper.class, () -> mock(StrategyDefinitionMapper.class));
             context.registerBean(StrategyTargetMapper.class, () -> mock(StrategyTargetMapper.class));
             context.registerBean(PortfolioMapper.class, () -> mock(PortfolioMapper.class));
+            context.registerBean(PortfolioSiloService.class, () -> mock(PortfolioSiloService.class));
             context.registerBean(StrategyBacktestPublisher.class, () -> mock(StrategyBacktestPublisher.class));
             context.registerBean(DefaultBacktestCostSettings.class, DefaultBacktestCostSettings::new);
             context.registerBean(PlatformTransactionManager.class, BacktestSpringConstructionTest::noopTransactionManager);

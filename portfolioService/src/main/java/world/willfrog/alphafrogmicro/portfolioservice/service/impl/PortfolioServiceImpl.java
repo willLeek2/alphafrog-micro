@@ -14,6 +14,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.PortfolioUpdateRequest
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
 import world.willfrog.alphafrogmicro.portfolioservice.util.PortfolioConverter;
 
 import java.time.OffsetDateTime;
@@ -28,10 +29,13 @@ public class PortfolioServiceImpl implements PortfolioService {
 
     private final PortfolioMapper portfolioMapper;
     private final ObjectMapper objectMapper;
+    private final PortfolioSiloService siloService;
 
-    public PortfolioServiceImpl(PortfolioMapper portfolioMapper, ObjectMapper objectMapper) {
+    public PortfolioServiceImpl(PortfolioMapper portfolioMapper, ObjectMapper objectMapper,
+                                PortfolioSiloService siloService) {
         this.portfolioMapper = portfolioMapper;
         this.objectMapper = objectMapper;
+        this.siloService = siloService;
     }
 
     @Override
@@ -62,6 +66,8 @@ public class PortfolioServiceImpl implements PortfolioService {
         po.setExtJson("{}");
 
         portfolioMapper.insert(po);
+        // 同一事务里建手动分仓和纪律分仓，任何一条失败整个建组合回滚。
+        siloService.createSilos(po.getId(), userId);
         po.setCreatedAt(OffsetDateTime.now());
         po.setUpdatedAt(po.getCreatedAt());
         return PortfolioConverter.toResponse(po, objectMapper);

@@ -14,24 +14,26 @@
         <result property="positionSide" column="position_side"/>
         <result property="quantity" column="quantity"/>
         <result property="avgCost" column="avg_cost"/>
+        <result property="siloId" column="silo_id"/>
         <result property="createdAt" column="created_at"/>
         <result property="updatedAt" column="updated_at"/>
         <result property="extJson" column="ext_json"/>
     </resultMap>
 
-    <delete id="deleteByPortfolioId">
+    <delete id="deleteBySilo">
         DELETE FROM alphafrog_portfolio_holding
         WHERE portfolio_id = #{portfolioId}
           AND user_id = #{userId}
+          AND silo_id = #{siloId}
     </delete>
 
     <insert id="insertBatch" parameterType="java.util.List">
         INSERT INTO alphafrog_portfolio_holding
-        (portfolio_id, user_id, symbol, symbol_type, currency, exchange, position_side, quantity, avg_cost, ext)
+        (portfolio_id, user_id, silo_id, symbol, symbol_type, currency, exchange, position_side, quantity, avg_cost, ext)
         VALUES
         <foreach collection="list" item="item" separator=",">
-            (#{item.portfolioId}, #{item.userId}, #{item.symbol}, #{item.symbolType}, #{item.currency}, #{item.exchange},
-             #{item.positionSide}, #{item.quantity}, #{item.avgCost}, CAST(#{item.extJson} AS jsonb))
+            (#{item.portfolioId}, #{item.userId}, #{item.siloId}, #{item.symbol}, #{item.symbolType}, #{item.currency},
+             #{item.exchange}, #{item.positionSide}, #{item.quantity}, #{item.avgCost}, CAST(#{item.extJson} AS jsonb))
         </foreach>
     </insert>
 
@@ -46,12 +48,16 @@
                position_side,
                quantity,
                avg_cost,
+               silo_id,
                created_at,
                updated_at,
                ext::text AS ext_json
         FROM alphafrog_portfolio_holding
         WHERE portfolio_id = #{portfolioId}
           AND user_id = #{userId}
+        <if test="siloId != null">
+            AND silo_id = #{siloId}
+        </if>
         ORDER BY updated_at DESC, id DESC
     </select>
 </mapper>
