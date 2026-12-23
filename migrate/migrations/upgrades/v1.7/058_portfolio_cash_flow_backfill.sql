@@ -25,11 +25,13 @@
 --                     WHERE f.portfolio_id = t.portfolio_id AND f.trade_id = t.id)
 --   GROUP BY 1,2,3 ORDER BY 1,2,3;
 --
--- 幂等说明：第 1 步用 NOT EXISTS 判断；第 2 步先删掉本脚本以前补过的期初入金，再按当前成交曲线重算，
--- 重复执行安全。迁移管理器把整份文件包在一个事务里提交。
+-- 幂等说明：第 1 步用 NOT EXISTS 判断；第 2 步只统计本脚本补出来的成交流水（payload 带标记），
+-- 只给还没有期初入金的组合、分仓、币种补一条，已经补过的一律不动。重复执行安全，而且迁移之后
+-- 用户新产生的成交、修改过的历史成交都不会改变期初入金。迁移管理器把整份文件包在一个事务里提交。
 -- 补出来的行 payload 都带 "backfill":"v1.7-058"，回退脚本按这个标记删除。
 
--- 第 1 步：补成交的现金流水。
+-- 第 1 步：补成交的现金流水。按成交日期、成交编号的顺序插入，流水编号的先后就和成交先后一致，
+-- 与持仓重放（按成交日期、成交编号排序）保持同一顺序。
 INSERT INTO alphafrog_portfolio_cash_flow
     (portfolio_id, user_id, silo_id, direction, amount, currency, business_date, trade_id, source, note, payload)
 SELECT t.portfolio_id, t.user_id, t.silo_id,
@@ -43,36 +45,41 @@ WHERE t.event_type IN ('BUY', 'SELL')
   AND NOT EXISTS (
       SELECT 1 FROM alphafrog_portfolio_cash_flow f
       WHERE f.portfolio_id = t.portfolio_id AND f.trade_id = t.id
-  );
+  )
+ORDER BY t.trade_date, t.id;
 
--- 第 2 步：按组合、分仓、币种补期初入金（先清掉上次补的，再按成交曲线重算）。
-DELETE FROM alphafrog_portfolio_cash_flow
-WHERE source = 'DEPOSIT' AND payload @> '{"backfill":"v1.7-058"}'::jsonb;
-
+-- 第 2 步：按组合、分仓、币种补期初入金。只看本脚本补出来的成交流水，窗口按成交日期、成交编号排序。
 WITH curve AS (
-    SELECT f.portfolio_id, f.user_id, f.silo_id, f.currency, f.business_date, f.id,
+    SELECT f.portfolio_id, f.user_id, f.silo_id, f.currency, t.trade_date, t.id AS trade_key,
            CASE WHEN f.direction = 'CASH_OUT' THEN -f.amount ELSE f.amount END AS signed
     FROM alphafrog_portfolio_cash_flow f
+    JOIN alphafrog_portfolio_trade t ON t.id = f.trade_id
     WHERE f.source = 'TRADE'
       AND f.trade_id IS NOT NULL
+      AND f.payload @> '{"backfill":"v1.7-058"}'::jsonb
 ), running AS (
     SELECT c.*,
            SUM(c.signed) OVER (PARTITION BY c.portfolio_id, c.silo_id, c.currency
-                               ORDER BY c.business_date, c.id) AS balance
+                               ORDER BY c.trade_date, c.trade_key) AS balance
     FROM curve c
 ), deficit AS (
     SELECT portfolio_id, user_id, silo_id, currency,
            MIN(balance) AS lowest,
-           MIN(business_date) AS first_date
+           MIN(trade_date) AS first_date
     FROM running
     GROUP BY portfolio_id, user_id, silo_id, currency
 )
 INSERT INTO alphafrog_portfolio_cash_flow
     (portfolio_id, user_id, silo_id, direction, amount, currency, business_date, trade_id, source, note, payload)
-SELECT portfolio_id, user_id, silo_id,
-       'CASH_IN', -lowest, currency,
-       TO_CHAR(first_date::date - INTERVAL '1 day', 'YYYY-MM-DD'),
+SELECT d.portfolio_id, d.user_id, d.silo_id,
+       'CASH_IN', -d.lowest, d.currency,
+       TO_CHAR(d.first_date::date - INTERVAL '1 day', 'YYYY-MM-DD'),
        NULL, 'DEPOSIT', '迁移补记的期初现金：覆盖历史成交出现过的最大现金缺口',
        '{"backfill":"v1.7-058"}'::jsonb
-FROM deficit
-WHERE lowest < 0;
+FROM deficit d
+WHERE d.lowest < 0
+  AND NOT EXISTS (
+      SELECT 1 FROM alphafrog_portfolio_cash_flow x
+      WHERE x.portfolio_id = d.portfolio_id AND x.silo_id = d.silo_id AND x.currency = d.currency
+        AND x.source = 'DEPOSIT' AND x.payload @> '{"backfill":"v1.7-058"}'::jsonb
+  );
