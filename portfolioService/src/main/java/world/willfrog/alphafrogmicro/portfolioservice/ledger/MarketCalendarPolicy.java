@@ -22,6 +22,14 @@ public final class MarketCalendarPolicy {
         return SHANGHAI;
     }
 
+    /** 现金流没有标的类别，按币种判断市场：美元按美东日期，其余（人民币、港币等）按北京时间。 */
+    public static ZoneId zoneOfCurrency(String currency) {
+        if (currency != null && "USD".equalsIgnoreCase(currency.trim())) {
+            return NEW_YORK;
+        }
+        return SHANGHAI;
+    }
+
     public static boolean isAfterMarketToday(String symbolType, LocalDate tradeDate, Clock clock) {
         LocalDate today = LocalDate.now(clock.withZone(zoneOf(symbolType)));
         return tradeDate.isAfter(today);

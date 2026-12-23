@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.portfolioservice.service.impl;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -17,6 +18,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.CashFlowCreateRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.CashFlowResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.ledger.CashTimeline;
+import world.willfrog.alphafrogmicro.portfolioservice.ledger.MarketCalendarPolicy;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioCashFlowMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioSiloMapper;
@@ -125,13 +127,44 @@ class CashFlowServiceImplTest {
     void depositDateCannotBeInTheFuture() {
         Mockito.lenient().when(portfolioMapper.lockActive(1L, "u")).thenReturn(1L);
         Mockito.lenient().when(siloMapper.findByPortfolioAndSilo(1L, "MANUAL")).thenReturn(silo(10L, "MANUAL"));
-        String tomorrow = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).plusDays(1).toString();
+        String tomorrow = LocalDate.now(MarketCalendarPolicy.SHANGHAI).plusDays(1).toString();
 
         BizException error = assertThrows(BizException.class,
                 () -> service.createDeposit(1L, "u", request("MANUAL", "10", tomorrow)));
 
         assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
         assertEquals("新增资金日期不能晚于今天", error.getMessage());
+    }
+
+    @Test
+    void usdDepositJudgesTodayByNewYorkTime() {
+        Mockito.lenient().when(portfolioMapper.lockActive(1L, "u")).thenReturn(1L);
+        Mockito.lenient().when(siloMapper.findByPortfolioAndSilo(1L, "MANUAL")).thenReturn(silo(10L, "MANUAL"));
+        LocalDate newYorkTomorrow = LocalDate.now(MarketCalendarPolicy.NEW_YORK).plusDays(1);
+
+        BizException error = assertThrows(BizException.class,
+                () -> service.createDeposit(1L, "u", usdRequest("10", newYorkTomorrow.toString())));
+
+        assertEquals("新增资金日期不能晚于今天", error.getMessage());
+        verify(cashFlowMapper, never()).insert(any());
+
+        // 美东的今天可以入金。
+        service.createDeposit(1L, "u", usdRequest("10", LocalDate.now(MarketCalendarPolicy.NEW_YORK).toString()));
+        verify(cashFlowMapper).insert(any());
+    }
+
+    @Test
+    void usdDepositRejectsBeijingsTodayWhenNewYorkIsStillYesterday() {
+        // 北京时间 0 点到 13 点之间，美东还是前一天：这段时间里「北京的今天」对美元入金来说已经是明天。
+        // 其他时段两个时区是同一天，这个区分不成立，按假设跳过。
+        LocalDate beijingToday = LocalDate.now(MarketCalendarPolicy.SHANGHAI);
+        LocalDate newYorkToday = LocalDate.now(MarketCalendarPolicy.NEW_YORK);
+        Assumptions.assumeTrue(beijingToday.isAfter(newYorkToday));
+        Mockito.lenient().when(portfolioMapper.lockActive(1L, "u")).thenReturn(1L);
+        Mockito.lenient().when(siloMapper.findByPortfolioAndSilo(1L, "MANUAL")).thenReturn(silo(10L, "MANUAL"));
+
+        assertEquals("新增资金日期不能晚于今天",
+                message(usdRequest("10", beijingToday.toString())));
     }
 
     @Test
@@ -239,6 +272,12 @@ class CashFlowServiceImplTest {
         request.setSilo(silo);
         request.setAmount(amount == null ? null : new BigDecimal(amount));
         request.setBusinessDate(date);
+        return request;
+    }
+
+    private static CashFlowCreateRequest usdRequest(String amount, String date) {
+        CashFlowCreateRequest request = request("MANUAL", amount, date);
+        request.setCurrency("USD");
         return request;
     }
 

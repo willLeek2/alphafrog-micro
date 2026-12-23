@@ -47,8 +47,8 @@ public interface PortfolioSiloService {
     /** 单个分仓的快照（可选日期）。 */
     SiloSnapshot snapshot(Long portfolioId, String userId, String silo, String dateText);
 
-    /** 给组合 02 的进程内读取入口：某分仓截至今天的快照。 */
-    SiloSnapshot getSilo(long portfolioId, long userId, String silo);
+    /** 给组合 02 的进程内读取入口：某分仓截至今天的快照。用户编号与其余接口一样是字符串。 */
+    SiloSnapshot getSilo(Long portfolioId, String userId, String silo);
 
     /** 取含主键的分仓记录，不存在抛 404；给组合 02 的进程内入口。 */
     PortfolioSiloPo requireSilo(long portfolioId, String silo);

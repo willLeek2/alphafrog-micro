@@ -137,7 +137,7 @@ class PortfolioSiloServiceImplTest {
         SiloSnapshot snapshot = snapshot("DISCIPLINE");
         when(valuationService.snapshotOf(portfolio, "7", discipline, today)).thenReturn(snapshot);
 
-        assertSame(snapshot, service.getSilo(1L, 7L, "DISCIPLINE"));
+        assertSame(snapshot, service.getSilo(1L, "7", "DISCIPLINE"));
         assertSame(discipline, service.requireSilo(1L, "DISCIPLINE"));
         assertEquals(ResponseCode.PARAM_ERROR,
                 assertThrows(BizException.class, () -> service.requireSilo(1L, "OTHER")).getCode());

@@ -110,11 +110,10 @@ public class PortfolioSiloServiceImpl implements PortfolioSiloService {
     }
 
     @Override
-    public SiloSnapshot getSilo(long portfolioId, long userId, String silo) {
-        PortfolioPo portfolio = requireActivePortfolio(portfolioId, Long.toString(userId));
+    public SiloSnapshot getSilo(Long portfolioId, String userId, String silo) {
+        PortfolioPo portfolio = requireActivePortfolio(portfolioId, userId);
         PortfolioSiloPo siloPo = requireSilo(portfolioId, silo);
-        return valuationService.snapshotOf(portfolio, Long.toString(userId), siloPo,
-                valuationService.resolveDate(null));
+        return valuationService.snapshotOf(portfolio, userId, siloPo, valuationService.resolveDate(null));
     }
 
     @Override

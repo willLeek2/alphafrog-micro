@@ -70,13 +70,14 @@ public class CashFlowServiceImpl implements CashFlowService {
         if (siloPo == null) {
             throw new BizException(ResponseCode.DATA_NOT_FOUND, PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND);
         }
-        if (businessDate.isAfter(LocalDate.now(MarketCalendarPolicy.SHANGHAI))) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "新增资金日期不能晚于今天");
-        }
         PortfolioPo portfolio = portfolioMapper.findByIdAndUser(portfolioId, userId);
         String currency = StringUtils.defaultIfBlank(request.getCurrency(),
                 StringUtils.defaultIfBlank(portfolio == null ? null : portfolio.getBaseCurrency(),
                         PortfolioConstants.DEFAULT_BASE_CURRENCY)).trim().toUpperCase();
+        // 「今天」按入金币种所在的市场时区判断：美元按美东日期，其余按北京时间。
+        if (businessDate.isAfter(LocalDate.now(MarketCalendarPolicy.zoneOfCurrency(currency)))) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "新增资金日期不能晚于今天");
+        }
 
         PortfolioCashFlowPo po = new PortfolioCashFlowPo();
         po.setPortfolioId(portfolioId);
