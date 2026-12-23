@@ -4,6 +4,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -130,6 +131,19 @@ class TradeServiceImplTest {
         verify(tradeMapper, never()).deleteById(anyLong(), anyString(), anyLong());
         verify(holdingMapper, never()).deleteBySilo(anyLong(), anyString(), anyLong());
         verify(cashFlowMapper, never()).deleteByTradeId(anyLong(), anyLong());
+    }
+
+    @Test
+    void deletesTheCashFlowBeforeTheTradeSoTheForeignKeyCannotOrphanIt() {
+        when(tradeMapper.findById(1L, "7", 1L)).thenReturn(stored(1L, "2024-01-03", "BUY", "10"));
+        when(tradeMapper.listAll(1L, "7", MANUAL_ID)).thenReturn(List.of(stored(1L, "2024-01-03", "BUY", "10")));
+
+        service.deleteTrade(1L, "7", 1L);
+
+        // 现金流表的 trade_id 外键是 ON DELETE SET NULL：成交先删，流水上的 trade_id 就被置空，再按 trade_id 删不到它，余额会留着已删成交的金额。
+        InOrder order = Mockito.inOrder(cashFlowMapper, tradeMapper);
+        order.verify(cashFlowMapper).deleteByTradeId(1L, 1L);
+        order.verify(tradeMapper).deleteById(1L, "7", 1L);
     }
 
     @Test

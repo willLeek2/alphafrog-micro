@@ -152,8 +152,10 @@ public class TradeServiceImpl implements TradeService {
         cashFlowService.ensureCashNeverNegative(
                 cashFlowService.timeline(portfolioId, userId, silo.getId(), tradeId), List.of());
         holdingRewriter.rewrite(portfolioId, userId, silo, positions);
-        tradeMapper.deleteById(portfolioId, userId, tradeId);
+        // 必须先删现金流再删成交：现金流表的 trade_id 外键是 ON DELETE SET NULL，
+        // 成交先删会把流水上的 trade_id 置空，再按 trade_id 删就找不到这条流水，现金余额会一直留着已删成交的金额。
         cashFlowService.deleteTradeCashFlow(portfolioId, tradeId);
+        tradeMapper.deleteById(portfolioId, userId, tradeId);
     }
 
     @Override
