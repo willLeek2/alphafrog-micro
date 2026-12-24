@@ -28,8 +28,15 @@ public interface IndexQueryService {
     /**
      * 指数检索：MeiliSearch 优先，引擎调用异常时回退数据库按关键词模糊查询。
      * 引擎正常返回零条时也以引擎结果为准，不再查库（与旧 searchDomesticIndex 语义一致）。
+     * 默认只返回有行情数据的指数。
      */
     List<IndexInfo> searchIndices(String keyword, int limit);
+
+    /**
+     * 指数检索。{@code includeNoQuoteIndices} 为 false 时只返回有行情数据的指数；
+     * 为 true 时把没有行情的指数也包含进来。全文检索与数据库回退使用同一筛选条件。
+     */
+    List<IndexInfo> searchIndices(String keyword, int limit, boolean includeNoQuoteIndices);
 
     /** 按代码与日期范围查询指数日线；数据库里可空行情列在实体里保持 null */
     List<IndexDaily> getIndexDailyByTsCodeAndDateRange(String tsCode, long startDate, long endDate);

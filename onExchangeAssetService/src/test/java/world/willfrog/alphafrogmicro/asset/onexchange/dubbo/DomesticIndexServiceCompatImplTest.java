@@ -83,7 +83,7 @@ public class DomesticIndexServiceCompatImplTest {
         indexInfo.setFullName(null);
         indexInfo.setMarket("SI");
         indexInfo.setHasDaily(1);
-        when(indexQueryService.searchIndices("沪深300", 200)).thenReturn(List.of(indexInfo));
+        when(indexQueryService.searchIndices("沪深300", 200, false)).thenReturn(List.of(indexInfo));
 
         DomesticIndexSearchResponse response = service.searchDomesticIndex(
                 DomesticIndexSearchRequest.newBuilder().setQuery("沪深300").build());

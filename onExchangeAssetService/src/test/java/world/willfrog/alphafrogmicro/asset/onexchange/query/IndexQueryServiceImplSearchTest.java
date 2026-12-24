@@ -24,8 +24,10 @@ import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -93,13 +95,13 @@ public class IndexQueryServiceImplSearchTest {
         List<IndexInfo> result = service.searchIndices("不存在的指数", 200);
 
         assertEquals(0, result.size());
-        verify(indexInfoDao, never()).searchIndexInfoWithDaily(anyString(), anyInt(), anyInt());
+        verify(indexInfoDao, never()).searchIndexInfoWithDailyFilter(anyString(), anyInt(), anyInt(), anyBoolean());
     }
 
     @Test
     public void searchIndices_engineFailure_fallsBackToDbWithRowLimit() throws Exception {
         IndexInfoDao indexInfoDao = mock(IndexInfoDao.class);
-        when(indexInfoDao.searchIndexInfoWithDaily("不存在的指数", 200, 0)).thenReturn(List.of(dbIndex()));
+        when(indexInfoDao.searchIndexInfoWithDailyFilter("不存在的指数", 200, 0, false)).thenReturn(List.of(dbIndex()));
         Index meiliIndex = mock(Index.class);
         when(meiliIndex.search(any(SearchRequest.class)))
                 .thenThrow(new MeilisearchException("engine down"));
@@ -110,8 +112,7 @@ public class IndexQueryServiceImplSearchTest {
         assertEquals(1, result.size());
         assertEquals("000300.SH", result.get(0).getTsCode());
         assertEquals(Integer.valueOf(1), result.get(0).getHasDaily());
-        // 回退路径保留行数约束（limit 200、offset 0）
-        verify(indexInfoDao).searchIndexInfoWithDaily("不存在的指数", 200, 0);
+        verify(indexInfoDao).searchIndexInfoWithDailyFilter("不存在的指数", 200, 0, false);
     }
 
     @Test
@@ -134,7 +135,7 @@ public class IndexQueryServiceImplSearchTest {
         assertEquals(1, result.size());
         assertEquals("000300.SH", result.get(0).getTsCode());
         assertEquals(Integer.valueOf(1), result.get(0).getHasDaily());
-        verify(indexInfoDao, never()).searchIndexInfoWithDaily(anyString(), anyInt(), anyInt());
+        verify(indexInfoDao, never()).searchIndexInfoWithDailyFilter(anyString(), anyInt(), anyInt(), anyBoolean());
     }
 
     @Test
@@ -144,6 +145,56 @@ public class IndexQueryServiceImplSearchTest {
         IndexQueryServiceImpl service = newService(indexInfoDao, meiliIndex);
 
         assertEquals(0, service.searchIndices("   ", 200).size());
-        verify(indexInfoDao, never()).searchIndexInfoWithDaily(anyString(), anyInt(), anyInt());
+        verify(indexInfoDao, never()).searchIndexInfoWithDailyFilter(anyString(), anyInt(), anyInt(), anyBoolean());
+    }
+
+    @Test
+    public void searchIndices_default_filtersQuotedIndicesOnEngine() throws Exception {
+        IndexInfoDao indexInfoDao = mock(IndexInfoDao.class);
+        Index meiliIndex = mock(Index.class);
+        SearchResult emptyResult = searchHits(List.of());
+        when(meiliIndex.search(any(SearchRequest.class))).thenReturn(emptyResult);
+        IndexQueryServiceImpl service = newService(indexInfoDao, meiliIndex);
+
+        service.searchIndices("沪深300", 200);
+
+        org.mockito.ArgumentCaptor<SearchRequest> captor = org.mockito.ArgumentCaptor.forClass(SearchRequest.class);
+        verify(meiliIndex).search(captor.capture());
+        String[] filter = captor.getValue().getFilter();
+        org.junit.Assert.assertNotNull(filter);
+        assertEquals("has_daily = 1", filter[0]);
+        verify(indexInfoDao, never()).searchIndexInfoWithDailyFilter(anyString(), anyInt(), anyInt(), anyBoolean());
+    }
+
+    @Test
+    public void searchIndices_includeNoQuote_omitsEngineFilter() throws Exception {
+        IndexInfoDao indexInfoDao = mock(IndexInfoDao.class);
+        Index meiliIndex = mock(Index.class);
+        SearchResult emptyResult = searchHits(List.of());
+        when(meiliIndex.search(any(SearchRequest.class))).thenReturn(emptyResult);
+        IndexQueryServiceImpl service = newService(indexInfoDao, meiliIndex);
+
+        service.searchIndices("消费", 200, true);
+
+        org.mockito.ArgumentCaptor<SearchRequest> captor = org.mockito.ArgumentCaptor.forClass(SearchRequest.class);
+        verify(meiliIndex).search(captor.capture());
+        org.junit.Assert.assertNull(captor.getValue().getFilter());
+        verify(indexInfoDao, never()).searchIndexInfoWithDailyFilter(anyString(), anyInt(), anyInt(), anyBoolean());
+    }
+
+    @Test
+    public void searchIndices_includeNoQuote_skipsEngineFilterAndPassesFlagToDbFallback() throws Exception {
+        IndexInfoDao indexInfoDao = mock(IndexInfoDao.class);
+        when(indexInfoDao.searchIndexInfoWithDailyFilter(eq("消费"), eq(200), eq(0), eq(true)))
+                .thenReturn(List.of(dbIndex()));
+        Index meiliIndex = mock(Index.class);
+        when(meiliIndex.search(any(SearchRequest.class)))
+                .thenThrow(new MeilisearchException("engine down"));
+        IndexQueryServiceImpl service = newService(indexInfoDao, meiliIndex);
+
+        List<IndexInfo> result = service.searchIndices("消费", 200, true);
+
+        assertEquals(1, result.size());
+        verify(indexInfoDao).searchIndexInfoWithDailyFilter("消费", 200, 0, true);
     }
 }

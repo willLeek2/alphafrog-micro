@@ -55,6 +55,8 @@ message DomesticIndexInfoByTsCodeResponse {
 // 搜索指数
 message DomesticIndexSearchRequest {
   string query = 1;
+  // 默认 false：只返回有行情数据的指数。true 时把没有行情的指数也包含进来。
+  bool includeNoQuoteIndices = 2;
 }
 
 message DomesticIndexSearchResponse {

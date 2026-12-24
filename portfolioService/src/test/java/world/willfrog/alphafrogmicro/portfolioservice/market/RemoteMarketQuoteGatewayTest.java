@@ -19,6 +19,9 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetDailyRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetDailyResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetInfoResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeAssetCoreService;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexSearchItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexSearchRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexSearchResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsResponse;
@@ -30,8 +33,10 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -249,6 +254,46 @@ class RemoteMarketQuoteGatewayTest {
         when(core.getAssetInfo(any())).thenThrow(new IllegalStateException("boom"));
         assertThrows(IllegalStateException.class, () -> gateway.mark(
                 "600000.SH", "stock", LocalDate.of(2024, 6, 1), new BigDecimal("10")));
+    }
+
+    @Test
+    void indexSearchDefaultsToQuotedIndicesAndMarksUnquotedUnavailable() {
+        when(calendars.searchIndices(any())).thenReturn(IndexSearchResponse.newBuilder()
+                .addItems(IndexSearchItem.newBuilder()
+                        .setTsCode("000300.SH")
+                        .setName("沪深300")
+                        .setMarket("SSE")
+                        .setHasDaily(1)
+                        .build())
+                .addItems(IndexSearchItem.newBuilder()
+                        .setTsCode("000806.CSI")
+                        .setName("消费服务")
+                        .setMarket("CSI")
+                        .setHasDaily(0)
+                        .build())
+                .build());
+
+        List<MarketQuotePort.AssetHit> hits = gateway.search("消费", List.of("index"), "cn", 20);
+
+        ArgumentCaptor<IndexSearchRequest> captor = ArgumentCaptor.forClass(IndexSearchRequest.class);
+        verify(calendars).searchIndices(captor.capture());
+        assertFalse(captor.getValue().getIncludeNoQuoteIndices());
+        assertEquals(2, hits.size());
+        assertEquals("000300.SH", hits.get(0).tsCode());
+        assertTrue(hits.get(0).available());
+        assertEquals("000806.CSI", hits.get(1).tsCode());
+        assertFalse(hits.get(1).available());
+    }
+
+    @Test
+    void indexSearchPassesIncludeNoQuoteIndicesToCalendarService() {
+        when(calendars.searchIndices(any())).thenReturn(IndexSearchResponse.getDefaultInstance());
+
+        gateway.search("消费", List.of("index"), "cn", 20, true);
+
+        ArgumentCaptor<IndexSearchRequest> captor = ArgumentCaptor.forClass(IndexSearchRequest.class);
+        verify(calendars).searchIndices(captor.capture());
+        assertTrue(captor.getValue().getIncludeNoQuoteIndices());
     }
 
     private static long marketMillis(String symbolType, String date) {

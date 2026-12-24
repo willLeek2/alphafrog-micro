@@ -108,7 +108,7 @@ public class DomesticIndexServiceCompatImpl
             return DomesticIndexSearchResponse.newBuilder().build();
         }
         DomesticIndexSearchResponse.Builder builder = DomesticIndexSearchResponse.newBuilder();
-        for (IndexInfo indexInfo : indexQueryService.searchIndices(query, 200)) {
+        for (IndexInfo indexInfo : indexQueryService.searchIndices(query, 200, request.getIncludeNoQuoteIndices())) {
             if (indexInfo == null) {
                 continue;
             }

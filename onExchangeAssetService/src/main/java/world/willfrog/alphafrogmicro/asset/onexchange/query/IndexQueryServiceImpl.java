@@ -96,6 +96,11 @@ public class IndexQueryServiceImpl implements IndexQueryService {
 
     @Override
     public List<IndexInfo> searchIndices(String keyword, int limit) {
+        return searchIndices(keyword, limit, false);
+    }
+
+    @Override
+    public List<IndexInfo> searchIndices(String keyword, int limit, boolean includeNoQuoteIndices) {
         if (keyword == null || keyword.isBlank()) {
             return List.of();
         }
@@ -104,12 +109,14 @@ public class IndexQueryServiceImpl implements IndexQueryService {
         if (meiliClientProvider.enabled()) {
             try {
                 Index index = meiliClientProvider.getClient().index(MEILI_INDEX_NAME);
-                SearchResult searchResult = (SearchResult) index.search(
-                        SearchRequest.builder()
-                                .q(normalizedQuery)
-                                .limit(effectiveLimit)
-                                .sort(new String[]{"has_daily:desc"})
-                                .build());
+                var request = SearchRequest.builder()
+                        .q(normalizedQuery)
+                        .limit(effectiveLimit)
+                        .sort(new String[]{"has_daily:desc"});
+                if (!includeNoQuoteIndices) {
+                    request.filter(new String[]{"has_daily = 1"});
+                }
+                SearchResult searchResult = (SearchResult) index.search(request.build());
                 List<IndexInfo> indices = new ArrayList<>();
                 for (Object hitObj : searchResult.getHits()) {
                     if (!(hitObj instanceof Map<?, ?> hit)) {
@@ -131,7 +138,8 @@ public class IndexQueryServiceImpl implements IndexQueryService {
             }
         }
         try {
-            List<IndexInfo> indexInfoList = indexInfoDao.searchIndexInfoWithDaily(normalizedQuery, effectiveLimit, 0);
+            List<IndexInfo> indexInfoList = indexInfoDao.searchIndexInfoWithDailyFilter(
+                    normalizedQuery, effectiveLimit, 0, includeNoQuoteIndices);
             return indexInfoList == null ? List.of() : indexInfoList;
         } catch (Exception e) {
             log.error("Error occurred while searching index info with query: {}", normalizedQuery, e);

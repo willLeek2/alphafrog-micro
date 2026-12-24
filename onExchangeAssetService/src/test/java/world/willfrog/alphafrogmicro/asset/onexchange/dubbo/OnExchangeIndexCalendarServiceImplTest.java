@@ -90,7 +90,7 @@ public class OnExchangeIndexCalendarServiceImplTest {
     @Test
     public void searchIndices_mapsRawTsCodeAndHasDaily() {
         IndexInfo indexInfo = indexInfo();
-        when(indexQueryService.searchIndices("沪深300", 200)).thenReturn(List.of(indexInfo));
+        when(indexQueryService.searchIndices("沪深300", 200, false)).thenReturn(List.of(indexInfo));
 
         IndexSearchResponse response = service.searchIndices(
                 IndexSearchRequest.newBuilder().setQuery("沪深300").build());
@@ -100,6 +100,19 @@ public class OnExchangeIndexCalendarServiceImplTest {
         assertEquals("000300.SH", item.getTsCode());
         assertEquals("沪深300", item.getName());
         assertEquals(1, item.getHasDaily());
+        verify(indexQueryService).searchIndices("沪深300", 200, false);
+    }
+
+    @Test
+    public void searchIndices_includeNoQuote_forwardsFlag() {
+        when(indexQueryService.searchIndices("消费", 200, true)).thenReturn(List.of());
+
+        service.searchIndices(IndexSearchRequest.newBuilder()
+                .setQuery("消费")
+                .setIncludeNoQuoteIndices(true)
+                .build());
+
+        verify(indexQueryService).searchIndices("消费", 200, true);
     }
 
     @Test

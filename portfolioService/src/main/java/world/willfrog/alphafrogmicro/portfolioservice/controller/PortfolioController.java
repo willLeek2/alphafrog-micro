@@ -142,9 +142,10 @@ public class PortfolioController {
             @RequestParam("keyword") String keyword,
             @RequestParam(value = "assetTypes", required = false) String assetTypes,
             @RequestParam(value = "marketScope", required = false, defaultValue = "all") String marketScope,
-            @RequestParam(value = "limit", defaultValue = "20") int limit) {
+            @RequestParam(value = "limit", defaultValue = "20") int limit,
+            @RequestParam(value = "includeNoQuoteIndices", defaultValue = "false") boolean includeNoQuoteIndices) {
         List<String> types = assetTypes == null || assetTypes.isBlank() ? List.of() : Arrays.asList(assetTypes.split(","));
-        return ResponseWrapper.success(marketQuotePort.search(keyword, types, marketScope, limit));
+        return ResponseWrapper.success(marketQuotePort.search(keyword, types, marketScope, limit, includeNoQuoteIndices));
     }
 
     @GetMapping("/assets/day-quote")
