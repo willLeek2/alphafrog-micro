@@ -163,8 +163,12 @@ class CashFlowServiceImplTest {
         Mockito.lenient().when(portfolioMapper.lockActive(1L, "u")).thenReturn(1L);
         Mockito.lenient().when(siloMapper.findByPortfolioAndSilo(1L, "MANUAL")).thenReturn(silo(10L, "MANUAL"));
 
+        // 这里必须用已注入模拟对象的服务实例：message() 辅助方法会另建一个没有配置组合查询的服务，
+        // 返回的是「组合不存在」，验证不到日期判断。这个测试只在北京时间 0 点到 13 点之间真正执行，
+        // 其他时段按假设跳过，所以之前在下午执行的测试没有发现这个问题。
         assertEquals("新增资金日期不能晚于今天",
-                message(usdRequest("10", beijingToday.toString())));
+                assertThrows(BizException.class,
+                        () -> service.createDeposit(1L, "u", usdRequest("10", beijingToday.toString()))).getMessage());
     }
 
     @Test
