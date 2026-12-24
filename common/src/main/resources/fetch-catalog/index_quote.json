@@ -29,7 +29,7 @@
         },
         "ts_codes": {
           "label": "指定指数代码清单",
-          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批。每批默认 5000 个代码很可能超过单个任务 30 分钟的运行上限，超时不会自动重试；清单超过 400 个代码时，把 index_batch_limit 设为 400 或更小。名录外代码会使所在叶子失败；看到这类失败时，把问题代码从清单中去掉再提交，或者等每周六指数基础信息抓取刷新名录后再抓",
           "type": "string",
           "default": null
         },
@@ -101,7 +101,7 @@
         },
         "ts_codes": {
           "label": "指定指数代码清单",
-          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批。每批默认 5000 个代码很可能超过单个任务 30 分钟的运行上限，超时不会自动重试；清单超过 400 个代码时，把 index_batch_limit 设为 400 或更小。名录外代码会使所在叶子失败；看到这类失败时，把问题代码从清单中去掉再提交，或者等每周六指数基础信息抓取刷新名录后再抓",
           "type": "string",
           "default": null
         },
@@ -173,7 +173,7 @@
         },
         "ts_codes": {
           "label": "指定指数代码清单",
-          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批。每批默认 5000 个代码很可能超过单个任务 30 分钟的运行上限，超时不会自动重试；清单超过 400 个代码时，把 index_batch_limit 设为 400 或更小。名录外代码会使所在叶子失败；看到这类失败时，把问题代码从清单中去掉再提交，或者等每周六指数基础信息抓取刷新名录后再抓",
           "type": "string",
           "default": null
         },
@@ -251,7 +251,7 @@
         },
         "ts_codes": {
           "label": "指定指数代码清单",
-          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批。每批默认 5000 个代码很可能超过单个任务 30 分钟的运行上限，超时不会自动重试；清单超过 400 个代码时，把 index_batch_limit 设为 400 或更小。名录外代码会使所在叶子失败；看到这类失败时，把问题代码从清单中去掉再提交，或者等每周六指数基础信息抓取刷新名录后再抓",
           "type": "string",
           "default": null
         },
@@ -317,7 +317,7 @@
       "paramDefs": {
         "ts_codes": {
           "label": "指定指数代码清单",
-          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批。每批默认 5000 个代码很可能超过单个任务 30 分钟的运行上限，超时不会自动重试；清单超过 400 个代码时，把 index_batch_limit 设为 400 或更小。名录外代码会使所在叶子失败；看到这类失败时，把问题代码从清单中去掉再提交，或者等每周六指数基础信息抓取刷新名录后再抓",
           "type": "string",
           "default": null
         },
@@ -399,7 +399,7 @@
         },
         "ts_codes": {
           "label": "指定指数代码清单",
-          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批。每批默认 5000 个代码很可能超过单个任务 30 分钟的运行上限，超时不会自动重试；清单超过 400 个代码时，把 index_batch_limit 设为 400 或更小。名录外代码会使所在叶子失败；看到这类失败时，把问题代码从清单中去掉再提交，或者等每周六指数基础信息抓取刷新名录后再抓",
           "type": "string",
           "default": null
         },
