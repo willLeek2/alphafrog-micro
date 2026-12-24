@@ -43,7 +43,7 @@ import shlex
 import time
 import uuid
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..archive_pack import _inside, _is_excluded, _normalize_ownership
 from ..cloud.session import CloudSession, CommandOutput
@@ -179,22 +179,25 @@ def _exec_checked(session: CloudSession, argv: List[str], what: str) -> None:
         )
 
 
-def _exec_as(session: CloudSession, user: str, argv: List[str]) -> CommandOutput:
-    """以指定用户执行一条命令并返回输出；非零退出由调用方判断。"""
+def _exec_as(session: CloudSession, user: str, argv: List[str], *, cwd: Optional[str] = None) -> CommandOutput:
+    """以指定用户执行一条命令并返回输出；非零退出由调用方判断。
+
+    ``cwd`` 为空时不指定工作目录，由服务端决定默认值。
+    """
     previous = session.command_user
     session.command_user = user
     try:
-        return session.execute_command(shlex.join(argv))
+        return session.execute_command(shlex.join(argv), workdir=cwd)
     finally:
         session.command_user = previous
 
 
-def _exec_as_root(session: CloudSession, argv: List[str]) -> CommandOutput:
-    return _exec_as(session, "root", argv)
+def _exec_as_root(session: CloudSession, argv: List[str], *, cwd: Optional[str] = None) -> CommandOutput:
+    return _exec_as(session, "root", argv, cwd=cwd)
 
 
-def _exec_root_checked(session: CloudSession, argv: List[str], what: str) -> None:
-    output = _exec_as_root(session, argv)
+def _exec_root_checked(session: CloudSession, argv: List[str], what: str, *, cwd: Optional[str] = None) -> None:
+    output = _exec_as_root(session, argv, cwd=cwd)
     if output.exit_code != 0:
         raise CloudSandboxError(
             f"cloud step {what!r} failed in sandbox {session.sandbox_id}: "
@@ -241,6 +244,10 @@ def init_cloud_sandbox(client: AliyunSandboxClient, session: CloudSession, *, ch
     default_name, uid, gid = parse_child_user(child_user)
     timings: Dict[str, int] = {}
     t0 = time.monotonic()
+    # 0. 工作目录根本身：命令不指定工作目录时，服务端会先切到 /sandbox 再执行，
+    #    而官方预热模板里没有这个目录，第一条命令就会以「工作目录不存在」失败。
+    #    所以第一条命令固定以根目录为工作目录，先把它建出来。
+    _exec_root_checked(session, ["mkdir", "-p", workdir], "mkdir-workdir", cwd="/")
     # 1. 组：按编号查，不存在就建；候选组名已被其他编号的组占用时改用带编号的名字。
     if _exec_as_root(session, ["getent", "group", str(gid)]).exit_code != 0:
         group_name = default_name if not _name_taken(session, "group", default_name) else f"{DEFAULT_CHILD_USER_NAME}-{gid}"

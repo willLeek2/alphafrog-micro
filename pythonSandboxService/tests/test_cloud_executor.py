@@ -143,6 +143,10 @@ class FakeSandboxClient:
         self.fail_on_occurrence: dict[str, int] = {}
         self._occurrences: dict[str, int] = {}
         self.handle = SimpleNamespace(sandbox_id=sandbox_id)
+        # 模拟官方预热模板：没有 /sandbox；命令不指定工作目录时服务端先切到 /sandbox，
+        # 目录不存在就以「工作目录不存在」失败。mkdir -p 出来的目录会被记下。
+        self.dirs: set[str] = set()
+        self.command_cwds: list[str | None] = []
 
     def create(self, **kwargs):
         self.created.append(kwargs)
@@ -159,7 +163,12 @@ class FakeSandboxClient:
 
     def run_command(self, handle, command, *, cwd=None, envs=None, user=None, timeout=None, request_timeout=None):
         self.commands.append((command, user))
+        self.command_cwds.append(cwd)
         self.events.append(("command", command))
+        if command.startswith("mkdir -p "):
+            self.dirs.update(command[len("mkdir -p "):].split(" "))
+        if cwd is None and "/sandbox" not in self.dirs:
+            return CommandOutcome(1, "", "InvalidArgumentException: cwd '/sandbox' does not exist")
         for marker, code in self.fail_on.items():
             if marker in command:
                 return CommandOutcome(code, "", f"{marker}: simulated failure")
@@ -318,11 +327,15 @@ class HappyPathTest(_Base):
         self.assertEqual(self.recorded, ["sbx-0001"], "sandbox id is recorded right after create")
         commands = [command for command, _ in self.client.commands]
         users = [user for _, user in self.client.commands]
-        # 初始化命令：按编号查组、候选组名没被占用才用它、按编号查用户、查候选用户名、
+        # 初始化命令：先以根目录为工作目录建出 /sandbox（模板里没有它）、按编号查组、
+        # 候选组名没被占用才用它、按编号查用户、查候选用户名、
         # 新建用户（家目录在 /sandbox）、核对编号、以执行用户身份探测解释器、建目录、
         # 整体赋权、平台目录只读；除解释器探测外全部以 root 执行。
-        self.assertEqual(("getent group 10001", "root"), self.client.commands[0])
-        self.assertEqual(("getent group alphafrog-sandbox", "root"), self.client.commands[1])
+        self.assertEqual(("mkdir -p /sandbox", "root"), self.client.commands[0])
+        self.assertEqual(self.client.command_cwds[0], "/", "the first command must not depend on the server's default working directory")
+        self.assertEqual(set(self.client.command_cwds[1:]), {None}, "every later command uses the server default, which now exists")
+        self.assertEqual(("getent group 10001", "root"), self.client.commands[1])
+        self.assertEqual(("getent group alphafrog-sandbox", "root"), self.client.commands[2])
         self.assertIn("groupadd -g 10001 alphafrog-sandbox", commands)
         self.assertIn("getent passwd 10000", commands)
         self.assertIn("getent passwd alphafrog-sandbox", commands)
@@ -352,13 +365,14 @@ class HappyPathTest(_Base):
         # 写入探测与运行环境文件。
         self.assertTrue(any(c.startswith("touch /sandbox/workspace/.af-write-probe-") for c in commands))
         self.assertIn("/sandbox/runtime-environment.json", self.client.remote_files)
-        # 先后顺序：回调落库 → 查组 → 建组 → 查用户 → 建用户 → 核对编号 → 探测解释器 → 建目录 →
+        # 先后顺序：回调落库 → 建工作目录根 → 查组 → 建组 → 查用户 → 建用户 → 核对编号 → 探测解释器 → 建目录 →
         # 平台脚本 → 第一次整体赋权 → 平台目录只读 → 工作区建目录 → 工作区上传 →
         # 上传后再整体赋权 → 写入探测 → 运行环境文件 → 列目录 → 读文件 → 销毁。
         events = self.client.events
         recorded_at = next(i for i, e in enumerate(events) if e[0] == "create")
         self.assertEqual(self.recorded, ["sbx-0001"])
         order = [
+            self.client.event_index("command", "mkdir -p /sandbox"),
             self.client.event_index("command", "getent group 10001"),
             self.client.event_index("command", "groupadd -g 10001 alphafrog-sandbox"),
             self.client.event_index("command", "getent passwd 10000"),
@@ -586,6 +600,27 @@ class HappyPathTest(_Base):
         self.assertTrue(any('test "$(id -u alphafrog-sandbox-10000)" = 10000 && test "$(id -g alphafrog-sandbox-10000)" = 10001' in c for c in commands))
         self.assertEqual(commands.count("chown -R 10000:10001 /sandbox"), 2)
         self.assertEqual(self.runner.call_args.args[1].command_user, "alphafrog-sandbox-10000")
+
+    def test_template_without_workdir_rejects_commands_until_it_is_created(self):
+        # 复现官方预热模板上的真实失败：没有 /sandbox 时，不指定工作目录的命令直接被服务端拒绝；
+        # 以根目录为工作目录建出目录后，同样的命令才能执行。
+        client = FakeSandboxClient()
+        rejected = client.run_command(client.handle, "getent group 10001", cwd=None)
+        self.assertEqual(rejected.exit_code, 1)
+        self.assertIn("cwd '/sandbox' does not exist", rejected.stderr)
+        created = client.run_command(client.handle, "mkdir -p /sandbox", cwd="/")
+        self.assertEqual(created.exit_code, 0)
+        self.assertEqual(client.run_command(client.handle, "getent group 10001", cwd=None).exit_code, 2)
+
+    def test_workdir_creation_failure_fails_the_task(self):
+        # 建工作目录根失败：任务失败、沙箱销毁、脚本不运行；它是第一条命令。
+        self.client.fail_on["mkdir -p /sandbox"] = 1
+        with self.assertRaises(CloudSandboxError) as raised:
+            self._run(self._mount())
+        self.assertIn("cloud step 'mkdir-workdir' failed", str(raised.exception))
+        self.assertEqual(self.client.killed, ["sbx-0001"])
+        self.assertEqual(self.client.commands[0], ("mkdir -p /sandbox", "root"))
+        self.runner.assert_not_called()
 
     def test_child_user_spec_forms(self):
         self.assertEqual(parse_child_user(None), ("alphafrog-sandbox", 10000, 10001))
