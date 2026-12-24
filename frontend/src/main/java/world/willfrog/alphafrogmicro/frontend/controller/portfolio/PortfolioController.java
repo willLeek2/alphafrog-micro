@@ -249,7 +249,8 @@ public class PortfolioController {
                                                               @RequestParam("keyword") String keyword,
                                                               @RequestParam(value = "assetTypes", required = false) String assetTypes,
                                                               @RequestParam(value = "marketScope", required = false, defaultValue = "all") String marketScope,
-                                                              @RequestParam(value = "limit", defaultValue = "20") int limit) {
+                                                              @RequestParam(value = "limit", defaultValue = "20") int limit,
+                                                              @RequestParam(value = "includeNoQuoteIndices", defaultValue = "false") boolean includeNoQuoteIndices) {
         if (resolveUserId(authentication) == null) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
@@ -260,6 +261,7 @@ public class PortfolioController {
                             .setAssetTypes(nvl(assetTypes))
                             .setMarketScope(nvl(marketScope))
                             .setLimit(limit)
+                            .setIncludeNoQuoteIndices(includeNoQuoteIndices)
                             .build());
             List<AssetSearchHit> hits = new ArrayList<>();
             for (PortfolioAssetItem item : response.getItemsList()) {

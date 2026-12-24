@@ -69,6 +69,39 @@ public interface IndexInfoDao {
             "LIMIT #{limit} OFFSET #{offset}")
     List<IndexInfo> searchIndexInfoWithDaily(@Param("query") String query, @Param("limit") int limit, @Param("offset") int offset);
 
+    @Select({"<script>",
+            "SELECT i.*, CASE WHEN EXISTS (",
+            "       SELECT 1 FROM alphafrog_index_daily d WHERE d.ts_code = i.ts_code LIMIT 1",
+            "     ) THEN 1 ELSE 0 END AS has_daily ",
+            "FROM alphafrog_index_info i ",
+            "WHERE (i.ts_code like CONCAT('%', #{query}, '%') ",
+            "   OR i.fullname like CONCAT('%', #{query}, '%') ",
+            "   OR i.name like CONCAT('%', #{query}, '%')) ",
+            "<if test='!includeNoQuoteIndices'>",
+            "AND EXISTS (SELECT 1 FROM alphafrog_index_daily d WHERE d.ts_code = i.ts_code LIMIT 1) ",
+            "</if>",
+            "ORDER BY ",
+            "   CASE WHEN EXISTS (",
+            "       SELECT 1 FROM alphafrog_index_daily d WHERE d.ts_code = i.ts_code LIMIT 1",
+            "     ) THEN 1 ELSE 0 END DESC, ",
+            "   CASE ",
+            "     WHEN i.ts_code = #{query} THEN 0 ",
+            "     WHEN i.name = #{query} THEN 1 ",
+            "     WHEN i.fullname = #{query} THEN 2 ",
+            "     WHEN i.ts_code like CONCAT(#{query}, '%') THEN 3 ",
+            "     WHEN i.name like CONCAT(#{query}, '%') THEN 4 ",
+            "     WHEN i.fullname like CONCAT(#{query}, '%') THEN 5 ",
+            "     ELSE 10 ",
+            "   END, ",
+            "   length(i.name) ASC, ",
+            "   i.ts_code ASC ",
+            "LIMIT #{limit} OFFSET #{offset}",
+            "</script>"})
+    List<IndexInfo> searchIndexInfoWithDailyFilter(@Param("query") String query,
+                                                   @Param("limit") int limit,
+                                                   @Param("offset") int offset,
+                                                   @Param("includeNoQuoteIndices") boolean includeNoQuoteIndices);
+
     @Select("SELECT count(*) FROM alphafrog_index_info")
     int getIndexInfoCount();
 

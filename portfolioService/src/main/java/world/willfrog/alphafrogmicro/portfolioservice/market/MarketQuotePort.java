@@ -11,6 +11,11 @@ public interface MarketQuotePort {
 
     List<AssetHit> search(String keyword, List<String> assetTypes, String marketScope, int limit);
 
+    default List<AssetHit> search(String keyword, List<String> assetTypes, String marketScope, int limit,
+                                  boolean includeNoQuoteIndices) {
+        return search(keyword, assetTypes, marketScope, limit);
+    }
+
     DayQuoteView dayQuote(String symbol, String symbolType, LocalDate tradeDate);
 
     TradableAsset requireTradable(String symbol, String symbolType, LocalDate tradeDate, BigDecimal price);

@@ -81,7 +81,7 @@ public class OnExchangeIndexCalendarServiceImpl
             return IndexSearchResponse.newBuilder().build();
         }
         IndexSearchResponse.Builder builder = IndexSearchResponse.newBuilder();
-        for (IndexInfo indexInfo : indexQueryService.searchIndices(query, 200)) {
+        for (IndexInfo indexInfo : indexQueryService.searchIndices(query, 200, request.getIncludeNoQuoteIndices())) {
             if (indexInfo == null) {
                 continue;
             }

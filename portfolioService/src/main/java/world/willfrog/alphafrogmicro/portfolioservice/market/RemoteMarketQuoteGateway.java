@@ -102,6 +102,12 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
 
     @Override
     public List<AssetHit> search(String keyword, List<String> assetTypes, String marketScope, int limit) {
+        return search(keyword, assetTypes, marketScope, limit, false);
+    }
+
+    @Override
+    public List<AssetHit> search(String keyword, List<String> assetTypes, String marketScope, int limit,
+                                 boolean includeNoQuoteIndices) {
         String query = requireText(keyword, "请输入搜索关键字");
         int size = Math.min(Math.max(limit <= 0 ? 20 : limit, 1), 50);
         Set<String> types = normalizeTypes(assetTypes);
@@ -113,7 +119,7 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
                     addCoreSearch(hits, query, "cn", types, size);
                 }
                 if (types.contains("index")) {
-                    addIndexSearch(hits, query, size);
+                    addIndexSearch(hits, query, size, includeNoQuoteIndices);
                 }
                 if (types.contains("fund")) {
                     addFundSearch(hits, query, "cn", "fund", "CNY", size);
@@ -368,14 +374,19 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
         }
     }
 
-    private void addIndexSearch(Map<String, AssetHit> hits, String query, int size) {
-        IndexSearchResponse response = calendars.searchIndices(IndexSearchRequest.newBuilder().setQuery(query).build());
+    private void addIndexSearch(Map<String, AssetHit> hits, String query, int size, boolean includeNoQuoteIndices) {
+        IndexSearchResponse response = calendars.searchIndices(IndexSearchRequest.newBuilder()
+                .setQuery(query)
+                .setIncludeNoQuoteIndices(includeNoQuoteIndices)
+                .build());
         int kept = 0;
         for (IndexSearchItem item : response.getItemsList()) {
             if (item.getTsCode().isBlank()) {
                 continue;
             }
-            put(hits, new AssetHit(item.getTsCode(), item.getName(), "index", item.getMarket(), "CNY", "", true));
+            boolean hasQuote = item.getHasDaily() > 0;
+            put(hits, new AssetHit(item.getTsCode(), item.getName(), "index", item.getMarket(), "CNY", "",
+                    hasQuote));
             kept++;
             if (kept >= size) {
                 return;

@@ -203,7 +203,8 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                     ? List.of()
                     : Arrays.asList(request.getAssetTypes().split(","));
             SearchPortfolioAssetsResponse.Builder builder = SearchPortfolioAssetsResponse.newBuilder();
-            marketQuotePort.search(request.getKeyword(), types, request.getMarketScope(), request.getLimit())
+            marketQuotePort.search(request.getKeyword(), types, request.getMarketScope(), request.getLimit(),
+                            request.getIncludeNoQuoteIndices())
                     .forEach(hit -> builder.addItems(PortfolioAssetItem.newBuilder()
                             .setTsCode(nvl(hit.tsCode()))
                             .setName(nvl(hit.name()))
