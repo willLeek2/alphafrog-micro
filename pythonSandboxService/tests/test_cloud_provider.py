@@ -14,7 +14,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault(
     "AF_SANDBOX_IMAGE",
@@ -185,8 +185,46 @@ class CreateAndKillTest(unittest.TestCase):
         sdk.kill.return_value = True
         self.assertTrue(client.kill("sbx-1"))
         sdk.kill.assert_called_once_with("sbx-1", api_key=API_KEY, api_url=SETTINGS.api_url, domain=SETTINGS.domain)
+        sdk.kill.reset_mock()
         sdk.kill.side_effect = RuntimeError("already gone")
-        self.assertFalse(client.kill("sbx-1"))
+        with patch("app.providers.aliyun.time.sleep") as sleep:
+            self.assertFalse(client.kill("sbx-1"))
+        self.assertEqual(sdk.kill.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_kill_retries_after_a_failure_and_then_succeeds(self):
+        # 阶段 0 的真实现象：上传被云端拒绝后，第一次销毁以「连接已断」失败，隔几秒再试就成功。
+        client, sdk = self._client()
+        sdk.kill.side_effect = [RuntimeError("ReadError: [Errno 32] Broken pipe"), True]
+        with patch("app.providers.aliyun.time.sleep") as sleep:
+            self.assertTrue(client.kill("sbx-1"))
+        self.assertEqual(sdk.kill.call_count, 2)
+        sleep.assert_called_once()
+
+    def test_kill_gives_up_after_the_last_attempt_without_raising(self):
+        client, sdk = self._client()
+        sdk.kill.side_effect = RuntimeError(f"boom key={API_KEY}")
+        with self.assertLogs("app.providers.aliyun", level="WARNING") as logs:
+            with patch("app.providers.aliyun.time.sleep") as sleep:
+                self.assertFalse(client.kill("sbx-1"))
+        self.assertEqual(sdk.kill.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        failed = [line for line in logs.output if "CLOUD_SANDBOX_KILL_FAILED" in line]
+        self.assertEqual(len(failed), 3)
+        self.assertIn("sandbox_id=sbx-1 attempt=1/3", failed[0])
+        self.assertIn("attempt=3/3", failed[2])
+        self.assertTrue(all(API_KEY not in line for line in logs.output))
+
+    def test_kill_does_not_retry_when_the_sandbox_is_already_gone(self):
+        # 开发包对「沙箱已不存在」返回 False：这已经是想要的结果，不再重试，返回值保持 False。
+        client, sdk = self._client()
+        sdk.kill.side_effect = [False, True]
+        with self.assertLogs("app.providers.aliyun", level="INFO") as logs:
+            with patch("app.providers.aliyun.time.sleep") as sleep:
+                self.assertFalse(client.kill("sbx-1"))
+        sdk.kill.assert_called_once()
+        sleep.assert_not_called()
+        self.assertTrue(any("CLOUD_SANDBOX_KILL_NOT_FOUND sandbox_id=sbx-1 attempt=1" in line for line in logs.output))
 
 
 class CommandTest(unittest.TestCase):

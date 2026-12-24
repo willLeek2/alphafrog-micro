@@ -17,12 +17,19 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
 from ..cloud.settings import TRANSFER_REQUEST_TIMEOUT_SECONDS, CloudSettings
 
 logger = logging.getLogger(__name__)
+
+# 销毁沙箱的尝试次数与间隔。阶段 0 真实运行里，上传被云端拒绝（单文件超过上限）之后
+# 紧接着的销毁调用两次都以「连接已断」失败，沙箱只能等云端到期回收；隔几秒再试一次
+# 就能成功，所以这里最多试三次。
+KILL_MAX_ATTEMPTS = 3
+KILL_RETRY_DELAY_SECONDS = 3.0
 
 
 class CloudSandboxError(RuntimeError):
@@ -163,12 +170,27 @@ class AliyunSandboxClient:
             raise self._wrap(exc, f"Sandbox.connect({sandbox_id})") from None
 
     def kill(self, sandbox_id: str) -> bool:
-        """Kill a sandbox. Returns False when it no longer exists; never raises."""
-        try:
-            return bool(self._sdk().kill(sandbox_id, **self._api()))
-        except Exception as exc:
-            logger.warning("CLOUD_SANDBOX_KILL_FAILED sandbox_id=%s error=%s", sandbox_id, _describe(exc, self._settings.api_key))
-            return False
+        """Kill a sandbox. Returns False when it no longer exists or every attempt failed; never raises.
+
+        失败后间隔 :data:`KILL_RETRY_DELAY_SECONDS` 秒重试，最多 :data:`KILL_MAX_ATTEMPTS` 次。
+        开发包对「沙箱已经不存在」返回 ``False``：这已经是想要的结果，不再重试，
+        只单独记一行日志，让它和「试过几次都没成功」区分开。
+        """
+        for attempt in range(1, KILL_MAX_ATTEMPTS + 1):
+            try:
+                killed = bool(self._sdk().kill(sandbox_id, **self._api()))
+            except Exception as exc:
+                logger.warning(
+                    "CLOUD_SANDBOX_KILL_FAILED sandbox_id=%s attempt=%s/%s error=%s",
+                    sandbox_id, attempt, KILL_MAX_ATTEMPTS, _describe(exc, self._settings.api_key),
+                )
+                if attempt < KILL_MAX_ATTEMPTS:
+                    time.sleep(KILL_RETRY_DELAY_SECONDS)
+                continue
+            if not killed:
+                logger.info("CLOUD_SANDBOX_KILL_NOT_FOUND sandbox_id=%s attempt=%s", sandbox_id, attempt)
+            return killed
+        return False
 
     @staticmethod
     def sandbox_id(handle: Any) -> str:
