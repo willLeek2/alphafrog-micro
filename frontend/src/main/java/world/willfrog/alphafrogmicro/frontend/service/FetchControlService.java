@@ -1578,9 +1578,15 @@ public class FetchControlService {
 
         AdminFetchSettings settings = adminFetchConfig.current();
         Integer fetched = payload.getInteger("fetched_items_count");
-        String message = FetchTextSanitizer.sanitizeMessage(payload.getString("message"), settings.getLogMaxChars());
-        String payloadCompletion = normalizeCompletion(payload.getString("completion_status"));
         JSONObject errorDetailObj = payload.getJSONObject("error_detail");
+        boolean preserveFullValidationMessage = errorDetailObj != null
+                && FetchErrorCategory.INVALID_PARAM.name().equals(errorDetailObj.getString("errorCategory"))
+                && "ts_codes".equals(errorDetailObj.getString("parameter"));
+        // 名录外指数代码必须在任务详情中完整保留；其他任务消息仍按原上限截断。
+        String message = preserveFullValidationMessage
+                ? FetchTextSanitizer.redact(payload.getString("message"))
+                : FetchTextSanitizer.sanitizeMessage(payload.getString("message"), settings.getLogMaxChars());
+        String payloadCompletion = normalizeCompletion(payload.getString("completion_status"));
         JSONObject limitDetailObj = payload.getJSONObject("limit_detail");
 
         String category = null;

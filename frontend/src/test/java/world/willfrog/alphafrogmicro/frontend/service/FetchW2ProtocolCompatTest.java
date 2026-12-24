@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
@@ -274,6 +275,46 @@ class FetchW2ProtocolCompatTest {
             assertEquals(List.of("ATTEMPT_RESULT", "FAILED", "STATUS_CHANGED"), f.events);
             verify(f.counterService, times(1)).refreshJobCountersInTx(JOB_UUID);
             verify(f.statusService).updateStatus(eq(TASK_UUID), any(), any(), eq("failure"), eq(0), any());
+        } finally {
+            f.close();
+        }
+    }
+
+    @Test
+    void invalidIndexCodeListKeepsCompleteMessageBeyondLogLimit() {
+        Fx f = new Fx("RUNNING", "RUNNING", "RUNNING");
+        try {
+            f.attemptMarkedTerminal();
+            f.taskMarkedTerminal();
+            when(f.jobDao.incrementFailureCounters(eq(JOB_UUID), any())).thenReturn(1);
+            String allUnknownCodes = String.join(",", IntStream.range(0, 1000)
+                    .mapToObj(i -> String.format("BAD%04d.SH", i))
+                    .toList());
+            String fullMessage = "指定指数代码不在本地指数名录: " + allUnknownCodes;
+            JSONObject payload = new JSONObject();
+            payload.put("event", "result");
+            payload.put("task_uuid", TASK_UUID);
+            payload.put("attempt_uuid", ATTEMPT_UUID);
+            payload.put("attempt_no", 1);
+            payload.put("status", "failure");
+            payload.put("fetched_items_count", 0);
+            payload.put("completion_status", "NONE");
+            payload.put("message", fullMessage);
+            JSONObject errorDetail = new JSONObject();
+            errorDetail.put("errorCategory", "INVALID_PARAM");
+            errorDetail.put("parameter", "ts_codes");
+            errorDetail.put("errorSummary", fullMessage);
+            errorDetail.put("occurredAt", System.currentTimeMillis());
+            errorDetail.put("suspectDefinition", false);
+            payload.put("error_detail", errorDetail);
+            f.service.recordAttemptResult(payload);
+
+            verify(f.attemptDao).markTerminal(eq(ATTEMPT_UUID), eq("FAILURE"), eq(0), eq(fullMessage), eq("NONE"),
+                    eq("INVALID_PARAM"), eq(fullMessage.substring(0, 500)), any(), any(), any(), any(), any(),
+                    any(), any(), any(), any(), anyList());
+            verify(f.taskDao).updateTerminalStatus(
+                    eq(TASK_UUID), eq("FAILURE"), eq(0), eq(fullMessage), any(), any(), anyList());
+            verify(f.attemptDao, never()).setNextRetryAt(anyString(), any(), any());
         } finally {
             f.close();
         }

@@ -7,6 +7,7 @@ import com.alibaba.fastjson.JSONObject;
 import com.rabbitmq.client.Channel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig;
@@ -14,6 +15,10 @@ import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchSettings;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagAnnouncementFetchJob;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagResearchReportFetchJob;
 import world.willfrog.alphafrogmicro.domestic.fetch.tiingo.TiingoUsMarketFetchJob;
+import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexDailyFetchAllByDateRangeResponse;
+import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexDailyFetchByTradeDateRequest;
+import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexDailyFetchByTradeDateResponse;
+import world.willfrog.alphafrogmicro.domestic.idl.DomesticindexDailyFetchAllByDateRangeRequest;
 
 import java.lang.reflect.Field;
 import java.time.OffsetDateTime;
@@ -27,6 +32,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -39,6 +45,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -124,10 +131,14 @@ class FetchTopicConsumerTest {
             consumers.add(consumer);
         }
 
-        void dispatchAnnFetch(String message) throws Exception {
+        void dispatch(String message) throws Exception {
             Channel channel = mock(Channel.class);
             consumer.listenFetchTask(message, channel, 7L);
             verify(channel).basicAck(7L, false);
+        }
+
+        void dispatchAnnFetch(String message) throws Exception {
+            dispatch(message);
         }
 
         void awaitResultAndExecutorDone() throws Exception {
@@ -169,6 +180,114 @@ class FetchTopicConsumerTest {
         params.put("limit", 10);
         message.put("task_params", params);
         return message.toJSONString();
+    }
+
+    private static String indexQuoteMessage(int taskSubType, Map<String, Object> params) {
+        JSONObject message = new JSONObject();
+        message.put("task_uuid", TASK_UUID);
+        message.put("attempt_uuid", ATTEMPT_UUID);
+        message.put("attempt_no", ATTEMPT_NO);
+        message.put("job_uuid", JOB_UUID);
+        message.put("task_name", "index_quote");
+        message.put("task_sub_type", taskSubType);
+        message.put("task_params", params);
+        message.put("resolved_params", params);
+        return message.toJSONString();
+    }
+
+    @Test
+    void explicitIndexCodesShouldBeCanonicalizedAndMappedIntoTradeDateRequest() throws Exception {
+        Fixture f = new Fixture();
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("trade_date", "20261218");
+        params.put("index_batch_limit", 10);
+        params.put("ts_codes", "000009.sh, 000010.SH,000009.SH");
+        when(f.paramResolver.resolveForExecution(anyString(), anyInt(), anyMap(), any())).thenReturn(params);
+        when(f.indexService.fetchDomesticIndexDailyByTradeDate(any())).thenReturn(
+                DomesticIndexDailyFetchByTradeDateResponse.newBuilder().setStatus("success").setFetchedItemsCount(0).build());
+
+        f.dispatch(indexQuoteMessage(1, params));
+        f.awaitResultAndExecutorDone();
+
+        ArgumentCaptor<DomesticIndexDailyFetchByTradeDateRequest> captor =
+                ArgumentCaptor.forClass(DomesticIndexDailyFetchByTradeDateRequest.class);
+        verify(f.indexService).fetchDomesticIndexDailyByTradeDate(captor.capture());
+        assertEquals(List.of("000009.SH", "000010.SH"), captor.getValue().getTsCodesList());
+        assertEquals("success", f.resultPayload().getString("status"));
+    }
+
+    @Test
+    void explicitIndexCodesShouldBeMappedIntoDateRangeRequest() throws Exception {
+        Fixture f = new Fixture();
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("start_date", "20261201");
+        params.put("end_date", "20261218");
+        params.put("index_batch_limit", 10);
+        params.put("ts_codes", "000009.sh,000010.SH");
+        when(f.paramResolver.resolveForExecution(anyString(), anyInt(), anyMap(), any())).thenReturn(params);
+        when(f.indexService.fetchDomesticIndexDailyAllByDateRange(any())).thenReturn(
+                DomesticIndexDailyFetchAllByDateRangeResponse.newBuilder().setStatus("success").setFetchedItemsCount(0).build());
+
+        f.dispatch(indexQuoteMessage(3, params));
+        f.awaitResultAndExecutorDone();
+
+        ArgumentCaptor<DomesticindexDailyFetchAllByDateRangeRequest> captor =
+                ArgumentCaptor.forClass(DomesticindexDailyFetchAllByDateRangeRequest.class);
+        verify(f.indexService).fetchDomesticIndexDailyAllByDateRange(captor.capture());
+        assertEquals(List.of("000009.SH", "000010.SH"), captor.getValue().getTsCodesList());
+        assertEquals("success", f.resultPayload().getString("status"));
+    }
+
+    @Test
+    void unknownIndexCodesShouldReportAllCodesAsInvalidParam() throws Exception {
+        Fixture f = new Fixture();
+        List<String> unknownCodes = IntStream.range(0, 1000)
+                .mapToObj(i -> String.format("BAD%04d.SH", i))
+                .toList();
+        String allUnknownCodes = String.join(",", unknownCodes);
+        String fullMessage = "指定指数代码不在本地指数名录: " + allUnknownCodes;
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("trade_date", "20261218");
+        params.put("index_batch_limit", 1000);
+        params.put("ts_codes", allUnknownCodes);
+        when(f.paramResolver.resolveForExecution(anyString(), anyInt(), anyMap(), any())).thenReturn(params);
+        when(f.indexService.fetchDomesticIndexDailyByTradeDate(any())).thenReturn(
+                DomesticIndexDailyFetchByTradeDateResponse.newBuilder().setStatus("failure")
+                        .setFetchedItemsCount(DomesticIndexFetchServiceImpl.INVALID_TS_CODES_RESULT)
+                        .setMessage(fullMessage).build());
+
+        f.dispatch(indexQuoteMessage(1, params));
+        f.awaitResultAndExecutorDone();
+
+        JSONObject result = f.resultPayload();
+        assertEquals("failure", result.getString("status"));
+        assertEquals(fullMessage, result.getString("message"),
+                "1000 个名录外代码超过 8000 字符时也必须完整写入任务消息");
+        JSONObject errorDetail = result.getJSONObject("error_detail");
+        assertEquals("INVALID_PARAM", errorDetail.getString("errorCategory"));
+        assertEquals("ts_codes", errorDetail.getString("parameter"));
+        assertEquals(fullMessage.substring(0, 500), errorDetail.getString("errorSummary"),
+                "错误摘要仍沿用 500 字符上限，完整代码由任务消息保存");
+        verify(f.indexService, times(1)).fetchDomesticIndexDailyByTradeDate(any());
+    }
+
+    @Test
+    void blankCodeElementShouldBeRejectedBeforeCallingIndexService() throws Exception {
+        Fixture f = new Fixture();
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("trade_date", "20261218");
+        params.put("index_batch_limit", 10);
+        params.put("ts_codes", "000009.SH,,000010.SH");
+        when(f.paramResolver.resolveForExecution(anyString(), anyInt(), anyMap(), any())).thenReturn(params);
+
+        f.dispatch(indexQuoteMessage(1, params));
+        f.awaitResultAndExecutorDone();
+
+        JSONObject result = f.resultPayload();
+        assertEquals("failure", result.getString("status"));
+        assertEquals("INVALID_PARAM", result.getJSONObject("error_detail").getString("errorCategory"));
+        assertTrue(result.getString("message").contains("空白指数代码"), result.toJSONString());
+        verify(f.indexService, never()).fetchDomesticIndexDailyByTradeDate(any());
     }
 
     @Test

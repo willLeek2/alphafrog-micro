@@ -9,6 +9,7 @@ import world.willfrog.alphafrogmicro.common.fetchcatalog.FetchCatalogConfigLoade
 import world.willfrog.alphafrogmicro.common.fetchcatalog.TaskSetVariantConfig;
 import world.willfrog.alphafrogmicro.common.fetchcatalog.TaskVariantConfig;
 import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig;
+import world.willfrog.alphafrogmicro.common.utils.TsCodeListParser;
 
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -109,17 +110,19 @@ public class AdminFetchJobExpansionService {
         List<LeafTask> result = new ArrayList<>();
         for (int i = 0; i < tasks.size(); i++) {
             Map<String, Object> raw = tasks.get(i);
-            LeafTask leaf = normalizeSingleTask(raw, i, errors);
-            if (leaf == null) {
+            LeafTask normalized = normalizeSingleTask(raw, i, errors);
+            if (normalized == null) {
                 continue;
             }
-            leaf.sourceKind = sourceKind;
-            leaf.sourceIndex = i;
-            leaf.sourceScope = "tasks[" + i + "]";
-            leaf.paramsSummary = buildParamsSummary(leaf.taskName, leaf.taskParams);
-            leaf.inputParams = JSONObject.toJSONString(raw);
-            leaf.dispatchPayload = buildDispatchPayload(leaf.taskUuid, leaf.taskName, leaf.taskSubType, leaf.taskParams);
-            result.add(leaf);
+            for (LeafTask leaf : splitExplicitIndexCodeBatches(normalized)) {
+                leaf.sourceKind = sourceKind;
+                leaf.sourceIndex = i;
+                leaf.sourceScope = "tasks[" + i + "]";
+                leaf.paramsSummary = buildParamsSummary(leaf.taskName, leaf.taskParams);
+                leaf.inputParams = JSONObject.toJSONString(raw);
+                leaf.dispatchPayload = buildDispatchPayload(leaf.taskUuid, leaf.taskName, leaf.taskSubType, leaf.taskParams);
+                result.add(leaf);
+            }
         }
         return result;
     }
@@ -282,41 +285,63 @@ public class AdminFetchJobExpansionService {
                 }
             }
             case "index_batches" -> {
-                // index_batches: 按本地指数分批展开，使用 index_offset/index_batch_limit 区分于 TuShare 分页的 offset/limit
-                int baseOffset = getIntValue(baseParams.get("index_offset"), getIntValue(baseParams.get("offset"), 0));
                 int batchSize = readIndexBatchSize(baseParams);
-                int indexCountLimit = getIntValue(baseParams.get("index_count_limit"), batchSize);
-                if (indexCountLimit <= 0) indexCountLimit = batchSize;
-                int batchCount = (indexCountLimit + batchSize - 1) / batchSize;
-                for (int b = 0; b < batchCount; b++) {
-                    Map<String, Object> p = new LinkedHashMap<>(baseParams);
-                    p.put("index_offset", baseOffset + b * batchSize);
-                    p.put("index_batch_limit", batchSize);
-                    expandedParamsList.add(p);
-                }
-            }
-            case "trade_dates_with_index_batches" -> {
-                // trade_dates_with_index_batches: 交易日 x 本地指数批次笛卡尔积展开
-                @SuppressWarnings("unchecked")
-                Map<String, Object> tradeDates = (Map<String, Object>) working.get("trade_dates");
-                List<LocalDate> dates = expandTradeDates(tradeDates, index);
-                int baseOffset = getIntValue(baseParams.get("index_offset"), getIntValue(baseParams.get("offset"), 0));
-                int batchSize = readIndexBatchSize(baseParams);
-                int indexCountLimit = getIntValue(baseParams.get("index_count_limit"), batchSize);
-                if (indexCountLimit <= 0) indexCountLimit = batchSize;
-                int batchCount = (indexCountLimit + batchSize - 1) / batchSize;
-                for (LocalDate d : dates) {
+                List<List<String>> explicitBatches = explicitIndexCodeBatches(taskName, baseParams, batchSize);
+                if (explicitBatches != null) {
+                    for (List<String> codes : explicitBatches) {
+                        Map<String, Object> p = new LinkedHashMap<>(baseParams);
+                        applyExplicitIndexCodeBatch(p, codes, batchSize);
+                        expandedParamsList.add(p);
+                    }
+                } else {
+                    // 未提供清单时保持原有位置切片：index_offset/index_batch_limit 区别于 TuShare 分页的 offset/limit
+                    int baseOffset = getIntValue(baseParams.get("index_offset"), getIntValue(baseParams.get("offset"), 0));
+                    int indexCountLimit = getIntValue(baseParams.get("index_count_limit"), batchSize);
+                    if (indexCountLimit <= 0) indexCountLimit = batchSize;
+                    int batchCount = (indexCountLimit + batchSize - 1) / batchSize;
                     for (int b = 0; b < batchCount; b++) {
                         Map<String, Object> p = new LinkedHashMap<>(baseParams);
-                        p.put("trade_date", dateToString(d));
                         p.put("index_offset", baseOffset + b * batchSize);
                         p.put("index_batch_limit", batchSize);
                         expandedParamsList.add(p);
                     }
                 }
             }
+            case "trade_dates_with_index_batches" -> {
+                // trade_dates_with_index_batches: 交易日 x 指数代码批次笛卡尔积展开
+                @SuppressWarnings("unchecked")
+                Map<String, Object> tradeDates = (Map<String, Object>) working.get("trade_dates");
+                List<LocalDate> dates = expandTradeDates(tradeDates, index);
+                int batchSize = readIndexBatchSize(baseParams);
+                List<List<String>> explicitBatches = explicitIndexCodeBatches(taskName, baseParams, batchSize);
+                if (explicitBatches != null) {
+                    for (LocalDate d : dates) {
+                        for (List<String> codes : explicitBatches) {
+                            Map<String, Object> p = new LinkedHashMap<>(baseParams);
+                            p.put("trade_date", dateToString(d));
+                            applyExplicitIndexCodeBatch(p, codes, batchSize);
+                            expandedParamsList.add(p);
+                        }
+                    }
+                } else {
+                    // 未提供清单时保持交易日 x 本地指数位置批次笛卡尔积展开
+                    int baseOffset = getIntValue(baseParams.get("index_offset"), getIntValue(baseParams.get("offset"), 0));
+                    int indexCountLimit = getIntValue(baseParams.get("index_count_limit"), batchSize);
+                    if (indexCountLimit <= 0) indexCountLimit = batchSize;
+                    int batchCount = (indexCountLimit + batchSize - 1) / batchSize;
+                    for (LocalDate d : dates) {
+                        for (int b = 0; b < batchCount; b++) {
+                            Map<String, Object> p = new LinkedHashMap<>(baseParams);
+                            p.put("trade_date", dateToString(d));
+                            p.put("index_offset", baseOffset + b * batchSize);
+                            p.put("index_batch_limit", batchSize);
+                            expandedParamsList.add(p);
+                        }
+                    }
+                }
+            }
             case "date_range_with_index_batches" -> {
-                // date_range_with_index_batches: 固定日期范围 x 本地指数批次笛卡尔积展开
+                // date_range_with_index_batches: 固定日期范围 x 指数代码批次笛卡尔积展开
                 @SuppressWarnings("unchecked")
                 Map<String, Object> dateRange = (Map<String, Object>) working.get("date_range");
                 if (dateRange == null) {
@@ -327,18 +352,30 @@ public class AdminFetchJobExpansionService {
                 if (startDateRaw == null || endDateRaw == null) {
                     throw new IllegalArgumentException(scope + " date_range_with_index_batches 模式需要 start_date 和 end_date");
                 }
-                int baseOffset = getIntValue(baseParams.get("index_offset"), getIntValue(baseParams.get("offset"), 0));
                 int batchSize = readIndexBatchSize(baseParams);
-                int indexCountLimit = getIntValue(baseParams.get("index_count_limit"), batchSize);
-                if (indexCountLimit <= 0) indexCountLimit = batchSize;
-                int batchCount = (indexCountLimit + batchSize - 1) / batchSize;
-                for (int b = 0; b < batchCount; b++) {
-                    Map<String, Object> p = new LinkedHashMap<>(baseParams);
-                    p.put("start_date", String.valueOf(startDateRaw));
-                    p.put("end_date", String.valueOf(endDateRaw));
-                    p.put("index_offset", baseOffset + b * batchSize);
-                    p.put("index_batch_limit", batchSize);
-                    expandedParamsList.add(p);
+                List<List<String>> explicitBatches = explicitIndexCodeBatches(taskName, baseParams, batchSize);
+                if (explicitBatches != null) {
+                    for (List<String> codes : explicitBatches) {
+                        Map<String, Object> p = new LinkedHashMap<>(baseParams);
+                        p.put("start_date", String.valueOf(startDateRaw));
+                        p.put("end_date", String.valueOf(endDateRaw));
+                        applyExplicitIndexCodeBatch(p, codes, batchSize);
+                        expandedParamsList.add(p);
+                    }
+                } else {
+                    // 未提供清单时保持固定日期范围 x 本地指数位置批次笛卡尔积展开
+                    int baseOffset = getIntValue(baseParams.get("index_offset"), getIntValue(baseParams.get("offset"), 0));
+                    int indexCountLimit = getIntValue(baseParams.get("index_count_limit"), batchSize);
+                    if (indexCountLimit <= 0) indexCountLimit = batchSize;
+                    int batchCount = (indexCountLimit + batchSize - 1) / batchSize;
+                    for (int b = 0; b < batchCount; b++) {
+                        Map<String, Object> p = new LinkedHashMap<>(baseParams);
+                        p.put("start_date", String.valueOf(startDateRaw));
+                        p.put("end_date", String.valueOf(endDateRaw));
+                        p.put("index_offset", baseOffset + b * batchSize);
+                        p.put("index_batch_limit", batchSize);
+                        expandedParamsList.add(p);
+                    }
                 }
             }
             case "fund_batches" -> {
@@ -751,6 +788,55 @@ public class AdminFetchJobExpansionService {
         } catch (NumberFormatException e) {
             return defaultValue;
         }
+    }
+
+    /** 将直接提交的 index_quote 叶子任务按显式代码清单继续拆批；其他任务保持原样。 */
+    private List<LeafTask> splitExplicitIndexCodeBatches(LeafTask normalized) {
+        int batchSize = readIndexBatchSize(normalized.taskParams);
+        List<List<String>> batches = explicitIndexCodeBatches(normalized.taskName, normalized.taskParams, batchSize);
+        if (batches == null) {
+            return List.of(normalized);
+        }
+        List<LeafTask> result = new ArrayList<>();
+        for (List<String> codes : batches) {
+            LeafTask leaf = new LeafTask();
+            leaf.taskUuid = normalized.taskUuid;
+            leaf.taskName = normalized.taskName;
+            leaf.taskSubType = normalized.taskSubType;
+            leaf.taskParams = new LinkedHashMap<>(normalized.taskParams);
+            applyExplicitIndexCodeBatch(leaf.taskParams, codes, batchSize);
+            result.add(leaf);
+        }
+        return result;
+    }
+
+    /**
+     * 显式清单优先于本地位置切片。清单只决定批次内容，不再被 index_offset/index_count_limit 截断；
+     * 每批大小仍由 index_batch_limit 控制。
+     */
+    private List<List<String>> explicitIndexCodeBatches(String taskName, Map<String, Object> baseParams, int batchSize) {
+        if (!"index_quote".equals(taskName)) {
+            return null;
+        }
+        List<String> codes = TsCodeListParser.normalize(baseParams.get("ts_codes"));
+        if (codes == null) {
+            return null;
+        }
+        if (batchSize <= 0) {
+            throw new IllegalArgumentException("index_batch_limit 必须大于 0");
+        }
+        List<List<String>> batches = new ArrayList<>();
+        for (int from = 0; from < codes.size(); from += batchSize) {
+            int to = Math.min(codes.size(), from + batchSize);
+            batches.add(List.copyOf(codes.subList(from, to)));
+        }
+        return batches;
+    }
+
+    private void applyExplicitIndexCodeBatch(Map<String, Object> params, List<String> codes, int batchSize) {
+        params.put("ts_codes", String.join(",", codes));
+        params.put("index_batch_limit", batchSize);
+        params.remove("index_count_limit");
     }
 
     /**

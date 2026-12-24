@@ -15,6 +15,7 @@ import com.alibaba.ttl.threadpool.TtlExecutors;
 import org.springframework.beans.factory.annotation.Value;
 import world.willfrog.alphafrogmicro.common.lane.LaneQueueNames;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
+import world.willfrog.alphafrogmicro.common.utils.TsCodeListParser;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.DomesticFetchRabbitConfig;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagAnnouncementFetchJob;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagResearchReportFetchJob;
@@ -568,8 +569,15 @@ public class FetchTopicConsumer {
                                         .setApiOffsetStart(num(p, "api_offset_start"))
                                         .setApiOffsetEnd(num(p, "api_offset_end"))
                                         .setApiOffsetStep(num(p, "api_offset_step"))
+                                        .addAllTsCodes(explicitTsCodes(p))
                                         .build();
-                        result = domesticIndexFetchService.fetchDomesticIndexDailyByTradeDate(request).getFetchedItemsCount();
+                        DomesticIndexDailyFetchByTradeDateResponse response =
+                                domesticIndexFetchService.fetchDomesticIndexDailyByTradeDate(request);
+                        if (response.getFetchedItemsCount() == DomesticIndexFetchServiceImpl.INVALID_TS_CODES_RESULT) {
+                            throw new FetchTaskValidationException(FetchErrorCategory.INVALID_PARAM, "ts_codes",
+                                    response.getMessage().isBlank() ? "指定指数代码不在本地指数名录" : response.getMessage());
+                        }
+                        result = response.getFetchedItemsCount();
                     } else if (taskSubType == 2 || taskSubType == 3) {
                         long startDate = dateToTs(p.get("start_date"));
                         long endDate = dateToTs(p.get("end_date"));
@@ -581,8 +589,15 @@ public class FetchTopicConsumer {
                                         .setApiOffsetStart(num(p, "api_offset_start"))
                                         .setApiOffsetEnd(num(p, "api_offset_end"))
                                         .setApiOffsetStep(num(p, "api_offset_step"))
+                                        .addAllTsCodes(explicitTsCodes(p))
                                         .build();
-                        result = domesticIndexFetchService.fetchDomesticIndexDailyAllByDateRange(request).getFetchedItemsCount();
+                        DomesticIndexDailyFetchAllByDateRangeResponse response =
+                                domesticIndexFetchService.fetchDomesticIndexDailyAllByDateRange(request);
+                        if (response.getFetchedItemsCount() == DomesticIndexFetchServiceImpl.INVALID_TS_CODES_RESULT) {
+                            throw new FetchTaskValidationException(FetchErrorCategory.INVALID_PARAM, "ts_codes",
+                                    response.getMessage().isBlank() ? "指定指数代码不在本地指数名录" : response.getMessage());
+                        }
+                        result = response.getFetchedItemsCount();
                     } else {
                         result = -1;
                     }
@@ -1440,6 +1455,9 @@ public class FetchTopicConsumer {
             case -4:
                 return failureOutcome(ctx, taskName, FetchErrorCategory.UNEXPECTED_EXTERNAL_RESPONSE,
                         "上游返回非零错误码（结果码 -4）", null, null, null, null, true);
+            case DomesticIndexFetchServiceImpl.INVALID_TS_CODES_RESULT:
+                return failureOutcome(ctx, taskName, FetchErrorCategory.INVALID_PARAM,
+                        "指定指数代码不在本地指数名录（结果码 -5）", null, null, null, null, false);
             default:
                 return failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
                         "任务执行失败（结果码 " + result + "）", null, null, null, null, false);
@@ -1556,6 +1574,9 @@ public class FetchTopicConsumer {
         o.errorDetail = errorDetail(e.getCategory(), summary,
                 defaultDataSource(taskName), null, paramsSummaryFor(ctx),
                 null, null, now, attemptNoFor(ctx), false);
+        if (e.getParamName() != null) {
+            o.errorDetail.put("parameter", e.getParamName());
+        }
         o.persistTrace = false;
         return o;
     }
@@ -1724,7 +1745,8 @@ public class FetchTopicConsumer {
         payload.put("fetched_items_count", outcome.fetchedItemsCount);
         payload.put("completion_status", outcome.completionStatus);
         if (outcome.message != null && !outcome.message.isBlank()) {
-            payload.put("message", truncateMessage(outcome.message, ctx));
+            payload.put("message", shouldPreserveFullValidationMessage(outcome.errorDetail)
+                    ? FetchRedaction.redact(outcome.message) : truncateMessage(outcome.message, ctx));
         }
         if (outcome.errorDetail != null) {
             payload.put("error_detail", outcome.errorDetail);
@@ -1740,6 +1762,16 @@ public class FetchTopicConsumer {
         }
         payload.put("updated_at", System.currentTimeMillis());
         sendResultPayload(taskUuid, payload);
+    }
+
+    /**
+     * 指数代码清单的错误必须在任务详情中列出全部名录外代码，不能只保留前 8000 个字符。
+     * 其他结果仍按原有日志长度上限截断；这里只豁免清单参数校验消息，并继续做凭据脱敏。
+     */
+    private boolean shouldPreserveFullValidationMessage(JSONObject errorDetail) {
+        return errorDetail != null
+                && FetchErrorCategory.INVALID_PARAM.name().equals(errorDetail.getString("errorCategory"))
+                && "ts_codes".equals(errorDetail.getString("parameter"));
     }
 
     private String truncateMessage(String message, FetchTaskContext ctx) {
@@ -1807,6 +1839,16 @@ public class FetchTopicConsumer {
 
     private String blankToNull(String value) {
         return value == null || value.isBlank() ? null : value;
+    }
+
+    /** 与任务展开端共用同一套代码清单解析规则，避免 resolved_params 绕过目录校验后行为不一致。 */
+    private List<String> explicitTsCodes(Map<String, Object> params) {
+        try {
+            List<String> codes = TsCodeListParser.normalize(params.get("ts_codes"));
+            return codes == null ? List.of() : codes;
+        } catch (IllegalArgumentException e) {
+            throw new FetchTaskValidationException(FetchErrorCategory.INVALID_PARAM, "ts_codes", e.getMessage());
+        }
     }
 
     private List<String> toStringList(Object raw) {

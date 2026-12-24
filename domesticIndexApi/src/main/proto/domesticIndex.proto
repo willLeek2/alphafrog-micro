@@ -227,11 +227,13 @@ message DomesticIndexDailyFetchByTradeDateRequest {
   int32 apiOffsetStart = 6; // TuShare 分页起始 offset
   int32 apiOffsetEnd = 7;   // TuShare 分页结束 offset
   int32 apiOffsetStep = 8;  // TuShare 分页步长
+  repeated string tsCodes = 9; // 可选的显式指数代码清单；非空时不再按本地位置切片取代码
 }
 
 message DomesticIndexDailyFetchByTradeDateResponse {
   string status = 1;
   int32 fetchedItemsCount = 2;
+  string message = 3; // 参数校验失败时的可读原因，成功时为空
 }
 
 // 按照指定交易日范围爬取所有指数行情
@@ -245,11 +247,13 @@ message DomesticindexDailyFetchAllByDateRangeRequest {
   int32 apiOffsetStart = 7; // TuShare 分页起始 offset
   int32 apiOffsetEnd = 8;   // TuShare 分页结束 offset
   int32 apiOffsetStep = 9;  // TuShare 分页步长
+  repeated string tsCodes = 10; // 可选的显式指数代码清单；非空时不再按本地位置切片取代码
 }
 
 message DomesticIndexDailyFetchAllByDateRangeResponse {
   string status = 1;
   int32 fetchedItemsCount = 2;
+  string message = 3; // 参数校验失败时的可读原因，成功时为空
 }
 
 // 按照交易日范围爬取指数成分股

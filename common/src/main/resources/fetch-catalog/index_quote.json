@@ -12,6 +12,7 @@
         "trade_date"
       ],
       "optionalParams": [
+        "ts_codes",
         "index_offset",
         "index_batch_limit",
         "api_offset_start",
@@ -24,6 +25,12 @@
           "description": "目标交易日，格式 yyyyMMdd，直接传给 TuShare",
           "type": "string",
           "format": "yyyyMMdd",
+          "default": null
+        },
+        "ts_codes": {
+          "label": "指定指数代码清单",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "type": "string",
           "default": null
         },
         "index_offset": {
@@ -70,6 +77,7 @@
         "end_date"
       ],
       "optionalParams": [
+        "ts_codes",
         "index_offset",
         "index_batch_limit",
         "api_offset_start",
@@ -89,6 +97,12 @@
           "description": "日期范围的结束日期，格式 yyyyMMdd",
           "type": "string",
           "format": "yyyyMMdd",
+          "default": null
+        },
+        "ts_codes": {
+          "label": "指定指数代码清单",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "type": "string",
           "default": null
         },
         "index_offset": {
@@ -135,6 +149,7 @@
         "end_date"
       ],
       "optionalParams": [
+        "ts_codes",
         "index_offset",
         "index_batch_limit",
         "api_offset_start",
@@ -154,6 +169,12 @@
           "description": "历史数据初始化的结束日期，格式 yyyyMMdd",
           "type": "string",
           "format": "yyyyMMdd",
+          "default": null
+        },
+        "ts_codes": {
+          "label": "指定指数代码清单",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "type": "string",
           "default": null
         },
         "index_offset": {
@@ -205,6 +226,7 @@
         "trade_dates"
       ],
       "optionalParams": [
+        "ts_codes",
         "index_offset",
         "index_batch_limit",
         "index_count_limit",
@@ -225,6 +247,12 @@
           "description": "交易日范围的结束日期，格式 yyyyMMdd",
           "type": "string",
           "format": "yyyyMMdd",
+          "default": null
+        },
+        "ts_codes": {
+          "label": "指定指数代码清单",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "type": "string",
           "default": null
         },
         "index_offset": {
@@ -278,6 +306,7 @@
       "expandStrategy": "index_batches",
       "requiredParams": [],
       "optionalParams": [
+        "ts_codes",
         "index_offset",
         "index_batch_limit",
         "index_count_limit",
@@ -286,6 +315,12 @@
         "api_offset_step"
       ],
       "paramDefs": {
+        "ts_codes": {
+          "label": "指定指数代码清单",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "type": "string",
+          "default": null
+        },
         "index_offset": {
           "label": "本地指数起始偏移",
           "description": "从本地指数库选取指数代码的起始偏移量",
@@ -339,6 +374,7 @@
         "date_range"
       ],
       "optionalParams": [
+        "ts_codes",
         "index_offset",
         "index_batch_limit",
         "index_count_limit",
@@ -359,6 +395,12 @@
           "description": "日期范围的结束日期，格式 yyyyMMdd",
           "type": "string",
           "format": "yyyyMMdd",
+          "default": null
+        },
+        "ts_codes": {
+          "label": "指定指数代码清单",
+          "description": "可选，逗号分隔的指数代码。系统去掉两端空白、统一大写并按首次出现顺序去重；提供清单时忽略 index_offset/index_count_limit，按 index_batch_limit 分批，建议大清单每批不超过 400 个。名录外代码会使所在叶子失败",
+          "type": "string",
           "default": null
         },
         "index_offset": {

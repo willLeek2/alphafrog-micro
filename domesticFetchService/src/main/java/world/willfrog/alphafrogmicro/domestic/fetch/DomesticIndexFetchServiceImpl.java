@@ -7,12 +7,14 @@ import org.apache.dubbo.config.annotation.DubboService;
 import org.springframework.stereotype.Service;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.IndexInfoDao;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
+import world.willfrog.alphafrogmicro.common.utils.TsCodeListParser;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.DomesticIndexStoreUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.TuShareRequestUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.TuShareResponseUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.*;
 import world.willfrog.alphafrogmicro.domestic.idl.DubboDomesticIndexFetchServiceTriple.*;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +28,9 @@ import java.util.Map;
 @DubboService
 @Slf4j
 public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImplBase {
+
+    /** 显式清单中含有本地指数名录外代码；消费端据此归类为 INVALID_PARAM。 */
+    static final int INVALID_TS_CODES_RESULT = -5;
 
     private final TuShareRequestUtils tuShareRequestUtils;
     private final DomesticIndexStoreUtils domesticIndexStoreUtils;
@@ -152,14 +157,27 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
             DomesticIndexDailyFetchByTradeDateRequest request
     ) {
 
-        // 从本地数据源中获得所有要爬取的指数（优先使用 indexOffset/indexLimit，兼容旧字段）
-        int indexOffset = request.getIndexOffset();
-        int indexLimit = request.getIndexLimit();
-        if (indexLimit <= 0) {
-            indexOffset = request.getOffset();
-            indexLimit = request.getLimit();
+        List<String> allTsCode;
+        if (request.getTsCodesCount() > 0) {
+            // 显式清单用于补抓尚无本地日线的指数，不能再套“已有日线”的位置过滤。
+            allTsCode = TsCodeListParser.normalize(request.getTsCodesList());
+            List<String> invalidTsCodes = findUnknownTsCodes(allTsCode);
+            if (!invalidTsCodes.isEmpty()) {
+                String message = "指定指数代码不在本地指数名录: " + String.join(",", invalidTsCodes);
+                log.warn(message);
+                return DomesticIndexDailyFetchByTradeDateResponse.newBuilder().setStatus("failure")
+                        .setFetchedItemsCount(INVALID_TS_CODES_RESULT).setMessage(message).build();
+            }
+        } else {
+            // 未提供清单时完整保留原有位置切片和已有行情过滤。
+            int indexOffset = request.getIndexOffset();
+            int indexLimit = request.getIndexLimit();
+            if (indexLimit <= 0) {
+                indexOffset = request.getOffset();
+                indexLimit = request.getLimit();
+            }
+            allTsCode = indexInfoDao.getAllIndexInfoTsCodesWithDaily(indexOffset, indexLimit);
         }
-        List<String> allTsCode = indexInfoDao.getAllIndexInfoTsCodesWithDaily(indexOffset, indexLimit);
 
         if (allTsCode.isEmpty()) {
             log.error("No index info found with daily data in the database.");
@@ -224,14 +242,27 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
 
         long startDateTimestamp = request.getStartDate();
         long endDateTimestamp = request.getEndDate();
-        int indexOffset = request.getIndexOffset();
-        int indexLimit = request.getIndexLimit();
-        if (indexLimit <= 0) {
-            indexOffset = request.getOffset();
-            indexLimit = request.getLimit();
+        List<String> allTsCode;
+        if (request.getTsCodesCount() > 0) {
+            // 显式清单用于补抓尚无本地日线的指数，不能再套“已有日线”的位置过滤。
+            allTsCode = TsCodeListParser.normalize(request.getTsCodesList());
+            List<String> invalidTsCodes = findUnknownTsCodes(allTsCode);
+            if (!invalidTsCodes.isEmpty()) {
+                String message = "指定指数代码不在本地指数名录: " + String.join(",", invalidTsCodes);
+                log.warn(message);
+                return DomesticIndexDailyFetchAllByDateRangeResponse.newBuilder().setStatus("failure")
+                        .setFetchedItemsCount(INVALID_TS_CODES_RESULT).setMessage(message).build();
+            }
+        } else {
+            // 未提供清单时完整保留原有位置切片和已有行情过滤。
+            int indexOffset = request.getIndexOffset();
+            int indexLimit = request.getIndexLimit();
+            if (indexLimit <= 0) {
+                indexOffset = request.getOffset();
+                indexLimit = request.getLimit();
+            }
+            allTsCode = indexInfoDao.getAllIndexInfoTsCodesWithDaily(indexOffset, indexLimit);
         }
-
-        List<String> allTsCode = indexInfoDao.getAllIndexInfoTsCodesWithDaily(indexOffset, indexLimit);
 
         if (allTsCode.isEmpty()) {
             log.error("No index info found with daily data in the database.");
@@ -282,6 +313,17 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
 
         return DomesticIndexDailyFetchAllByDateRangeResponse.newBuilder()
                 .setStatus("success").setFetchedItemsCount(_counter).build();
+    }
+
+    /** 在任何上游请求之前找出本批全部名录外代码，避免只报告第一个问题代码。 */
+    private List<String> findUnknownTsCodes(List<String> tsCodes) {
+        List<String> unknown = new ArrayList<>();
+        for (String tsCode : tsCodes) {
+            if (indexInfoDao.getIndexInfoByTsCode(tsCode, 1, 0).isEmpty()) {
+                unknown.add(tsCode);
+            }
+        }
+        return unknown;
     }
 
     /**
