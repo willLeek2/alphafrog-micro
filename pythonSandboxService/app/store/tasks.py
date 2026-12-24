@@ -85,12 +85,16 @@ def list_queued_tasks(conn, *, limit: int = 1000) -> List[Task]:
 
 
 def list_inflight_image_refs(conn) -> List[str]:
-    """排队中与运行中的任务正在引用的镜像引用（去重）。镜像清理脚本据此决定哪些镜像不能删。"""
+    """排队中与运行中的任务正在引用的镜像引用（去重）。镜像清理脚本据此决定哪些镜像不能删。
+
+    云端任务的引用形如 ``aliyun:<地域>:<模板>``，不是本机 Docker 镜像，不参与镜像清理。
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT DISTINCT runtime_image_ref FROM alphafrog_sandbox_task
             WHERE status IN ('QUEUED', 'RUNNING') AND runtime_image_ref IS NOT NULL
+              AND runtime_image_ref NOT LIKE 'aliyun:%'
             """
         )
         return [row[0] for row in cur.fetchall()]

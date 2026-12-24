@@ -184,8 +184,16 @@ def copy_file_to_container(session, source, dest_path: str) -> None:
     * an existing file at ``dest_path`` is REPLACED (tar extraction
       overwrites), so re-staging never degrades into append/partial
       writes.
+
+    Non-Docker sessions (the Aliyun cloud session in ``app/cloud/session.py``)
+    expose ``copy_file_to_remote``; when present it does the copy instead of
+    the Docker ``put_archive`` path below.
     """
     source = Path(source)
+    remote_copy = getattr(session, "copy_file_to_remote", None)
+    if callable(remote_copy):
+        remote_copy(source, posixpath.normpath(dest_path))
+        return
     container = _session_container(session)
     if container is None:
         raise NonRootContractError(

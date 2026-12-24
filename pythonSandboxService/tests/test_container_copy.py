@@ -360,7 +360,9 @@ class ProductionSourceScanTest(unittest.TestCase):
     # legacy 分支（effective_output_limits 为 None 的兼容路径）登记：
     # app/sandbox_runner.py 里恰好两处 ``session.run(``。数字变化必须
     # 有意识地更新这里，防止 root 旁路悄悄扩张。
-    _RUN_ALLOWLIST = {"sandbox_runner.py": 2}
+    # providers/aliyun.py 里的一处是 e2b 开发包的 ``handle.commands.run(``（云端
+    # 执行一条命令），不是 llm-sandbox 的 ``session.run``；CloudSession.run 只抛错。
+    _RUN_ALLOWLIST = {"sandbox_runner.py": 2, "aliyun.py": 1}
 
     def _production_files(self):
         for path in sorted(self._APP_DIR.rglob("*.py")):

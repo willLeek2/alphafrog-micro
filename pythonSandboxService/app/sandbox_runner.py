@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 from llm_sandbox import SandboxSession
 from llm_sandbox.exceptions import SandboxTimeoutError
@@ -1799,11 +1799,18 @@ def run_in_open_session(
     persistent_workspace: str | None = None,
     collect_artifacts: bool = False,
     collect_artifact_max_bytes: int | None = None,
+    sampler_factory: Callable[[str], Callable[[], tuple[int, int]]] | None = None,
+    oom_check: Callable[[str], bool] | None = None,
+    environment_collector: Callable[..., ExecutionEnvironment] | None = None,
 ) -> dict:
     """Run one task inside an already-open session.
 
     每任务一个全新容器（P0-5 一任务一容器安全底线）：调用方负责容器生命
     周期——本函数返回后由调用方关闭并销毁容器，容器绝不在任务之间复用。
+
+    后三个关键字参数只给非 Docker 的会话（阿里云沙箱）使用：默认值都是本地
+    Docker 的行为——Docker 采样器、Docker 的 OOM 标记、Docker 镜像摘要核对。
+    云端会话没有 Docker 可查，由调用方传入自己的实现。
     """
     dataset_id_list = _normalize_dataset_ids(dataset_ids)
     timeout = timeout_seconds or config.execution_timeout_seconds
@@ -1823,7 +1830,10 @@ def run_in_open_session(
     collector = SandboxResourceUsageCollector(
         resource_class,
         usage_sampling_interval_millis or config.usage_sampling_interval_millis,
+        sampler_factory=sampler_factory,
     )
+    check_oom = oom_check or container_was_oom_killed
+    collect_environment = environment_collector or collect_runtime_environment
     collector.start(actual_container_id)
     workspace_created = False
     execution_error: Exception | None = None
@@ -1936,7 +1946,7 @@ def run_in_open_session(
             # container is never reused after the run.
             try:
                 t_post_install_start = time.monotonic()
-                recollected_environment = collect_runtime_environment(
+                recollected_environment = collect_environment(
                     container_id=actual_container_id, session=session,
                 ).model_copy(update={"inventory_complete": False})
                 container_env_path = os.path.join(
@@ -2068,7 +2078,7 @@ def run_in_open_session(
         )
         artifact_bytes_written = _read_runtime_size(session, task_workspace + "/artifacts")
         temporary_bytes_written = _read_task_temporary_bytes(session, task_workspace)
-        oom_killed = container_was_oom_killed(actual_container_id)
+        oom_killed = check_oom(actual_container_id)
         # D11 (task #108): an OBSERVED cancel keeps the CANCELED exit reason
         # even if the container also shows an OOM mark — the cancellation is
         # the evidenced terminal cause (the OOM mark may be stale/container-

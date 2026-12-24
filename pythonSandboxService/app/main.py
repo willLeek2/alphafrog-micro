@@ -72,6 +72,9 @@ from .runtime_image_verify import (
     verify_runtime_image_platform,
 )
 from .sandbox_runner import run_in_sandbox
+from .backend_policy import decide_backend, measure_inputs
+from .cloud.executor import InputTooLargeForCloudError, run_in_cloud_sandbox
+from .cloud.settings import ALIYUN_IMAGE_PREFIX, load_cloud_settings
 from .archive_pack import reap_restore_staging_dirs
 from .security import (
     WorkspaceMount,
@@ -122,6 +125,9 @@ logger = logging.getLogger(__name__)
 
 config = load_config()
 dynamic_config = DynamicSandboxConfig(config)
+# 平台 04：阿里云沙箱的机器级连接设置（钥匙、地域、模板）只在启动时读一次；
+# 缺任何一项时 decide_backend 都会把任务留在本地 Docker。
+cloud_settings = load_cloud_settings()
 
 
 def build_task_store(sandbox_config: SandboxConfig) -> DurableTaskStore | None:
@@ -744,8 +750,23 @@ async def _process_task_inner(task: Task, worker_id: int):
                     f" {task.request.workspace_id}: {error}"
                 ) from error
             workspace_mount = WorkspaceMount(host_dir=str(host_dir), labels=identity_labels)
+        # 平台 04：按冻结值分流。云端任务的沙箱编号在创建后立即由回调落库（见
+        # run_in_cloud_sandbox），不受工作区是否为空、后续执行是否报错的影响。
+        is_cloud_task = task.runtime_image_ref.startswith(ALIYUN_IMAGE_PREFIX)
+        runner = run_in_cloud_sandbox if is_cloud_task else run_in_sandbox
+        cloud_kwargs = (
+            {
+                "cloud_settings": cloud_settings,
+                "archive_limits": dynamic_config.archive_snapshot(),
+                "on_sandbox_created": lambda sandbox_id: task_store.record_container_id(
+                    task.task_id, sandbox_id
+                ),
+            }
+            if is_cloud_task
+            else {}
+        )
         result_dict = await asyncio.to_thread(
-            run_in_sandbox,
+            runner,
             config,
             task.task_id,
             task.request.dataset_ids or [],
@@ -764,8 +785,9 @@ async def _process_task_inner(task: Task, worker_id: int):
                 else {}
             ),
             **collect_kwargs,
+            **cloud_kwargs,
         )
-        if workspace_mount is not None:
+        if workspace_mount is not None and not is_cloud_task:
             await asyncio.to_thread(
                 task_store.record_container_id,
                 task.task_id,
@@ -1267,6 +1289,42 @@ async def create_task(request: ExecuteRequest):
             request_fingerprint=early_decision.task.request_fingerprint,
         )
     task_id = str(uuid.uuid4())
+    # 平台 04：四步判定选执行后端并冻结进 runtime_image_ref。只有总开关是 aliyun
+    # 时才去统计宿主机文件体积（走线程，不阻塞事件循环）；判定结果执行期不再读热配置。
+    frozen_routing = dynamic_config.cloud_routing_snapshot()
+    if frozen_routing.get("executionBackend") == "aliyun":
+        stats_host_dir: str | None = None
+        if request.workspace_id:
+            try:
+                stats_host_dir = str(_workspace_directory(request.workspace_id))
+            except ValueError:
+                stats_host_dir = None
+        input_stats = await asyncio.to_thread(
+            measure_inputs, config, request.dataset_ids, request.paths_dataset_csv, stats_host_dir
+        )
+        try:
+            decision = decide_backend(
+                frozen_routing,
+                cloud_settings,
+                run_id=request.run_id,
+                operation_id=request.operation_id,
+                stats=input_stats,
+                max_entries=dynamic_config.archive_snapshot()["archiveMaxEntries"],
+            )
+        except InputTooLargeForCloudError as error:
+            raise HTTPException(status_code=400, detail=f"INPUT_TOO_LARGE_FOR_CLOUD: {error}") from error
+        # 判定为本地时不改写镜像引用，继续用启动期核对过的 Docker 镜像。
+        if decision.backend == "aliyun":
+            frozen_image_ref = decision.runtime_image_ref
+        logger.info(
+            "TASK_BACKEND_SELECTED task_id=%s backend=%s reason=%s image_ref=%s "
+            "routing_revision=%s dataset_files=%s dataset_max_bytes=%s workspace_files=%s "
+            "workspace_total_bytes=%s workspace_max_bytes=%s",
+            task_id, decision.backend, decision.reason, decision.runtime_image_ref or "-",
+            decision.routing_source_revision, input_stats.dataset_file_count,
+            input_stats.dataset_max_file_bytes, input_stats.workspace_file_count,
+            input_stats.workspace_total_bytes, input_stats.workspace_max_file_bytes,
+        )
     task = Task(
         task_id=task_id,
         status=TaskStatus.QUEUED,
