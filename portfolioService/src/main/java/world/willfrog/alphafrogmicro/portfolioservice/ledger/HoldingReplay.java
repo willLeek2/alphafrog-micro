@@ -1,12 +1,16 @@
 package world.willfrog.alphafrogmicro.portfolioservice.ledger;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
+import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioTradePo;
+import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 
 /**
  * 按交易日期和流水号重放买入、卖出，得到当前持仓。
@@ -17,6 +21,35 @@ public final class HoldingReplay {
     private static final BigDecimal DUST = new BigDecimal("0.0000005");
 
     private HoldingReplay() {
+    }
+
+    /**
+     * 把一个分仓的交易流水转成重放腿后重放；负持仓转成 400 业务异常，沿用现有提示文案。
+     * 调用方必须只传入同一个分仓的流水，两个分仓的流水不能混在一次重放里。
+     */
+    public static List<ReplayPosition> replayPortfolioTrades(List<PortfolioTradePo> trades) {
+        List<ReplayLeg> legs = new ArrayList<>();
+        for (PortfolioTradePo trade : trades) {
+            if (trade.getTradeDate() == null || trade.getQuantity() == null || trade.getPrice() == null) {
+                continue;
+            }
+            legs.add(new ReplayLeg(
+                    trade.getId() == null ? 0L : trade.getId(),
+                    trade.getSymbol(),
+                    trade.getSymbolType(),
+                    trade.getCurrency(),
+                    trade.getExchange(),
+                    LocalDate.parse(trade.getTradeDate()),
+                    trade.getEventType(),
+                    trade.getQuantity(),
+                    trade.getPrice()
+            ));
+        }
+        try {
+            return replay(legs);
+        } catch (NegativeHoldingException ex) {
+            throw new BizException(ResponseCode.PARAM_ERROR, ex.getMessage());
+        }
     }
 
     public static List<ReplayPosition> replay(List<ReplayLeg> legs) {

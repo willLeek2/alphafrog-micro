@@ -20,22 +20,23 @@
         <result property="settleDate" column="settle_date"/>
         <result property="note" column="note"/>
         <result property="payloadJson" column="payload_json"/>
+        <result property="siloId" column="silo_id"/>
         <result property="createdAt" column="created_at"/>
     </resultMap>
 
     <sql id="tradeColumns">
         id, portfolio_id, user_id, symbol, symbol_type, currency, event_type,
         quantity, price, fee, slippage, trade_date, trade_time, settle_date, note,
-        payload::text AS payload_json, created_at
+        payload::text AS payload_json, silo_id, created_at
     </sql>
 
     <insert id="insert" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
         INSERT INTO alphafrog_portfolio_trade
-        (portfolio_id, user_id, symbol, symbol_type, currency, event_type, quantity, price, fee, slippage,
+        (portfolio_id, user_id, silo_id, symbol, symbol_type, currency, event_type, quantity, price, fee, slippage,
          trade_date, trade_time, settle_date, note, payload)
         VALUES
-        (#{portfolioId}, #{userId}, #{symbol}, #{symbolType}, #{currency}, #{eventType}, #{quantity}, #{price},
-         #{fee}, #{slippage}, #{tradeDate}, #{tradeTime}, #{settleDate}, #{note}, CAST(#{payloadJson} AS jsonb))
+        (#{portfolioId}, #{userId}, #{siloId}, #{symbol}, #{symbolType}, #{currency}, #{eventType}, #{quantity},
+         #{price}, #{fee}, #{slippage}, #{tradeDate}, #{tradeTime}, #{settleDate}, #{note}, CAST(#{payloadJson} AS jsonb))
     </insert>
 
     <update id="update">
@@ -78,6 +79,7 @@
         FROM alphafrog_portfolio_trade
         WHERE portfolio_id = #{portfolioId}
           AND user_id = #{userId}
+          AND silo_id = #{siloId}
         ORDER BY trade_date ASC, id ASC
     </select>
 
@@ -86,6 +88,9 @@
         FROM alphafrog_portfolio_trade
         WHERE portfolio_id = #{portfolioId}
           AND user_id = #{userId}
+        <if test="siloId != null">
+            AND silo_id = #{siloId}
+        </if>
         <if test="fromDate != null and fromDate != ''">
             AND trade_date &gt;= #{fromDate}
         </if>
@@ -108,6 +113,9 @@
         FROM alphafrog_portfolio_trade
         WHERE portfolio_id = #{portfolioId}
           AND user_id = #{userId}
+        <if test="siloId != null">
+            AND silo_id = #{siloId}
+        </if>
         <if test="fromDate != null and fromDate != ''">
             AND trade_date &gt;= #{fromDate}
         </if>
@@ -120,5 +128,13 @@
         <if test="symbol != null and symbol != ''">
             AND symbol = #{symbol}
         </if>
+    </select>
+
+    <select id="countByPayloadField" resultType="long">
+        SELECT COUNT(1)
+        FROM alphafrog_portfolio_trade
+        WHERE portfolio_id = #{portfolioId}
+          AND silo_id = #{siloId}
+          AND payload -&gt;&gt; CAST(#{field} AS text) = #{value}
     </select>
 </mapper>

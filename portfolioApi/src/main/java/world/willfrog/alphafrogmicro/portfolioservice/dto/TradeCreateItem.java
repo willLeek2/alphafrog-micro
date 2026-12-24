@@ -50,4 +50,9 @@ public class TradeCreateItem {
     private String note;
 
     private String payloadJson;
+
+    /**
+     * 所属分仓。批量录入时每笔可以带；修改流水时带上表示要求改到该分仓，省略表示保持原分仓。
+     */
+    private String silo;
 }

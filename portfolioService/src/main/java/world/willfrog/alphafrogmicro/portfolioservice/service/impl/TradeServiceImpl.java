@@ -5,100 +5,117 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.portfolioservice.constants.PortfolioConstants;
-import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioHoldingPo;
-import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioPo;
+import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioCashFlowPo;
+import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioSiloPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioTradePo;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeCreateItem;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeCreateRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
+import world.willfrog.alphafrogmicro.portfolioservice.ledger.CashTimeline;
 import world.willfrog.alphafrogmicro.portfolioservice.ledger.HoldingReplay;
-import world.willfrog.alphafrogmicro.portfolioservice.ledger.MarketCalendarPolicy;
-import world.willfrog.alphafrogmicro.portfolioservice.ledger.NegativeHoldingException;
-import world.willfrog.alphafrogmicro.portfolioservice.ledger.QuoteRules;
-import world.willfrog.alphafrogmicro.portfolioservice.ledger.ReplayLeg;
+import world.willfrog.alphafrogmicro.portfolioservice.ledger.HoldingRewriter;
 import world.willfrog.alphafrogmicro.portfolioservice.ledger.ReplayPosition;
-import world.willfrog.alphafrogmicro.portfolioservice.mapper.HoldingMapper;
+import world.willfrog.alphafrogmicro.portfolioservice.ledger.TradeAssembler;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioMapper;
+import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioSiloMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.TradeMapper;
-import world.willfrog.alphafrogmicro.portfolioservice.market.MarketQuotePort;
+import world.willfrog.alphafrogmicro.portfolioservice.service.CashFlowService;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
+import world.willfrog.alphafrogmicro.portfolioservice.util.PortfolioConverter;
 
-import java.math.BigDecimal;
-import java.time.LocalDate;
-import java.time.OffsetDateTime;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
+/**
+ * 手工买卖。每一步都只动请求所在分仓的流水、持仓和现金：
+ * 新增只进手动分仓并先做现金检查；修改不能跨分仓，改完同步改对应的现金流水；
+ * 删除按原流水所在分仓重算持仓与现金；重放永远只喂一个分仓的流水。
+ */
 @Service
 public class TradeServiceImpl implements TradeService {
-    private static final Set<String> EVENT_TYPES = Set.of("BUY", "SELL");
+    private static final Set<String> EXTRA_EVENT_TYPES = Set.of("DIVIDEND_CASH", "DIVIDEND_STOCK", "SPLIT", "FEE", "CASH_IN", "CASH_OUT");
 
     private final TradeMapper tradeMapper;
     private final PortfolioMapper portfolioMapper;
-    private final HoldingMapper holdingMapper;
-    private final MarketQuotePort marketQuotePort;
+    private final HoldingRewriter holdingRewriter;
+    private final PortfolioSiloMapper siloMapper;
+    private final CashFlowService cashFlowService;
+    private final PortfolioSiloService siloService;
+    private final TradeAssembler tradeAssembler;
 
     public TradeServiceImpl(TradeMapper tradeMapper,
                             PortfolioMapper portfolioMapper,
-                            HoldingMapper holdingMapper,
-                            MarketQuotePort marketQuotePort) {
+                            HoldingRewriter holdingRewriter,
+                            PortfolioSiloMapper siloMapper,
+                            CashFlowService cashFlowService,
+                            PortfolioSiloService siloService,
+                            TradeAssembler tradeAssembler) {
         this.tradeMapper = tradeMapper;
         this.portfolioMapper = portfolioMapper;
-        this.holdingMapper = holdingMapper;
-        this.marketQuotePort = marketQuotePort;
+        this.holdingRewriter = holdingRewriter;
+        this.siloMapper = siloMapper;
+        this.cashFlowService = cashFlowService;
+        this.siloService = siloService;
+        this.tradeAssembler = tradeAssembler;
     }
 
     @Override
     @Transactional
     public List<TradeResponse> createTrades(Long portfolioId, String userId, TradeCreateRequest request) {
         lock(portfolioId, userId);
-        List<PortfolioTradePo> existing = tradeMapper.listAll(portfolioId, userId);
+        PortfolioSiloPo silo = siloService.requireManualSiloForInput(portfolioId, userId, request.getSilo());
+        List<PortfolioTradePo> existing = tradeMapper.listAll(portfolioId, userId, silo.getId());
         long nextId = maxId(existing) + 1;
         List<PortfolioTradePo> proposed = new ArrayList<>(existing);
         List<PortfolioTradePo> created = new ArrayList<>();
+        List<PortfolioCashFlowPo> flows = cashFlowService.timeline(portfolioId, userId, silo.getId(), null);
+        long nextFlowId = maxFlowId(flows) + 1;
+        List<CashTimeline.Effect> effects = new ArrayList<>();
         if (request.getItems() != null) {
             for (TradeCreateItem item : request.getItems()) {
-                PortfolioTradePo trade = buildTrade(portfolioId, userId, item, nextId++);
+                PortfolioTradePo trade = tradeAssembler.build(portfolioId, userId, silo.getId(), item);
+                trade.setId(nextId++);
                 created.add(trade);
                 proposed.add(trade);
+                effects.add(cashFlowService.tradeEffect(trade, nextFlowId++, null));
             }
         }
-        replaceHoldings(portfolioId, userId, replay(proposed));
+        List<ReplayPosition> positions = HoldingReplay.replayPortfolioTrades(proposed);
+        cashFlowService.ensureCashNeverNegative(flows, effects);
+        holdingRewriter.rewrite(portfolioId, userId, silo, positions);
         for (PortfolioTradePo trade : created) {
             trade.setId(null);
             tradeMapper.insert(trade);
+            cashFlowService.recordTradeCashFlow(trade, CashFlowService.SOURCE_TRADE, trade.getPayloadJson());
         }
-        return created.stream().map(this::toResponse).toList();
+        return created.stream().map(trade -> PortfolioConverter.toTradeResponse(trade, silo.getSilo())).toList();
     }
 
     @Override
     public TradeResponse getTrade(Long portfolioId, String userId, Long tradeId) {
-        PortfolioTradePo trade = tradeMapper.findById(portfolioId, userId, tradeId);
-        if (trade == null) {
-            throw new BizException(ResponseCode.DATA_NOT_FOUND, "交易记录不存在");
-        }
-        return toResponse(trade);
+        PortfolioTradePo trade = requireTrade(portfolioId, userId, tradeId);
+        return PortfolioConverter.toTradeResponse(trade, siloNameOf(portfolioId, trade.getSiloId()));
     }
 
     @Override
     @Transactional
     public TradeResponse updateTrade(Long portfolioId, String userId, Long tradeId, TradeCreateItem item) {
         lock(portfolioId, userId);
-        List<PortfolioTradePo> existing = tradeMapper.listAll(portfolioId, userId);
-        PortfolioTradePo current = null;
-        for (PortfolioTradePo trade : existing) {
-            if (tradeId.equals(trade.getId())) {
-                current = trade;
-            }
+        PortfolioTradePo current = requireTrade(portfolioId, userId, tradeId);
+        PortfolioSiloPo silo = requireSiloOfTrade(portfolioId, current);
+        String requested = PortfolioSiloService.normalizeOptionalSilo(item == null ? null : item.getSilo());
+        if (requested != null && !requested.equals(silo.getSilo())) {
+            throw new BizException(ResponseCode.PARAM_ERROR, PortfolioConstants.MESSAGE_CROSS_SILO_UPDATE);
         }
-        if (current == null) {
-            throw new BizException(ResponseCode.DATA_NOT_FOUND, "交易记录不存在");
-        }
-        PortfolioTradePo updated = buildTrade(portfolioId, userId, item, tradeId);
+        List<PortfolioTradePo> existing = tradeMapper.listAll(portfolioId, userId, silo.getId());
+        PortfolioTradePo updated = tradeAssembler.build(portfolioId, userId, silo.getId(), item);
+        updated.setId(tradeId);
         updated.setFee(current.getFee());
         updated.setSlippage(current.getSlippage());
         updated.setSettleDate(current.getSettleDate());
@@ -107,177 +124,114 @@ public class TradeServiceImpl implements TradeService {
         for (PortfolioTradePo trade : existing) {
             proposed.add(tradeId.equals(trade.getId()) ? updated : trade);
         }
-        replaceHoldings(portfolioId, userId, replay(proposed));
+        List<ReplayPosition> positions = HoldingReplay.replayPortfolioTrades(proposed);
+        List<PortfolioCashFlowPo> flows = cashFlowService.timeline(portfolioId, userId, silo.getId(), tradeId);
+        cashFlowService.ensureCashNeverNegative(flows,
+                List.of(cashFlowService.tradeEffect(updated, maxFlowId(flows) + 1, null)));
+        holdingRewriter.rewrite(portfolioId, userId, silo, positions);
         tradeMapper.update(updated);
-        return toResponse(updated);
+        cashFlowService.deleteTradeCashFlow(portfolioId, tradeId);
+        cashFlowService.recordTradeCashFlow(updated, CashFlowService.SOURCE_TRADE, updated.getPayloadJson());
+        return PortfolioConverter.toTradeResponse(updated, silo.getSilo());
     }
 
     @Override
     @Transactional
     public void deleteTrade(Long portfolioId, String userId, Long tradeId) {
         lock(portfolioId, userId);
-        List<PortfolioTradePo> existing = tradeMapper.listAll(portfolioId, userId);
+        PortfolioTradePo current = requireTrade(portfolioId, userId, tradeId);
+        PortfolioSiloPo silo = requireSiloOfTrade(portfolioId, current);
+        List<PortfolioTradePo> existing = tradeMapper.listAll(portfolioId, userId, silo.getId());
         List<PortfolioTradePo> proposed = new ArrayList<>();
-        boolean found = false;
         for (PortfolioTradePo trade : existing) {
-            if (tradeId.equals(trade.getId())) {
-                found = true;
-                continue;
+            if (!tradeId.equals(trade.getId())) {
+                proposed.add(trade);
             }
-            proposed.add(trade);
         }
-        if (!found) {
-            throw new BizException(ResponseCode.DATA_NOT_FOUND, "交易记录不存在");
-        }
-        replaceHoldings(portfolioId, userId, replay(proposed));
+        List<ReplayPosition> positions = HoldingReplay.replayPortfolioTrades(proposed);
+        cashFlowService.ensureCashNeverNegative(
+                cashFlowService.timeline(portfolioId, userId, silo.getId(), tradeId), List.of());
+        holdingRewriter.rewrite(portfolioId, userId, silo, positions);
+        // 必须先删现金流再删成交：现金流表的 trade_id 外键是 ON DELETE SET NULL，
+        // 成交先删会把流水上的 trade_id 置空，再按 trade_id 删就找不到这条流水，现金余额会一直留着已删成交的金额。
+        cashFlowService.deleteTradeCashFlow(portfolioId, tradeId);
         tradeMapper.deleteById(portfolioId, userId, tradeId);
     }
 
     @Override
     public PageResult<TradeResponse> listTrades(Long portfolioId, String userId, String fromDate, String toDate,
-                                                String eventType, String symbol, int page, int size) {
-        if (StringUtils.isNotBlank(eventType) && !EVENT_TYPES.contains(eventType)
-                && !Set.of("DIVIDEND_CASH", "DIVIDEND_STOCK", "SPLIT", "FEE", "CASH_IN", "CASH_OUT").contains(eventType)) {
+                                                String eventType, String symbol, String silo, int page, int size) {
+        if (StringUtils.isNotBlank(eventType) && !TradeAssembler.EVENT_TYPES.contains(eventType)
+                && !EXTRA_EVENT_TYPES.contains(eventType)) {
             throw new BizException(ResponseCode.PARAM_ERROR, "eventType 不合法");
         }
-        String from = normalizeFilterDate(fromDate);
-        String to = normalizeFilterDate(toDate);
+        String from = TradeAssembler.normalizeDate(fromDate);
+        String to = TradeAssembler.normalizeDate(toDate);
         String code = StringUtils.trimToNull(symbol);
+        Long siloId = siloService.optionalSiloId(portfolioId, userId, silo);
         int pageNum = Math.max(page, PortfolioConstants.DEFAULT_PAGE);
         int pageSize = Math.min(Math.max(size, 1), PortfolioConstants.MAX_PAGE_SIZE);
         int offset = (pageNum - 1) * pageSize;
-        List<PortfolioTradePo> list = tradeMapper.list(portfolioId, userId, from, to, eventType, code, offset, pageSize);
-        long total = tradeMapper.count(portfolioId, userId, from, to, eventType, code);
+        List<PortfolioTradePo> list = tradeMapper.list(portfolioId, userId, siloId, from, to, eventType, code, offset, pageSize);
+        long total = tradeMapper.count(portfolioId, userId, siloId, from, to, eventType, code);
+        Map<Long, String> siloNames = siloNamesBySiloId(portfolioId, userId);
         return PageResult.<TradeResponse>builder()
-                .items(list.stream().map(this::toResponse).toList())
+                .items(list.stream()
+                        .map(trade -> PortfolioConverter.toTradeResponse(trade, siloNames.get(trade.getSiloId())))
+                        .toList())
                 .total(total)
                 .page(pageNum)
                 .size(pageSize)
                 .build();
     }
 
-    private PortfolioTradePo buildTrade(Long portfolioId, String userId, TradeCreateItem item, long id) {
-        if (item == null || !EVENT_TYPES.contains(item.getEventType())) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "交易方向只支持买入或卖出");
-        }
-        if (item.getQuantity() == null || item.getPrice() == null
-                || item.getQuantity().signum() <= 0 || item.getPrice().signum() <= 0) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "数量和价格必须大于 0");
-        }
-        if (QuoteRules.decimalScale(item.getQuantity()) > 6 || QuoteRules.decimalScale(item.getPrice()) > 6) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "数量和价格最多保留 6 位小数");
-        }
-        if (QuoteRules.decimalScale(item.getFee()) > 6 || QuoteRules.decimalScale(item.getSlippage()) > 6) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "费用和滑点最多保留 6 位小数");
-        }
-        if (item.getFee() != null && item.getFee().signum() < 0) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "费用不能小于 0");
-        }
-        LocalDate tradeDate = parseDate(item.getTradeDate());
-        MarketQuotePort.TradableAsset asset = marketQuotePort.requireTradable(
-                item.getSymbol(), item.getSymbolType(), tradeDate, item.getPrice());
-        PortfolioTradePo trade = new PortfolioTradePo();
-        trade.setId(id);
-        trade.setPortfolioId(portfolioId);
-        trade.setUserId(userId);
-        trade.setSymbol(asset.symbol());
-        trade.setSymbolType(asset.symbolType());
-        trade.setCurrency(asset.currency());
-        trade.setExchange(asset.exchange());
-        trade.setEventType(item.getEventType());
-        trade.setQuantity(item.getQuantity());
-        trade.setPrice(item.getPrice());
-        trade.setFee(item.getFee() == null ? BigDecimal.ZERO : item.getFee());
-        trade.setSlippage(item.getSlippage());
-        trade.setTradeDate(tradeDate.toString());
-        trade.setTradeTime(tradeDate.atStartOfDay(MarketCalendarPolicy.zoneOf(asset.symbolType())).toOffsetDateTime());
-        trade.setSettleDate(item.getSettleDate());
-        trade.setNote(item.getNote());
-        trade.setPayloadJson(StringUtils.defaultIfBlank(item.getPayloadJson(), "{}"));
-        return trade;
-    }
-
     private void lock(Long portfolioId, String userId) {
         Long locked = portfolioMapper.lockActive(portfolioId, userId);
         if (locked == null) {
-            throw new BizException(ResponseCode.DATA_NOT_FOUND, "组合不存在或已归档");
+            throw new BizException(ResponseCode.DATA_NOT_FOUND, PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND);
         }
     }
 
-    private List<ReplayPosition> replay(List<PortfolioTradePo> trades) {
-        List<ReplayLeg> legs = new ArrayList<>();
-        for (PortfolioTradePo trade : trades) {
-            if (trade.getTradeDate() == null || trade.getQuantity() == null || trade.getPrice() == null) {
-                continue;
+    private PortfolioTradePo requireTrade(Long portfolioId, String userId, Long tradeId) {
+        PortfolioTradePo trade = tradeMapper.findById(portfolioId, userId, tradeId);
+        if (trade == null) {
+            throw new BizException(ResponseCode.DATA_NOT_FOUND, "交易记录不存在");
+        }
+        return trade;
+    }
+
+    private PortfolioSiloPo requireSiloOfTrade(Long portfolioId, PortfolioTradePo trade) {
+        PortfolioSiloPo silo = trade.getSiloId() == null ? null : siloMapper.findById(portfolioId, trade.getSiloId());
+        if (silo == null) {
+            throw new BizException(ResponseCode.SYSTEM_ERROR, "交易流水缺少分仓记录");
+        }
+        return silo;
+    }
+
+    private static long maxFlowId(List<PortfolioCashFlowPo> flows) {
+        long max = 0L;
+        for (PortfolioCashFlowPo flow : flows) {
+            if (flow.getId() != null && flow.getId() > max) {
+                max = flow.getId();
             }
-            legs.add(new ReplayLeg(
-                    trade.getId() == null ? 0L : trade.getId(),
-                    trade.getSymbol(),
-                    trade.getSymbolType(),
-                    trade.getCurrency(),
-                    trade.getExchange(),
-                    LocalDate.parse(trade.getTradeDate()),
-                    trade.getEventType(),
-                    trade.getQuantity(),
-                    trade.getPrice()
-            ));
         }
-        try {
-            return HoldingReplay.replay(legs);
-        } catch (NegativeHoldingException ex) {
-            throw new BizException(ResponseCode.PARAM_ERROR, ex.getMessage());
-        }
+        return max;
     }
 
-    private void replaceHoldings(Long portfolioId, String userId,         List<ReplayPosition> positions) {
-        java.util.Map<String, String> knownExchanges = new java.util.HashMap<>();
-        for (PortfolioHoldingPo holding : holdingMapper.listByPortfolio(portfolioId, userId)) {
-            knownExchanges.put(holding.getSymbol() + "|" + holding.getSymbolType() + "|" + holding.getCurrency(),
-                    holding.getExchange());
+    private String siloNameOf(Long portfolioId, Long siloId) {
+        if (siloId == null) {
+            return null;
         }
-        holdingMapper.deleteByPortfolioId(portfolioId, userId);
-        if (positions.isEmpty()) {
-            return;
-        }
-        List<PortfolioHoldingPo> rows = new ArrayList<>();
-        for (ReplayPosition position : positions) {
-            String exchange = position.exchange();
-            if (exchange == null || exchange.isBlank()) {
-                exchange = knownExchanges.get(position.symbol() + "|" + position.symbolType() + "|" + position.currency());
-            }
-            PortfolioHoldingPo row = new PortfolioHoldingPo();
-            row.setPortfolioId(portfolioId);
-            row.setUserId(userId);
-            row.setSymbol(position.symbol());
-            row.setSymbolType(position.symbolType());
-            row.setCurrency(position.currency());
-            row.setExchange(exchange);
-            row.setPositionSide("LONG");
-            row.setQuantity(position.quantity());
-            row.setAvgCost(position.avgCost());
-            row.setExtJson("{}");
-            rows.add(row);
-        }
-        holdingMapper.insertBatch(rows);
+        PortfolioSiloPo po = siloMapper.findById(portfolioId, siloId);
+        return po == null ? null : po.getSilo();
     }
 
-    private TradeResponse toResponse(PortfolioTradePo po) {
-        return TradeResponse.builder()
-                .id(po.getId())
-                .portfolioId(po.getPortfolioId())
-                .symbol(po.getSymbol())
-                .symbolType(po.getSymbolType())
-                .currency(po.getCurrency())
-                .eventType(po.getEventType())
-                .quantity(po.getQuantity())
-                .price(po.getPrice())
-                .fee(po.getFee())
-                .slippage(po.getSlippage())
-                .tradeDate(po.getTradeDate())
-                .tradeTime(po.getTradeTime())
-                .settleDate(po.getSettleDate())
-                .note(po.getNote())
-                .build();
+    private Map<Long, String> siloNamesBySiloId(Long portfolioId, String userId) {
+        Map<Long, String> names = new HashMap<>();
+        for (PortfolioSiloPo po : siloMapper.listByPortfolio(portfolioId, userId)) {
+            names.put(po.getId(), po.getSilo());
+        }
+        return names;
     }
 
     private static long maxId(List<PortfolioTradePo> trades) {
@@ -288,32 +242,5 @@ public class TradeServiceImpl implements TradeService {
             }
         }
         return max;
-    }
-
-    private static LocalDate parseDate(String raw) {
-        String text = normalizeFilterDate(raw);
-        if (text == null) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "日期格式应为 yyyy-MM-dd");
-        }
-        try {
-            return LocalDate.parse(text);
-        } catch (DateTimeParseException ex) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "日期格式应为 yyyy-MM-dd");
-        }
-    }
-
-    private static String normalizeFilterDate(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String text = raw.trim();
-        if (text.length() >= 10 && text.charAt(4) == '-' && text.charAt(7) == '-') {
-            text = text.substring(0, 10);
-        }
-        try {
-            return LocalDate.parse(text).toString();
-        } catch (DateTimeParseException ex) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "日期格式应为 yyyy-MM-dd");
-        }
     }
 }

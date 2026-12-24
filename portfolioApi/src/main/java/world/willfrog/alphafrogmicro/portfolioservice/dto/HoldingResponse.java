@@ -19,4 +19,5 @@ public class HoldingResponse {
     private BigDecimal quantity;
     private BigDecimal avgCost;
     private OffsetDateTime updatedAt;
+    private String silo;
 }

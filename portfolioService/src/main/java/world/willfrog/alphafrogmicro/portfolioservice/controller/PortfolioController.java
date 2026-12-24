@@ -7,9 +7,12 @@ import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.market.MarketQuotePort;
+import world.willfrog.alphafrogmicro.portfolioservice.service.CashFlowService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioMetricsService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
+import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 
@@ -28,19 +31,55 @@ public class PortfolioController {
     private final ValuationService valuationService;
     private final PortfolioMetricsService portfolioMetricsService;
     private final MarketQuotePort marketQuotePort;
+    private final PortfolioSiloService siloService;
+    private final CashFlowService cashFlowService;
+    private final TradeBatchImportService tradeBatchImportService;
 
     public PortfolioController(PortfolioService portfolioService,
                                HoldingService holdingService,
                                TradeService tradeService,
                                ValuationService valuationService,
                                PortfolioMetricsService portfolioMetricsService,
-                               MarketQuotePort marketQuotePort) {
+                               MarketQuotePort marketQuotePort,
+                               PortfolioSiloService siloService,
+                               CashFlowService cashFlowService,
+                               TradeBatchImportService tradeBatchImportService) {
         this.portfolioService = portfolioService;
         this.holdingService = holdingService;
         this.tradeService = tradeService;
         this.valuationService = valuationService;
         this.portfolioMetricsService = portfolioMetricsService;
         this.marketQuotePort = marketQuotePort;
+        this.siloService = siloService;
+        this.cashFlowService = cashFlowService;
+        this.tradeBatchImportService = tradeBatchImportService;
+    }
+
+    /** 每个分仓在某一天（可选，默认今天）的现金、持仓市值、净值与持仓明细。 */
+    @GetMapping("/{id}/silos")
+    public ResponseWrapper<List<SiloSnapshot>> listSilos(
+            @RequestHeader("X-User-Id") String userId,
+            @PathVariable("id") Long portfolioId,
+            @RequestParam(value = "date", required = false) String date) {
+        return ResponseWrapper.success(siloService.snapshots(portfolioId, userId, date));
+    }
+
+    /** 新增资金，必须指定分仓；这一版只收入金。 */
+    @PostMapping("/{id}/cash-flows")
+    public ResponseWrapper<CashFlowResponse> createCashFlow(
+            @RequestHeader("X-User-Id") String userId,
+            @PathVariable("id") Long portfolioId,
+            @Valid @RequestBody CashFlowCreateRequest request) {
+        return ResponseWrapper.success(cashFlowService.createDeposit(portfolioId, userId, request));
+    }
+
+    /** 手动分仓一次补录多笔历史操作，整批校验，有一笔不通过就整批不入账并逐笔报错。 */
+    @PostMapping("/{id}/trades:batch")
+    public ResponseWrapper<TradeBatchCreateResponse> importTradesBatch(
+            @RequestHeader("X-User-Id") String userId,
+            @PathVariable("id") Long portfolioId,
+            @Valid @RequestBody TradeBatchCreateRequest request) {
+        return ResponseWrapper.success(tradeBatchImportService.importBatch(portfolioId, userId, request));
     }
     @PostMapping
     public ResponseWrapper<PortfolioResponse> create(
@@ -93,8 +132,9 @@ public class PortfolioController {
     @GetMapping("/{id}/holdings")
     public ResponseWrapper<List<HoldingResponse>> listHoldings(
             @RequestHeader("X-User-Id") String userId,
-            @PathVariable("id") Long portfolioId) {
-        return ResponseWrapper.success(holdingService.listHoldings(portfolioId, userId));
+            @PathVariable("id") Long portfolioId,
+            @RequestParam(value = "silo", required = false) String silo) {
+        return ResponseWrapper.success(holdingService.listHoldings(portfolioId, userId, silo));
     }
 
     @GetMapping("/assets/search")
@@ -137,9 +177,10 @@ public class PortfolioController {
             @RequestParam(value = "to", required = false) String to,
             @RequestParam(value = "event_type", required = false) String eventType,
             @RequestParam(value = "symbol", required = false) String symbol,
+            @RequestParam(value = "silo", required = false) String silo,
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "20") int size) {
-        return ResponseWrapper.success(tradeService.listTrades(portfolioId, userId, from, to, eventType, symbol, page, size));
+        return ResponseWrapper.success(tradeService.listTrades(portfolioId, userId, from, to, eventType, symbol, silo, page, size));
     }
 
     @GetMapping("/{id}/trades/{tradeId}")
@@ -172,8 +213,9 @@ public class PortfolioController {
     public ResponseWrapper<ValuationResponse> valuation(
             @RequestHeader("X-User-Id") String userId,
             @PathVariable("id") Long portfolioId,
-            @RequestParam(value = "date", required = false) String date) {
-        return ResponseWrapper.success(valuationService.valuate(portfolioId, userId, date));
+            @RequestParam(value = "date", required = false) String date,
+            @RequestParam(value = "silo", required = false) String silo) {
+        return ResponseWrapper.success(valuationService.valuate(portfolioId, userId, date, silo));
     }
 
     @GetMapping("/{id}/metrics")
@@ -181,8 +223,9 @@ public class PortfolioController {
             @RequestHeader(value = "X-User-Id", required = false) String userId,
             @PathVariable("id") Long portfolioId,
             @RequestParam(value = "from", required = false) String from,
-            @RequestParam(value = "to", required = false) String to) {
-        return ResponseWrapper.success(portfolioMetricsService.metrics(portfolioId, userId, from, to));
+            @RequestParam(value = "to", required = false) String to,
+            @RequestParam(value = "silo", required = false) String silo) {
+        return ResponseWrapper.success(portfolioMetricsService.metrics(portfolioId, userId, from, to, silo));
     }
 
     @GetMapping("/health")

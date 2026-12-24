@@ -17,6 +17,8 @@ public class PortfolioHoldingPo {
     private String positionSide;
     private BigDecimal quantity;
     private BigDecimal avgCost;
+    /** 所属分仓记录的主键，引用 alphafrog_portfolio_silo(id)。 */
+    private Long siloId;
     private OffsetDateTime createdAt;
     private OffsetDateTime updatedAt;
     private String extJson;

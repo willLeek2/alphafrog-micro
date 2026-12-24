@@ -27,6 +27,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyBacktestRun
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyDefinitionMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyNavMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyTargetMapper;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -65,6 +66,8 @@ class StrategyBacktestCreateTest {
     private StrategyBacktestPublisher backtestPublisher;
     @Mock
     private TransactionTemplate publishFailureTransaction;
+    @Mock
+    private PortfolioSiloService siloService;
 
     private StrategyServiceImpl service;
 
@@ -78,7 +81,8 @@ class StrategyBacktestCreateTest {
                 portfolioMapper,
                 backtestPublisher,
                 new DefaultBacktestCostSettings(),
-                publishFailureTransaction
+                publishFailureTransaction,
+                siloService
         );
     }
 

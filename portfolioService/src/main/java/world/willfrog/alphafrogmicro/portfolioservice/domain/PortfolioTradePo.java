@@ -27,5 +27,7 @@ public class PortfolioTradePo {
     private OffsetDateTime settleDate;
     private String note;
     private String payloadJson;
+    /** 所属分仓记录的主键，引用 alphafrog_portfolio_silo(id)。 */
+    private Long siloId;
     private OffsetDateTime createdAt;
 }

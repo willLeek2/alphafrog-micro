@@ -9,9 +9,15 @@ import java.util.List;
 @Mapper
 public interface HoldingMapper {
 
-    int deleteByPortfolioId(@Param("portfolioId") Long portfolioId, @Param("userId") String userId);
+    /** 只删一个分仓的持仓；重算永远按分仓进行，不能把另一个分仓的持仓一起删掉。 */
+    int deleteBySilo(@Param("portfolioId") Long portfolioId,
+                     @Param("userId") String userId,
+                     @Param("siloId") Long siloId);
 
     int insertBatch(@Param("list") List<PortfolioHoldingPo> list);
 
-    List<PortfolioHoldingPo> listByPortfolio(@Param("portfolioId") Long portfolioId, @Param("userId") String userId);
+    /** siloId 为空时返回组合下两个分仓的全部持仓。 */
+    List<PortfolioHoldingPo> listByPortfolio(@Param("portfolioId") Long portfolioId,
+                                             @Param("userId") String userId,
+                                             @Param("siloId") Long siloId);
 }

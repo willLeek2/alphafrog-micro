@@ -23,4 +23,5 @@ public class TradeResponse {
     private OffsetDateTime tradeTime;
     private OffsetDateTime settleDate;
     private String note;
+    private String silo;
 }

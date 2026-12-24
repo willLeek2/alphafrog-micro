@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioSiloMapper">
+
+    <resultMap id="SiloResultMap" type="world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioSiloPo">
+        <id property="id" column="id"/>
+        <result property="portfolioId" column="portfolio_id"/>
+        <result property="userId" column="user_id"/>
+        <result property="silo" column="silo"/>
+        <result property="payloadJson" column="payload_json"/>
+        <result property="createdAt" column="created_at"/>
+        <result property="updatedAt" column="updated_at"/>
+    </resultMap>
+
+    <sql id="siloColumns">
+        id, portfolio_id, user_id, silo, payload::text AS payload_json, created_at, updated_at
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_portfolio_silo (portfolio_id, user_id, silo, payload)
+        VALUES (#{portfolioId}, #{userId}, #{silo}, CAST(#{payloadJson} AS jsonb))
+    </insert>
+
+    <select id="listByPortfolio" resultMap="SiloResultMap">
+        SELECT <include refid="siloColumns"/>
+        FROM alphafrog_portfolio_silo
+        WHERE portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+        ORDER BY id ASC
+    </select>
+
+    <select id="findByPortfolioAndSilo" resultMap="SiloResultMap">
+        SELECT <include refid="siloColumns"/>
+        FROM alphafrog_portfolio_silo
+        WHERE portfolio_id = #{portfolioId}
+          AND silo = #{silo}
+        LIMIT 1
+    </select>
+
+    <select id="findById" resultMap="SiloResultMap">
+        SELECT <include refid="siloColumns"/>
+        FROM alphafrog_portfolio_silo
+        WHERE portfolio_id = #{portfolioId}
+          AND id = #{id}
+        LIMIT 1
+    </select>
+</mapper>

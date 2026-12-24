@@ -17,6 +17,18 @@ public interface MarketQuotePort {
 
     PriceMark mark(String symbol, String symbolType, LocalDate asOf, BigDecimal avgCost);
 
+    /**
+     * 某个市场在 date 当天或之前最近的交易日；日历没有覆盖到这个日期时返回 null。
+     * 批量录入用它确定回溯窗口的终点：提交当天不是交易日就顺延到最近一个交易日。
+     */
+    LocalDate nearestTradingDayOnOrBefore(String symbolType, LocalDate date);
+
+    /**
+     * 从 anchor（含，必须是交易日）往前数第 tradingDays 个交易日，作为回溯窗口的起点。
+     * 日历覆盖不够 tradingDays 个交易日时，返回能找到的最早交易日。
+     */
+    LocalDate tradingWindowStart(String symbolType, LocalDate anchor, int tradingDays);
+
     record AssetHit(
             String tsCode,
             String name,

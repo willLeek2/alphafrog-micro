@@ -243,6 +243,90 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
         }
     }
 
+    @Override
+    public LocalDate nearestTradingDayOnOrBefore(String symbolType, LocalDate date) {
+        String type = normalizeType(symbolType);
+        try {
+            CalendarState calendar = calendar(type, date);
+            if (!calendar.recordFound) {
+                if (isUs(type)) {
+                    throw new BizException(ResponseCode.PARAM_ERROR, US_NOT_READY);
+                }
+                return null;
+            }
+            if (calendar.tradingDay) {
+                return date;
+            }
+            // calendar() 已经把该日期之前 21 天内最近的交易日算出来了。
+            return calendar.nearest == null ? null : LocalDate.parse(calendar.nearest);
+        } catch (RpcException ex) {
+            throw unavailable();
+        }
+    }
+
+    @Override
+    public LocalDate tradingWindowStart(String symbolType, LocalDate anchor, int tradingDays) {
+        String type = normalizeType(symbolType);
+        try {
+            String exchange = exchangeWithRecord(type, anchor);
+            if (exchange == null) {
+                return null;
+            }
+            LocalDate low = anchor.minusDays(90);
+            CalendarTradingDaysCountResponse total = countTradingDays(exchange, type, low, anchor);
+            if (total.getTradingDaysCount() <= 0 || total.getFirstTradingDate() <= 0) {
+                return null;
+            }
+            if (total.getTradingDaysCount() < tradingDays) {
+                // 日历覆盖不够长，只能回溯到能找到的最早交易日。
+                return epochDay(total.getFirstTradingDate(), type);
+            }
+            // count(d, anchor) 随 d 往后推移单调不增；找最大的 d 使区间内交易日数仍不少于 tradingDays，
+            // 这个 d 本身就是从 anchor 往前数的第 tradingDays 个交易日。
+            LocalDate best = low;
+            LocalDate hi = anchor;
+            while (!low.isAfter(hi)) {
+                LocalDate mid = low.plusDays(daysBetween(low, hi) / 2);
+                if (countTradingDays(exchange, type, mid, anchor).getTradingDaysCount() >= tradingDays) {
+                    best = mid;
+                    low = mid.plusDays(1);
+                } else {
+                    hi = mid.minusDays(1);
+                }
+            }
+            return best;
+        } catch (RpcException ex) {
+            throw unavailable();
+        }
+    }
+
+    private String exchangeWithRecord(String type, LocalDate date) {
+        List<String> exchanges = isUs(type) ? List.of("NYSE", "NASDAQ") : List.of("SSE");
+        for (String exchange : exchanges) {
+            CalendarTradingDayStatusResponse response = calendars.isTradingDay(CalendarTradingDayStatusRequest.newBuilder()
+                    .setExchange(exchange)
+                    .setDate(epochDay(date, type))
+                    .build());
+            if (response.getCalendarRecordFound()) {
+                return exchange;
+            }
+        }
+        return null;
+    }
+
+    private CalendarTradingDaysCountResponse countTradingDays(String exchange, String type, LocalDate start, LocalDate end) {
+        return calendars.getTradingDaysCountByDateRange(
+                CalendarTradingDaysCountRequest.newBuilder()
+                        .setExchange(exchange)
+                        .setStartDate(epochDay(start, type))
+                        .setEndDate(epochDay(end, type))
+                        .build());
+    }
+
+    private static long daysBetween(LocalDate from, LocalDate to) {
+        return to.toEpochDay() - from.toEpochDay();
+    }
+
     private void addCoreSearch(Map<String, AssetHit> hits, String query, String scope, Set<String> types, int size) {
         SearchAssetsRequest.Builder request = SearchAssetsRequest.newBuilder()
                 .setQuery(query)

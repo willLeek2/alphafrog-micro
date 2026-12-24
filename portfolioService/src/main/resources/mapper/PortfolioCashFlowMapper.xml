@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioCashFlowMapper">
+
+    <resultMap id="CashFlowResultMap" type="world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioCashFlowPo">
+        <id property="id" column="id"/>
+        <result property="portfolioId" column="portfolio_id"/>
+        <result property="userId" column="user_id"/>
+        <result property="siloId" column="silo_id"/>
+        <result property="direction" column="direction"/>
+        <result property="amount" column="amount"/>
+        <result property="currency" column="currency"/>
+        <result property="businessDate" column="business_date"/>
+        <result property="tradeId" column="trade_id"/>
+        <result property="source" column="source"/>
+        <result property="note" column="note"/>
+        <result property="payloadJson" column="payload_json"/>
+        <result property="createdAt" column="created_at"/>
+    </resultMap>
+
+    <sql id="cashFlowColumns">
+        id, portfolio_id, user_id, silo_id, direction, amount, currency, business_date, trade_id, source, note,
+        payload::text AS payload_json, created_at
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_portfolio_cash_flow
+        (portfolio_id, user_id, silo_id, direction, amount, currency, business_date, trade_id, source, note, payload)
+        VALUES
+        (#{portfolioId}, #{userId}, #{siloId}, #{direction}, #{amount}, #{currency}, #{businessDate}, #{tradeId},
+         #{source}, #{note}, CAST(#{payloadJson} AS jsonb))
+    </insert>
+
+    <select id="listBySilo" resultMap="CashFlowResultMap">
+        SELECT <include refid="cashFlowColumns"/>
+        FROM alphafrog_portfolio_cash_flow
+        WHERE portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+          AND silo_id = #{siloId}
+        <if test="excludeTradeId != null">
+            AND (trade_id IS NULL OR trade_id != #{excludeTradeId})
+        </if>
+        ORDER BY business_date ASC, id ASC
+    </select>
+
+    <select id="listByPortfolio" resultMap="CashFlowResultMap">
+        SELECT <include refid="cashFlowColumns"/>
+        FROM alphafrog_portfolio_cash_flow
+        WHERE portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+        ORDER BY business_date ASC, id ASC
+    </select>
+
+    <select id="findByTradeId" resultMap="CashFlowResultMap">
+        SELECT <include refid="cashFlowColumns"/>
+        FROM alphafrog_portfolio_cash_flow
+        WHERE portfolio_id = #{portfolioId}
+          AND trade_id = #{tradeId}
+        LIMIT 1
+    </select>
+
+    <delete id="deleteByTradeId">
+        DELETE FROM alphafrog_portfolio_cash_flow
+        WHERE portfolio_id = #{portfolioId}
+          AND trade_id = #{tradeId}
+    </delete>
+</mapper>
