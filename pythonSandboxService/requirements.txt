@@ -5,3 +5,5 @@ llm-sandbox[docker]==0.3.33
 nacos-sdk-python==0.1.14
 # 任务与工作区状态存进 PostgreSQL 主库；binary 版自带 libpq，镜像里不用再装系统包
 psycopg[binary]==3.3.9
+# 阿里云 Agent Sandbox 的 e2b 兼容开发包，服务首次云端执行时才导入
+e2b==2.31.0

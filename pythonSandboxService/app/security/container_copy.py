@@ -184,8 +184,21 @@ def copy_file_to_container(session, source, dest_path: str) -> None:
     * an existing file at ``dest_path`` is REPLACED (tar extraction
       overwrites), so re-staging never degrades into append/partial
       writes.
+
+    Non-Docker sessions (the Aliyun cloud session in ``app/cloud/session.py``)
+    expose ``copy_file_to_remote``; when present it does the copy instead of
+    the Docker ``put_archive`` path below.
     """
     source = Path(source)
+    dest_path = posixpath.normpath(dest_path)
+    parent = posixpath.dirname(dest_path)
+    name = posixpath.basename(dest_path)
+    if not name:
+        raise ValueError(f"dest_path must name a file: {dest_path!r}")
+    remote_copy = getattr(session, "copy_file_to_remote", None)
+    if callable(remote_copy):
+        remote_copy(source, dest_path)
+        return
     container = _session_container(session)
     if container is None:
         raise NonRootContractError(
@@ -193,11 +206,6 @@ def copy_file_to_container(session, source, dest_path: str) -> None:
             "refusing to fall back to llm-sandbox copy_to_runtime (it "
             "execs chown as root — see module docstring)"
         )
-    dest_path = posixpath.normpath(dest_path)
-    parent = posixpath.dirname(dest_path)
-    name = posixpath.basename(dest_path)
-    if not name:
-        raise ValueError(f"dest_path must name a file: {dest_path!r}")
 
     mkdir = session.execute_command(shlex.join(["mkdir", "-p", parent]))
     if getattr(mkdir, "exit_code", 0) != 0:

@@ -26,7 +26,31 @@ ARCHIVE_DYNAMIC_KEYS = frozenset({
     "archiveRetentionDays",
     "archiveSignedUrlTtlSeconds",
 })
-KNOWN_DYNAMIC_KEYS = frozenset({KEY_CONTAINER_MAX_CONCURRENCY, *OUTPUT_LIMIT_KEYS, *ARCHIVE_DYNAMIC_KEYS})
+# 阿里云沙箱分流的四个动态键。
+# - executionBackend：总开关，"docker" 或 "aliyun"；只有 "aliyun" 时才继续看后面三项。
+# - aliyunRolloutPercent：放量比例，0 到 100 的整数；按任务创建时的 operation_id 做稳定抽签。
+# - aliyunRunIdAllowlist：运行编号允许名单；名单里的运行在抽签前就命中云端。
+#   条目可以写成 "<runId>"（该运行的全部任务）或 "<runId>:"（同义）。
+# - aliyunOperationAllowlist：操作编号允许名单，只给单元测试与人工验证用；
+#   条目可以写成 "<operationId>"（精确）或 "<operationId>:"（前缀）。
+KEY_EXECUTION_BACKEND = "executionBackend"
+KEY_ALIYUN_ROLLOUT_PERCENT = "aliyunRolloutPercent"
+KEY_ALIYUN_RUN_ID_ALLOWLIST = "aliyunRunIdAllowlist"
+KEY_ALIYUN_OPERATION_ALLOWLIST = "aliyunOperationAllowlist"
+CLOUD_ROUTING_KEYS = frozenset({
+    KEY_EXECUTION_BACKEND,
+    KEY_ALIYUN_ROLLOUT_PERCENT,
+    KEY_ALIYUN_RUN_ID_ALLOWLIST,
+    KEY_ALIYUN_OPERATION_ALLOWLIST,
+})
+EXECUTION_BACKENDS = ("docker", "aliyun")
+
+KNOWN_DYNAMIC_KEYS = frozenset({
+    KEY_CONTAINER_MAX_CONCURRENCY,
+    *OUTPUT_LIMIT_KEYS,
+    *ARCHIVE_DYNAMIC_KEYS,
+    *CLOUD_ROUTING_KEYS,
+})
 
 DEFAULT_ARCHIVE_LIMITS: dict[str, int] = {
     "archiveSoftLimitBytes": 1 << 30,
@@ -85,11 +109,46 @@ class _DynamicConfigSnapshot:
     archive_retention_days: int
     archive_signed_url_ttl_seconds: int
     source_revision: str
+    # 阿里云沙箱分流（见 CLOUD_ROUTING_KEYS 的说明）。静态默认值就是「全部走本地
+    # Docker、放量比例 0、两份允许名单为空」，所以老版本发布过的 Nacos 内容里没有这四个键
+    # 也合法，语义等于不放开云端。
+    execution_backend: str = "docker"
+    aliyun_rollout_percent: int = 0
+    aliyun_run_id_allowlist: tuple[str, ...] = ()
+    aliyun_operation_allowlist: tuple[str, ...] = ()
 
 
 def _is_plain_int(value: object) -> bool:
     # bool is a subclass of int in Python; true/false are not valid limits.
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _normalize_allowlist(value: object) -> tuple[str, ...]:
+    """Strip entries and drop empties; order is preserved, duplicates collapse."""
+    if not isinstance(value, list):
+        return ()
+    seen: dict[str, None] = {}
+    for item in value:
+        if isinstance(item, str):
+            text = item.strip()
+            if text:
+                seen.setdefault(text, None)
+    return tuple(seen)
+
+
+def _invalid_allowlist_reason(value: object) -> str | None:
+    """Return why ``value`` is not a valid allowlist, or None when it is valid.
+
+    一份允许名单必须是 JSON 数组，每一项都是非空字符串（首尾空白允许，会被去掉）。
+    """
+    if not isinstance(value, list):
+        return f"must be a JSON array of non-empty strings (got {type(value).__name__})"
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            return f"item {index} must be a string (got {type(item).__name__})"
+        if not item.strip():
+            return f"item {index} must not be empty"
+    return None
 
 
 def _derive_source_revision(payload: Mapping[str, object]) -> str:
@@ -233,6 +292,21 @@ class DynamicSandboxConfig:
             "archiveSignedUrlTtlSeconds": snapshot.archive_signed_url_ttl_seconds,
         }
 
+    def cloud_routing_snapshot(self) -> dict[str, object]:
+        """Return the cloud-routing values from the last-known-good snapshot.
+
+        返回的是新的字典与新的名单副本，任务创建时冻结进 ``Task``，执行期间不再读热配置。
+        """
+        with self._lock:
+            snapshot = self._snapshot
+        return {
+            "executionBackend": snapshot.execution_backend,
+            "aliyunRolloutPercent": snapshot.aliyun_rollout_percent,
+            "aliyunRunIdAllowlist": list(snapshot.aliyun_run_id_allowlist),
+            "aliyunOperationAllowlist": list(snapshot.aliyun_operation_allowlist),
+            "sourceRevision": snapshot.source_revision,
+        }
+
     # ------------------------------------------------------------------
     # writers
     # ------------------------------------------------------------------
@@ -331,6 +405,23 @@ class DynamicSandboxConfig:
                 raw = payload[key]
                 if not _is_plain_int(raw) or raw < 0:
                     errors.append(f"{key}={raw!r} must be an int >= 0")
+        if KEY_EXECUTION_BACKEND in payload:
+            raw = payload[KEY_EXECUTION_BACKEND]
+            if raw not in EXECUTION_BACKENDS:
+                errors.append(
+                    f"executionBackend={raw!r} must be one of {list(EXECUTION_BACKENDS)}"
+                )
+        if KEY_ALIYUN_ROLLOUT_PERCENT in payload:
+            raw = payload[KEY_ALIYUN_ROLLOUT_PERCENT]
+            if not _is_plain_int(raw) or not 0 <= raw <= 100:
+                errors.append(
+                    f"aliyunRolloutPercent={raw!r} must be an int between 0 and 100"
+                )
+        for key in (KEY_ALIYUN_RUN_ID_ALLOWLIST, KEY_ALIYUN_OPERATION_ALLOWLIST):
+            if key in payload:
+                reason = _invalid_allowlist_reason(payload[key])
+                if reason:
+                    errors.append(f"{key} {reason}")
         if errors:
             logger.warning(
                 "DYNAMIC_CONFIG_REJECTED whole payload, %d invalid key(s): %s; "
@@ -345,7 +436,7 @@ class DynamicSandboxConfig:
 
         # Phase 2: merge over last-known-good, clamp down to hard ceilings,
         # swap atomically under the lock.
-        changes: dict[str, int] = {}
+        changes: dict[str, object] = {}
         clamps: list[tuple[str, int, int, int]] = []  # (key, payload, previous, ceiling)
         with self._lock:
             base = self._snapshot
@@ -362,6 +453,18 @@ class DynamicSandboxConfig:
             for key, field in _ARCHIVE_FIELD_BY_KEY.items():
                 if key in payload:
                     changes[field] = payload[key]
+            if KEY_EXECUTION_BACKEND in payload:
+                changes["execution_backend"] = payload[KEY_EXECUTION_BACKEND]
+            if KEY_ALIYUN_ROLLOUT_PERCENT in payload:
+                changes["aliyun_rollout_percent"] = payload[KEY_ALIYUN_ROLLOUT_PERCENT]
+            if KEY_ALIYUN_RUN_ID_ALLOWLIST in payload:
+                changes["aliyun_run_id_allowlist"] = _normalize_allowlist(
+                    payload[KEY_ALIYUN_RUN_ID_ALLOWLIST]
+                )
+            if KEY_ALIYUN_OPERATION_ALLOWLIST in payload:
+                changes["aliyun_operation_allowlist"] = _normalize_allowlist(
+                    payload[KEY_ALIYUN_OPERATION_ALLOWLIST]
+                )
             if not changes:
                 # No known keys present (empty or unknown-only payload): keep
                 # the last-known-good snapshot including its revision.
