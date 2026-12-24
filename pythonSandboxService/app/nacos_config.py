@@ -26,7 +26,7 @@ ARCHIVE_DYNAMIC_KEYS = frozenset({
     "archiveRetentionDays",
     "archiveSignedUrlTtlSeconds",
 })
-# 阿里云沙箱分流（平台 04 生产最小路径）的四个动态键。
+# 阿里云沙箱分流的四个动态键。
 # - executionBackend：总开关，"docker" 或 "aliyun"；只有 "aliyun" 时才继续看后面三项。
 # - aliyunRolloutPercent：放量比例，0 到 100 的整数；按任务创建时的 operation_id 做稳定抽签。
 # - aliyunRunIdAllowlist：运行编号允许名单；名单里的运行在抽签前就命中云端。

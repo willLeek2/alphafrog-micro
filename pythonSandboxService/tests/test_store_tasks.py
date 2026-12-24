@@ -407,11 +407,17 @@ class CreateTests(_StoreTestBase):
         done.runtime_image_ref = "sha256:" + "9" * 64
         self.store.create_with_admission(done)
         self.store.begin_execution_exclusive(done.task_id)  # 工作区被占，留在排队
+        # 云端任务的引用形如 aliyun:<地域>:<模板>，不是本机 Docker 镜像：排队中、运行中都不列。
+        cloud = new_task(ws_request("run-img", ws, call="c4"))
+        cloud.runtime_image_ref = "aliyun:cn-beijing:tpl-1"
+        self.store.create_with_admission(cloud)
         self.assertEqual(self.store.list_inflight_image_refs(), [IMAGE_REF, done.runtime_image_ref])
         self.complete(running.task_id, ok_result())
         self.store.begin_execution_exclusive(done.task_id)
         self.complete(done.task_id, ok_result())
         self.assertEqual(self.store.list_inflight_image_refs(), [IMAGE_REF])
+        # 引用本身按原样保存。
+        self.assertEqual(self.store.get(cloud.task_id).runtime_image_ref, "aliyun:cn-beijing:tpl-1")
 
 
 class BeginAndCompleteTests(_StoreTestBase):

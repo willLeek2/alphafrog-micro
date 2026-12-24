@@ -1,16 +1,18 @@
-"""任务创建时的执行后端判定（平台 04：阿里云沙箱接入生产最小路径）。
+"""任务创建时的执行后端判定（阿里云沙箱接入生产最小路径）。
 
 判定只做一次、结果冻结进 ``Task.runtime_image_ref``：本地任务是 Docker 镜像摘要，
 云端任务是 ``aliyun:<地域>:<模板>``。任务执行期间不再读热配置，所以改配置只影响
 之后新建的任务，已经在排队的任务按冻结值执行。
 
-四步顺序（方案第三节，审查后定稿）：
+四步顺序：
 1. 总开关 ``executionBackend`` 不是 ``aliyun``，或服务进程缺少钥匙、地域、模板
    三项机器配置中的任何一项 → 本地 Docker。紧急回退只需要把开关改回 ``docker``，
    允许名单与放量比例都不用清。
 2. 允许名单命中（运行编号名单匹配 ``request.run_id``；运行编号为空时按操作编号的
    ``<运行编号>:`` 前缀兼容匹配；操作编号名单按精确或前缀匹配，只给单元测试用）
-   → 云端。允许名单是显式指定，所以这一步就做体积预检，超限直接报错，不悄悄回本地。
+   → 云端。允许名单是显式指定，所以命中后不去本地；输入超限时任务照常登记，
+   由执行器在创建云沙箱之前复核并以任务失败结束（见 ``cloud.executor``），
+   这样上游按任务编号立刻拿到明确的失败原因。
 3. 没命中允许名单、准备抽签之前，先在宿主机量本次要上传的内容：单个数据集文件、
    单个工作区文件、工作区累计字节、工作区文件总数，任一超限就留在本地 Docker。
    这样开启小比例放量后，原本本地能成功的大数据集任务不会被随机抽到云端后失败。
@@ -21,15 +23,13 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .cloud.executor import InputTooLargeForCloudError, scan_workspace
+from .cloud.executor import InputTooLargeForCloudError, dataset_source_paths, scan_workspace
 from .cloud.settings import CloudSettings
 from .nacos_config import (
     KEY_ALIYUN_OPERATION_ALLOWLIST,
@@ -37,7 +37,6 @@ from .nacos_config import (
     KEY_ALIYUN_RUN_ID_ALLOWLIST,
     KEY_EXECUTION_BACKEND,
 )
-from .sandbox_runner import MANIFEST_NONE_MARKER, _resolve_dataset_dir
 
 logger = logging.getLogger(__name__)
 
@@ -64,45 +63,20 @@ class BackendDecision:
     reason: str
     routing_source_revision: str
     stats: InputStats
+    # 允许名单命中但输入超限时的违反项说明：任务仍去云端并登记，执行器在创建
+    # 沙箱之前复核后以任务失败结束。
+    limit_violations: Tuple[str, ...] = field(default_factory=tuple)
 
 
 # ----------------------------------------------------------------------
 # input measurement
 # ----------------------------------------------------------------------
-def dataset_source_paths(config, dataset_ids: Optional[Sequence[str]], paths_dataset_csv: Optional[str]) -> List[Path]:
-    """宿主机上本次要上传的数据集文件。
-
-    有 ``paths_dataset.csv`` 时取第 4 列 ``source_path`` 非空且不是 NONE 标记的行
-    （与运行时拷贝逻辑相同的输入）；没有 CSV 时按旧方式展开 ``dataset_ids`` 目录。
-    """
-    paths: List[Path] = []
-    if paths_dataset_csv:
-        for row in csv.reader(io.StringIO(paths_dataset_csv)):
-            if not row or row[0].strip() == "agent_run_dataset_id" or len(row) < 4:
-                continue
-            sandbox_path = row[1].strip()
-            source_path = row[3].strip()
-            if sandbox_path == MANIFEST_NONE_MARKER or not source_path:
-                continue
-            paths.append(Path(source_path))
-        return paths
-    for dataset_id in dataset_ids or []:
-        try:
-            dataset_dir = _resolve_dataset_dir(config, dataset_id)
-        except (ValueError, FileNotFoundError):
-            # 运行时会用同一条报错让任务失败；预检只统计能找到的文件。
-            continue
-        paths.extend(p for p in sorted(dataset_dir.rglob("*")) if p.is_file() and not p.is_symlink())
-    return paths
-
-
 def measure_inputs(config, dataset_ids: Optional[Sequence[str]], paths_dataset_csv: Optional[str], host_dir: Optional[str]) -> InputStats:
     """只读统计；任何一个文件取不到大小就按 0 计，不影响判定方向。"""
-    stats = InputStats()
     dataset_total = 0
     dataset_max = 0
     count = 0
-    for path in dataset_source_paths(config, dataset_ids, paths_dataset_csv):
+    for path in dataset_source_paths(config, list(dataset_ids or []), paths_dataset_csv):
         try:
             size = path.stat().st_size
         except OSError:
@@ -170,7 +144,10 @@ def allowlist_hit(entries: Sequence[str], *, run_id: Optional[str], operation_id
 
 
 def lottery_hit(operation_id: str, percent: int) -> bool:
-    """对操作编号做稳定抽签：同一个操作编号每次结果相同。"""
+    """对操作编号做稳定抽签：同一个操作编号每次结果相同。
+
+    取操作编号 SHA-256 摘要的前 8 字节转成整数，对 100 取模，小于放量比例即命中。
+    """
     if percent <= 0:
         return False
     if percent >= 100:
@@ -191,12 +168,10 @@ def decide_backend(
     stats: InputStats,
     max_entries: int,
 ) -> BackendDecision:
-    """Apply the four steps to one task; raise only on the explicit-allowlist overflow."""
+    """Apply the four steps to one task."""
     revision = str(routing.get("sourceRevision", "static-default"))
-    docker = BackendDecision(BACKEND_DOCKER, "", "backend-off", revision, stats)
     if routing.get(KEY_EXECUTION_BACKEND) != BACKEND_ALIYUN:
-        docker = BackendDecision(BACKEND_DOCKER, "", "backend-off", revision, stats)
-        return docker
+        return BackendDecision(BACKEND_DOCKER, "", "backend-off", revision, stats)
     if not cloud_settings.available:
         return BackendDecision(BACKEND_DOCKER, "", "cloud-unconfigured", revision, stats)
     run_allowlist = [str(item) for item in routing.get(KEY_ALIYUN_RUN_ID_ALLOWLIST, [])]
@@ -213,13 +188,16 @@ def decide_backend(
         hit = allowlist_hit(operation_allowlist, run_id=None, operation_id=operation_id)
     if hit is not None:
         if violations:
-            raise InputTooLargeForCloudError(
-                f"allowlist entry {hit!r} targets the cloud sandbox but the input exceeds its limits: "
-                + "; ".join(violations)
+            logger.warning(
+                "CLOUD_ALLOWLIST_INPUT_OVER_LIMIT entry=%s violations=%s",
+                hit, "; ".join(violations),
             )
-        return BackendDecision(BACKEND_ALIYUN, cloud_settings.image_ref, f"allowlist:{hit}", revision, stats)
+        return BackendDecision(
+            BACKEND_ALIYUN, cloud_settings.image_ref, f"allowlist:{hit}", revision, stats,
+            limit_violations=tuple(violations),
+        )
     if violations:
-        return BackendDecision(BACKEND_DOCKER, "", "input-too-large", revision, stats)
+        return BackendDecision(BACKEND_DOCKER, "", "input-too-large", revision, stats, limit_violations=tuple(violations))
     if lottery_hit(operation_id or "", percent):
         return BackendDecision(BACKEND_ALIYUN, cloud_settings.image_ref, "lottery-hit", revision, stats)
     return BackendDecision(BACKEND_DOCKER, "", "lottery-miss", revision, stats)
@@ -234,6 +212,23 @@ def decision_log_fields(decision: BackendDecision) -> Dict[str, Any]:
             "reason": decision.reason,
             "runtime_image_ref": decision.runtime_image_ref or "-",
             "routing_source_revision": decision.routing_source_revision,
+            "limit_violations": list(decision.limit_violations),
         }
     )
     return payload
+
+
+__all__ = [
+    "BACKEND_ALIYUN",
+    "BACKEND_DOCKER",
+    "BackendDecision",
+    "InputStats",
+    "InputTooLargeForCloudError",
+    "allowlist_hit",
+    "dataset_source_paths",
+    "decide_backend",
+    "decision_log_fields",
+    "input_limit_violations",
+    "lottery_hit",
+    "measure_inputs",
+]

@@ -1369,7 +1369,13 @@ def _resolve_wrapper_interpreter(
     run on the SAME interpreter (codex 3c5a2858: container interpreter, never
     the host's), so mirror that choice and fail closed: an absolute venv path
     is probed with ``test -x`` before use.
+
+    云沙箱（``CloudSession``）没有镜像内预装的虚拟环境：执行器初始化时已经探测过
+    解释器并记在 ``probed_python_executable`` 上，包装器直接用它，不走下面的规则。
     """
+    probed = getattr(session, "probed_python_executable", None)
+    if probed:
+        return str(probed)
     use_venv = (not config.skip_environment_setup) or bool(
         getattr(session, "using_existing_container", False)
     )

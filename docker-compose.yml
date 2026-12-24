@@ -726,13 +726,16 @@ services:
       NACOS_ADDRESS: ${NACOS_ADDRESS:-nacos}
       NACOS_USER: ${NACOS_USER:-nacos}
       NACOS_PASSWORD: ${NACOS_PASSWORD:-nacos}
-      # 平台 04：阿里云 Agent Sandbox（e2b 兼容接口）的机器级设置。钥匙、地域、模板
+      # 阿里云 Agent Sandbox（e2b 兼容接口）的机器级设置。钥匙、地域、模板
       # 三项都非空时，动态配置 executionBackend=aliyun 才会真正分流到云端；任何一项
       # 为空则任务一律留在本地 Docker。密钥只经部署机的环境文件注入，不写进仓库。
       E2B_API_KEY: ${E2B_API_KEY:-}
       AF_SANDBOX_ALIYUN_REGION: ${AF_SANDBOX_ALIYUN_REGION:-}
       AF_SANDBOX_ALIYUN_TEMPLATE: ${AF_SANDBOX_ALIYUN_TEMPLATE:-}
       AF_SANDBOX_ALIYUN_UPLOAD_MAX_BYTES: ${AF_SANDBOX_ALIYUN_UPLOAD_MAX_BYTES:-31457280}
+      # 接口地址与域名留空时按地域推导；只有走自定义接入点时才需要填。
+      AF_SANDBOX_ALIYUN_API_URL: ${AF_SANDBOX_ALIYUN_API_URL:-}
+      AF_SANDBOX_ALIYUN_DOMAIN: ${AF_SANDBOX_ALIYUN_DOMAIN:-}
     volumes:
       - ./data/agent_datasets:/data/agent_datasets
       - ./data/database_fetched:/data/database_fetched

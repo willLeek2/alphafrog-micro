@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 API_KEY_ENV_VAR = "E2B_API_KEY"
 REGION_ENV_VAR = "AF_SANDBOX_ALIYUN_REGION"
@@ -64,6 +64,22 @@ class CloudSettings:
     @property
     def image_ref(self) -> str:
         return f"{ALIYUN_IMAGE_PREFIX}{self.region}:{self.template}"
+
+    def for_region_and_template(self, region: str, template: str) -> "CloudSettings":
+        """任务记录里冻结的（地域, 模板）对应的设置。
+
+        地域与当前配置相同时保留机器上显式配置的接口地址与域名；地域不同则按
+        地域推导默认值——显式配置的地址只对配置时的地域有效。
+        """
+        if region == self.region:
+            return replace(self, template=template)
+        return replace(
+            self,
+            region=region,
+            template=template,
+            api_url=default_api_url(region),
+            domain=default_domain(region),
+        )
 
 
 def parse_aliyun_image_ref(value: str) -> tuple[str, str] | None:
