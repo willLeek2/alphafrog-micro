@@ -39,7 +39,7 @@ DEFAULT_INSTALL_TIMEOUT_SECONDS = 900
 REQUEST_TIMEOUT_MARGIN_SECONDS = 30
 
 # 包装器命令的识别特征：sandbox_runner 用 ``python -m app.bounded_exec_wrapper`` 启动它。
-WRAPPER_COMMAND_MARKER = "app.bounded_exec_wrapper"
+WRAPPER_COMMAND_MARKER = "-m app.bounded_exec_wrapper"
 
 
 @dataclass(frozen=True)

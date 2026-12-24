@@ -1306,14 +1306,18 @@ async def create_task(request: ExecuteRequest):
             request_fingerprint=early_decision.task.request_fingerprint,
         )
     task_id = str(uuid.uuid4())
-    # 四步判定选执行后端并冻结进 runtime_image_ref。只有总开关是 aliyun 且机器上
-    # 配齐了钥匙、地域、模板时才去统计宿主机文件体积（走线程，不阻塞事件循环）；
-    # 判定结果执行期不再读热配置。允许名单命中但输入超限时任务照常登记并冻结为
-    # 云端任务，由执行器在创建沙箱之前复核并以任务失败结束——创建接口这里不能
+    # 四步判定选执行后端并冻结进 runtime_image_ref。总开关是 aliyun 时都走一遍判定
+    # 并留日志：机器上配齐了钥匙、地域、模板才去统计宿主机文件体积（走线程，不阻塞
+    # 事件循环），没配齐就按空统计判定，日志里记下 reason=cloud-unconfigured，任务留在
+    # 本地；判定结果执行期不再读热配置。允许名单命中但输入超限时任务照常登记并冻结
+    # 为云端任务，由执行器在创建沙箱之前复核并以任务失败结束——创建接口这里不能
     # 直接报错，否则上游拿不到任务编号会反复重发。
     frozen_routing = dynamic_config.cloud_routing_snapshot()
-    if frozen_routing.get("executionBackend") == "aliyun" and cloud_settings.available:
-        input_stats = await asyncio.to_thread(_measure_cloud_inputs, config, request)
+    if frozen_routing.get("executionBackend") == "aliyun":
+        if cloud_settings.available:
+            input_stats = await asyncio.to_thread(_measure_cloud_inputs, config, request)
+        else:
+            input_stats = InputStats()
         decision = decide_backend(
             frozen_routing,
             cloud_settings,

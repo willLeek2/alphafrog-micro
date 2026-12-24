@@ -521,6 +521,9 @@ class CloudSessionTest(unittest.TestCase):
         self.assertEqual(client.calls[1][2]["timeout"], 60)
         session.execute_command("python -m app.bounded_exec_wrapper x.json")
         self.assertEqual(client.calls[2][2]["timeout"], 7200)
+        # 目录名或文件名里恰好含有包装器模块名（没有 ``-m`` 前缀）的控制命令仍是短超时。
+        session.execute_command("cd /opt/app.bounded_exec_wrapper.d && cp x.json app.bounded_exec_wrapper.json")
+        self.assertEqual(client.calls[3][2]["timeout"], 60)
 
     def test_install_runs_pip_as_user_and_raises_on_failure(self):
         client = _FakeClient()
@@ -659,11 +662,19 @@ class CreateTaskBackendFreezeTest(unittest.TestCase):
         self.assertIn("single workspace file 20480 bytes > limit 16384", selected[0])
 
     def test_unconfigured_machine_skips_input_measurement(self):
+        # 总开关是 aliyun 但机器没配钥匙：不扫盘，判定按空统计进行，日志留下
+        # reason=cloud-unconfigured 作为证据，任务留在本地。
         self.dynamic.apply_dynamic_payload({"executionBackend": "aliyun", "aliyunOperationAllowlist": ["run-1:call-1:1"]})
-        with patch.object(main, "cloud_settings", _cloud_settings(api_key="")), patch.object(main, "_measure_cloud_inputs") as measure:
+        with patch.object(main, "cloud_settings", _cloud_settings(api_key="")), patch.object(
+            main, "_measure_cloud_inputs"
+        ) as measure, self.assertLogs(main.logger, level="INFO") as logs:
             asyncio.run(main.create_task(_keyed_request()))
         measure.assert_not_called()
         self.assertEqual(self._created_task().runtime_image_ref, main.config.sandbox_image)
+        selected = [line for line in logs.output if "TASK_BACKEND_SELECTED" in line]
+        self.assertEqual(len(selected), 1)
+        self.assertIn("backend=docker", selected[0])
+        self.assertIn("reason=cloud-unconfigured", selected[0])
 
     def test_backend_off_skips_input_measurement(self):
         with patch.object(main, "_measure_cloud_inputs") as measure:
@@ -787,8 +798,9 @@ class WorkerDispatchTest(unittest.TestCase):
         self.assertEqual(task_id, task.task_id)
         self.assertEqual(candidate.status, TaskStatus.FAILED)
         self.assertEqual(candidate.result.exit_code, -1)
-        self.assertIn("workspace has 5 files, limit 4", candidate.result.stderr)
-        self.assertEqual(candidate.error, "workspace has 5 files, limit 4")
+        # 异常文本原样进入任务的 stderr 与 error，固定前缀可按标识码检索。
+        self.assertEqual(candidate.result.stderr, "INPUT_TOO_LARGE_FOR_CLOUD: workspace has 5 files, limit 4")
+        self.assertEqual(candidate.error, "INPUT_TOO_LARGE_FOR_CLOUD: workspace has 5 files, limit 4")
         self.assertFalse(candidate.result.retryable)
         self.assertEqual(candidate.result.resource_usage.exit_reason, "EXECUTION_ERROR")
         self.assertTrue(any("Task %s failed" % task.task_id in line for line in logs.output))

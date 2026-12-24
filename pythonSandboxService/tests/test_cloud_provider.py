@@ -109,12 +109,20 @@ class ClassifyEntryTest(unittest.TestCase):
             "socket": _entry("sock", FileType.FILE, "/w/sock", "srwxr-xr-x", None, 0),
             "char device": _entry("zero", FileType.FILE, "/w/zero", "crw-rw-rw-", None, 0),
             "block device": _entry("disk", FileType.FILE, "/w/disk", "brw-rw----", None, 0),
+            # 沙箱里的守护进程 envd 是 Go 程序，权限串用大写首字符表示特殊条目。
+            "go symlink": _entry("L", FileType.FILE, "/w/L", "Lrwxrwxrwx", None, 0),
+            "go socket": _entry("S", FileType.FILE, "/w/S", "Srwxr-xr-x", None, 0),
+            "go device": _entry("D", FileType.FILE, "/w/D", "Drw-r--r--", None, 0),
+            "go unknown": _entry("Q", FileType.FILE, "/w/Q", "?rw-r--r--", None, 0),
+            "go fifo": _entry("P", FileType.FILE, "/w/P", "Prw-r--r--", None, 0),
         }
         for name, entry in cases.items():
             with self.subTest(name):
                 classified = classify_entry(entry, "/w")
                 self.assertFalse(classified.is_dir)
                 self.assertFalse(classified.is_regular_file)
+        # 小写 d 是目录，不能被当成特殊条目。
+        self.assertTrue(classify_entry(_entry("d", FileType.DIR, "/w/d", "drwxr-xr-x", None, 4096), "/w").is_dir)
 
     def test_list_dir_goes_through_the_same_mapping_with_transfer_timeout(self):
         handle = _handle(list=MagicMock(return_value=[_entry("sub", FileType.DIR, "/w/sub", "rwxr-xr-x", None, 4096), _entry("l", FileType.FILE, "/w/l", "lrwxrwxrwx", "/x", 1)]))

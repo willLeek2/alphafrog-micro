@@ -6,15 +6,17 @@
    超限在这里以任务失败结束，不创建沙箱）；
 2. ``Sandbox.create`` 创建沙箱，拿到 ``sandbox_id`` 后立即回调 ``on_sandbox_created``
    让任务表先记下编号——后面无论成功、超时还是异常，都能在任务表里查到沙箱；
-3. 以 root 初始化：确认非特权执行用户、探测解释器、建目录、上传平台脚本（两层结构，
-   与本地运行镜像一致）、对 ``/sandbox`` 统一赋权，然后把平台脚本目录改成 root 只读；
+3. 以 root 初始化：确认非特权执行用户、建目录、上传平台脚本（两层结构，与本地
+   运行镜像一致）、对 ``/sandbox`` 统一赋权，然后把平台脚本目录改成 root 只读；
+   解释器以执行用户身份探测（避免命中 root 私有目录下的 Python）；
 4. 工作区上行同步：宿主机目录里的常规文件（按 ``archive_pack._is_excluded`` 过滤、
    跳过符号链接）逐个上传到云沙箱的 ``/sandbox/workspace``，完成后再对 ``/sandbox``
    整体赋权一次，让上传的文件都能被执行用户改动；
 5. 以执行用户身份做写入探测、写运行环境文件，再复用 ``run_in_open_session``
    ——它是传输无关的，只通过 ``session`` 交互；
 6. 工作区下行同步：包装器自身正常退出（含用户脚本非零退出）才同步；主动取消、
-   超时、包装器崩溃都跳过同步，保留宿主机执行前的状态；
+   超时、包装器崩溃都跳过同步，保留宿主机执行前的状态；上传途中被取消时云沙箱里
+   只有半截工作区，同样不运行脚本、不同步回来，直接按已取消收尾；
 7. ``finally`` 里销毁沙箱。
 
 下行同步的四个硬规则：
@@ -22,8 +24,10 @@
   相对路径含 ``..`` 的条目拒绝，遍历步数不超过归档条目上限；
 - 先在同盘暂存目录里校验完整、再应用回宿主机目录；暂存目录名不以 ``ws-restore-``
   开头（服务启动时会清理那种名字的目录）；
-- 应用顺序是「先删云端已没有的旧文件，再清理被同名新内容替代的旧文件或旧目录，
-  再写新内容，最后删除变空的子目录」，删除只作用于过滤范围内的条目；
+- 应用顺序是「先删云端已没有的旧文件，再为同名新内容腾出位置，再写新内容，最后
+  删除变空的子目录」，删除只作用于过滤范围内的条目；腾位置时逐级清掉祖先上的
+  旧软链接与非目录条目，真实目录只清空过滤范围内的内容，里面还有受保护文件就
+  拒绝覆盖（绝不整树删除）；
 - 落盘后规范属主为 ``10000:10001``（本地任务容器的用户），目录 0755、文件 0644，
   这一步放在 ``finally`` 里；用户脚本退出码为 0 但云端工作区超出单文件、总体积或
   条目数上限时抛出异常，任务记为 FAILED，不静默丢文件。
@@ -36,7 +40,6 @@ import io
 import logging
 import os
 import shlex
-import shutil
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -45,6 +48,7 @@ from typing import Any, Callable, Dict, List, Tuple
 from ..archive_pack import _inside, _is_excluded, _normalize_ownership
 from ..cloud.session import CloudSession, CommandOutput
 from ..cloud.settings import CHILD_GID, CHILD_UID, CloudSettings, parse_aliyun_image_ref
+from ..models import SandboxResourceUsage
 from ..providers.aliyun import AliyunSandboxClient, CloudSandboxError
 from ..runtime_environment import (
     ExecutionEnvironment,
@@ -92,8 +96,15 @@ DEFAULT_CHILD_USER_NAME = "alphafrog-sandbox"
 MKDIR_BATCH_SIZE = 200
 
 
+# 超限错误消息的固定前缀：任务终态的 error / stderr 里按它检索。
+INPUT_TOO_LARGE_PREFIX = "INPUT_TOO_LARGE_FOR_CLOUD"
+
+
 class InputTooLargeForCloudError(ValueError):
-    """上传前的体积或条目数预检不通过。"""
+    """上传前的体积或条目数预检不通过；消息固定以 ``INPUT_TOO_LARGE_FOR_CLOUD: `` 开头。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(f"{INPUT_TOO_LARGE_PREFIX}: {message}")
 
 
 class CloudWorkspaceTooLargeError(RuntimeError):
@@ -168,61 +179,88 @@ def _exec_checked(session: CloudSession, argv: List[str], what: str) -> None:
         )
 
 
-def _exec_as_root(session: CloudSession, argv: List[str], what: str) -> CommandOutput:
-    """以 root 执行一条命令并返回输出；非零退出由调用方判断。"""
+def _exec_as(session: CloudSession, user: str, argv: List[str]) -> CommandOutput:
+    """以指定用户执行一条命令并返回输出；非零退出由调用方判断。"""
     previous = session.command_user
-    session.command_user = "root"
+    session.command_user = user
     try:
         return session.execute_command(shlex.join(argv))
     finally:
         session.command_user = previous
 
 
-def parse_child_user(spec: str | None) -> Tuple[str, int, int]:
-    """把 ``AF_SANDBOX_CHILD_USER`` 的三种写法统一成（默认用户名, uid, gid）。
+def _exec_as_root(session: CloudSession, argv: List[str]) -> CommandOutput:
+    return _exec_as(session, "root", argv)
 
-    接受用户名、纯数字编号（uid）、``uid:gid`` 三种；用户名只在没有同编号用户时
-    用来新建用户，编号才是与本地运行镜像对齐的关键。
+
+def _exec_root_checked(session: CloudSession, argv: List[str], what: str) -> None:
+    output = _exec_as_root(session, argv)
+    if output.exit_code != 0:
+        raise CloudSandboxError(
+            f"cloud step {what!r} failed in sandbox {session.sandbox_id}: "
+            f"exit_code={output.exit_code} stderr={(output.stderr or '')[:512]!r}"
+        )
+
+
+def _name_taken(session: CloudSession, kind: str, name: str) -> bool:
+    """沙箱的系统用户库里是否已经有这个名字的组（``group``）或用户（``passwd``）。"""
+    return _exec_as_root(session, ["getent", kind, name]).exit_code == 0
+
+
+def parse_child_user(spec: str | None) -> Tuple[str, int, int]:
+    """把 ``AF_SANDBOX_CHILD_USER`` 的写法统一成（默认用户名, uid, gid）。
+
+    与 ``config.reject_root_container_user`` 接受同一套写法：用户名、纯数字编号、
+    ``uid:gid``，以及冒号两侧各自为名称或数字的组合。数字的一侧取编号，名称的
+    一侧作为新建用户（或组）时候选名字，缺的编号用 ``CHILD_UID`` / ``CHILD_GID``；
+    编号才是与本地运行镜像对齐的关键，名字只在没有同编号用户时用来新建。
     """
     text = (spec or "").strip()
     if not text:
         return DEFAULT_CHILD_USER_NAME, CHILD_UID, CHILD_GID
-    if ":" in text:
-        uid_text, _, gid_text = text.partition(":")
-        return DEFAULT_CHILD_USER_NAME, int(uid_text), int(gid_text or CHILD_GID)
-    if text.isdigit():
-        return DEFAULT_CHILD_USER_NAME, int(text), CHILD_GID
-    return text, CHILD_UID, CHILD_GID
+    left, sep, right = text.partition(":")
+    left, right = left.strip(), right.strip()
+    if not sep:
+        if left.isdigit():
+            return DEFAULT_CHILD_USER_NAME, int(left), CHILD_GID
+        return left, CHILD_UID, CHILD_GID
+    user_name = DEFAULT_CHILD_USER_NAME if left.isdigit() else left
+    uid = int(left) if left.isdigit() else CHILD_UID
+    gid = int(right) if right.isdigit() else CHILD_GID
+    return user_name, uid, gid
 
 
 def init_cloud_sandbox(client: AliyunSandboxClient, session: CloudSession, *, child_user: str, config) -> Dict[str, Any]:
     """以 root 完成初始化；返回各步耗时（毫秒）、解析出的执行用户名与解释器。
 
-    执行用户按编号幂等创建：先按编号查组、查用户，存在就复用（并保证主组正确），
-    不存在才新建；官方预热模板没有预建这个用户。所有拼接都经过 ``shlex``。
+    执行用户按编号幂等创建：先按编号查组、查用户，存在就复用（并保证主组正确、
+    家目录对齐到 /sandbox），不存在才新建；官方预热模板没有预建这个用户。
+    候选名字已被其他编号占用时改用「默认名-编号」。所有拼接都经过 ``shlex``。
     """
     workdir = config.workdir.rstrip("/")
     default_name, uid, gid = parse_child_user(child_user)
     timings: Dict[str, int] = {}
     t0 = time.monotonic()
-    # 1. 组：按编号查，不存在就建。
-    _exec_root_checked(
-        session,
-        ["sh", "-c", f"getent group {gid} >/dev/null 2>&1 || groupadd -g {gid} {shlex.quote(default_name)}"],
-        "groupadd",
-    )
-    # 2. 用户：按编号查，已存在就复用其用户名并保证主组；不存在就新建，家目录放在
-    #    /sandbox（与本地运行镜像一致），否则 pip --user 与绘图库写缓存时没有可写的家目录。
-    existing = _exec_as_root(session, ["getent", "passwd", str(uid)], "getent-passwd")
-    if existing.exit_code == 0 and existing.stdout.strip():
-        user_name = existing.stdout.split(":", 1)[0].strip()
+    # 1. 组：按编号查，不存在就建；候选组名已被其他编号的组占用时改用带编号的名字。
+    if _exec_as_root(session, ["getent", "group", str(gid)]).exit_code != 0:
+        group_name = default_name if not _name_taken(session, "group", default_name) else f"{DEFAULT_CHILD_USER_NAME}-{gid}"
+        _exec_root_checked(session, ["groupadd", "-g", str(gid), group_name], "groupadd")
+    # 2. 用户：按编号查，已存在就复用其用户名、保证主组、把家目录对齐到 /sandbox；
+    #    不存在就新建，家目录放在 /sandbox（与本地运行镜像一致），否则 pip --user
+    #    与绘图库写缓存时没有可写的家目录。
+    existing = _exec_as_root(session, ["getent", "passwd", str(uid)])
+    fields = existing.stdout.strip().split(":") if existing.exit_code == 0 and existing.stdout.strip() else []
+    if fields:
+        user_name = fields[0].strip()
         _exec_root_checked(
             session,
             ["sh", "-c", f'test "$(id -g {shlex.quote(user_name)})" = {gid} || usermod -g {gid} {shlex.quote(user_name)}'],
             "usermod",
         )
+        if len(fields) < 6 or fields[5].strip() != workdir:
+            _exec_root_checked(session, ["usermod", "-d", workdir, user_name], "usermod-home")
     else:
-        user_name = default_name
+        user_name = default_name if not _name_taken(session, "passwd", default_name) else f"{DEFAULT_CHILD_USER_NAME}-{uid}"
         _exec_root_checked(
             session,
             ["useradd", "-u", str(uid), "-g", str(gid), "-d", workdir, "-M", "-s", "/sbin/nologin", user_name],
@@ -233,8 +271,9 @@ def init_cloud_sandbox(client: AliyunSandboxClient, session: CloudSession, *, ch
         ["sh", "-c", f'test "$(id -u {shlex.quote(user_name)})" = {uid} && test "$(id -g {shlex.quote(user_name)})" = {gid}'],
         "user-identity",
     )
-    # 3. 解释器：包装器与 pip 用同一个绝对路径。
-    probe = _exec_as_root(session, ["sh", "-c", "command -v python3 || command -v python"], "interpreter-probe")
+    # 3. 解释器：以执行用户身份探测（避免命中 root 私有目录下的 Python），
+    #    包装器与 pip 用同一个绝对路径。
+    probe = _exec_as(session, user_name, ["sh", "-c", "command -v python3 || command -v python"])
     interpreter = probe.stdout.strip().splitlines()[-1].strip() if probe.stdout.strip() else ""
     if probe.exit_code != 0 or not interpreter.startswith("/"):
         raise CloudSandboxError(f"no python interpreter found in sandbox {session.sandbox_id}")
@@ -271,15 +310,6 @@ def init_cloud_sandbox(client: AliyunSandboxClient, session: CloudSession, *, ch
     return {"timings": timings, "user": user_name, "uid": uid, "gid": gid, "python": interpreter}
 
 
-def _exec_root_checked(session: CloudSession, argv: List[str], what: str) -> None:
-    output = _exec_as_root(session, argv, what)
-    if output.exit_code != 0:
-        raise CloudSandboxError(
-            f"cloud step {what!r} failed in sandbox {session.sandbox_id}: "
-            f"exit_code={output.exit_code} stderr={(output.stderr or '')[:512]!r}"
-        )
-
-
 # ----------------------------------------------------------------------
 # input measurement (shared with backend_policy)
 # ----------------------------------------------------------------------
@@ -312,18 +342,22 @@ def dataset_source_paths(config, dataset_ids: List[str] | None, paths_dataset_cs
 
 
 def _expanded_dataset_ids(config, dataset_ids: List[str] | None) -> List[str]:
-    """清单数据集展开为成员数据集编号；展开失败时退回原始编号。"""
+    """清单数据集展开为成员数据集编号；展开失败时退回原始编号。
+
+    成员目录或文件缺失不在这里报错（运行时会用同一条报错让任务失败），能展开
+    多少就统计多少；清单自身的目录与展开出的成员都算进来。
+    """
     cleaned = [str(item).strip() for item in (dataset_ids or []) if str(item).strip()]
     if not cleaned:
         return []
     try:
         from ..dataset_manifest import expand_dataset_ids
 
-        expanded = expand_dataset_ids(config.data_dir, cleaned)
-        ids = list(expanded.atomic_ids) or cleaned
+        expanded = expand_dataset_ids(config.data_dir, cleaned, fail_fast_on_missing_ready=False)
+        ids = list(expanded.manifest_ids) + list(expanded.atomic_ids)
     except Exception:  # 预检不能因为清单问题失败：运行时会报同一条错误
         ids = cleaned
-    return ids
+    return ids or cleaned
 
 
 # ----------------------------------------------------------------------
@@ -393,30 +427,41 @@ def upload_workspace(
     max_total_bytes: int,
     max_entries: int,
     cancel_requested: Callable[[], bool] | None = None,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
     """把宿主机工作区目录上传到云沙箱的 ``/sandbox/workspace``。
 
-    上传过程中收到取消请求就停止上传（包装器启动后会立刻观察到取消标记并返回
-    已取消，所以不必把剩下的文件传完）。
+    上传过程中收到取消请求就停止上传，并返回 ``upload_stopped_by_cancel=True``：
+    这时云沙箱里只有半截工作区，调用方不能再运行脚本，也不能把云端内容同步
+    回来（否则宿主机上没传上去的文件会被当成「云端已删」而删除）。
+    ``uploaded_bytes`` 只统计真正写进云端的字节数。
     """
     root = Path(host_dir)
     files = scan_workspace(root)
-    total = check_upload_budget(files, max_file_bytes=max_file_bytes, max_total_bytes=max_total_bytes, max_entries=max_entries)
+    check_upload_budget(files, max_file_bytes=max_file_bytes, max_total_bytes=max_total_bytes, max_entries=max_entries)
     remote_dirs = [f"{CLOUD_WORKSPACE_PATH}/{relative}" for relative in scan_workspace_dirs(root)]
     for start in range(0, len(remote_dirs), MKDIR_BATCH_SIZE):
         batch = remote_dirs[start:start + MKDIR_BATCH_SIZE]
         _exec_checked(session, ["mkdir", "-p", *batch], "workspace-mkdir")
     uploaded = 0
+    uploaded_bytes = 0
+    stopped_by_cancel = False
     for full, relative in files:
         if cancel_requested is not None and cancel_requested():
             logger.info(
                 "CLOUD_WORKSPACE_UPLOAD_STOPPED_BY_CANCEL sandbox_id=%s uploaded=%s total=%s",
                 session.sandbox_id, uploaded, len(files),
             )
+            stopped_by_cancel = True
             break
-        client.write_file(session.handle, f"{CLOUD_WORKSPACE_PATH}/{relative}", full.read_bytes(), user=session.command_user)
+        payload = full.read_bytes()
+        client.write_file(session.handle, f"{CLOUD_WORKSPACE_PATH}/{relative}", payload, user=session.command_user)
         uploaded += 1
-    return {"uploaded_files": uploaded, "uploaded_bytes": total}
+        uploaded_bytes += len(payload)
+    return {
+        "uploaded_files": uploaded,
+        "uploaded_bytes": uploaded_bytes,
+        "upload_stopped_by_cancel": stopped_by_cancel,
+    }
 
 
 # ----------------------------------------------------------------------
@@ -466,15 +511,77 @@ def list_remote_files(
     return sorted(result)
 
 
+def _plain_relative(relative: str) -> PurePosixPath:
+    """纯词法校验：相对路径，没有空段、``.`` 与 ``..``。"""
+    pure = PurePosixPath(relative)
+    if pure.is_absolute() or not pure.parts or any(part in ("", ".", "..") for part in pure.parts):
+        raise CloudSandboxError(f"refusing to write {relative!r}: not a plain relative path")
+    return pure
+
+
 def _safe_target(base: Path, relative: str) -> Path:
     """``base / relative``，拒绝 ``..`` 与绝对路径，并要求解析后的父目录仍在 ``base`` 内。"""
-    pure = PurePosixPath(relative)
-    if pure.is_absolute() or not pure.parts or any(part in ("..", "") for part in pure.parts):
-        raise CloudSandboxError(f"refusing to write {relative!r}: not a plain relative path")
+    pure = _plain_relative(relative)
     target = base.joinpath(*pure.parts)
     if not _inside(base.resolve(), target.parent.resolve()):
         raise CloudSandboxError(f"refusing to write {relative!r}: resolves outside {base}")
     return target
+
+
+def _unlink_if_not_plain_path(path: Path) -> None:
+    """软链接，以及既不是常规文件也不是目录的条目（管道、套接字、设备文件）先删掉。
+
+    删除的是软链接本身，不跟随到它指向的位置。
+    """
+    if path.is_symlink() or (os.path.lexists(path) and not path.is_file() and not path.is_dir()):
+        path.unlink()
+
+
+def _empty_directory(root: Path, directory: Path) -> None:
+    """清空并删除一个真实目录，只动过滤范围内的内容。
+
+    受排除规则保护的本地文件（``.env``、``tmp/``、``*.log`` 等）不碰；因此目录
+    仍然非空时抛错拒绝覆盖，绝不整树删除。
+    """
+    for dirpath, dirnames, filenames in os.walk(directory, topdown=False):
+        current = Path(dirpath)
+        if current.is_symlink() or not _in_scope(root, current.relative_to(root).as_posix()):
+            continue
+        for name in list(dirnames) + list(filenames):
+            candidate = current / name
+            if not _is_excluded(name):
+                _unlink_if_not_plain_path(candidate)
+        if current != directory:
+            try:
+                current.rmdir()
+            except OSError:
+                pass
+    try:
+        directory.rmdir()
+    except OSError as error:
+        raise CloudSandboxError(
+            f"refusing to replace directory {directory} with a file: protected local files remain inside"
+        ) from error
+
+
+def _clear_conflicts(root: Path, relative: str) -> Path:
+    """为云端文件 ``relative`` 腾出宿主机上的落盘位置，返回目标文件位置。
+
+    自顶向下先清掉每一级祖先上的软链接与非目录条目（普通文件、管道等），再
+    处理目标本身：软链接或特殊文件直接删除；真实目录只清理过滤范围内的内容
+    并删除空目录，里面还有受保护文件时拒绝覆盖。全部按词法拼接逐级处理，
+    清理完才做解析校验——先解析会顺着旧软链接算到工作区外面或别的子目录里。
+    """
+    pure = _plain_relative(relative)
+    ancestor = root
+    for part in pure.parts[:-1]:
+        ancestor = ancestor / part
+        _unlink_if_not_plain_path(ancestor)
+    target = ancestor / pure.parts[-1]
+    _unlink_if_not_plain_path(target)
+    if target.is_dir():
+        _empty_directory(root, target)
+    return _safe_target(root, relative)
 
 
 def _remove_tree(root: Path) -> None:
@@ -506,7 +613,7 @@ def download_workspace(
     """把云端工作区镜像回宿主机目录；返回统计。
 
     先在暂存目录里下载并校验全部文件，任何一个上限超出都在触碰宿主机目录之前
-    抛出；校验通过后按「删旧文件 → 清理同名冲突 → 写新内容 → 删空目录」的顺序
+    抛出；校验通过后按「删旧文件 → 腾出位置 → 写新内容 → 删空目录」的顺序
     应用回宿主机目录，最后规范属主、删除暂存目录。
     """
     root = Path(host_dir)
@@ -535,16 +642,10 @@ def download_workspace(
                 if relative not in remote_names:
                     full.unlink()
                     stats["removed_files"] += 1
-            # 2. 即将被同名新文件替代的旧文件、旧目录或符号链接先清掉。
+            # 2. 为新内容腾出位置：逐级清掉祖先上的旧软链接与非目录条目，再处理同名的
+            #    旧文件、旧目录（真实目录只清空过滤范围内的内容，受保护文件在就拒绝覆盖）。
             for relative, _size in remote:
-                target = _safe_target(root, relative)
-                parent = target.parent
-                if parent != root and parent.exists() and not parent.is_dir():
-                    parent.unlink()
-                if target.is_symlink():
-                    target.unlink()
-                elif target.is_dir():
-                    shutil.rmtree(target)
+                _clear_conflicts(root, relative)
             # 3. 内容有变化的文件原子替换。
             for relative, _size in remote:
                 source = staging / relative
@@ -629,16 +730,21 @@ def run_in_cloud_sandbox(
         raise ValueError(f"invalid cloud image reference: {image_ref!r}")
     client = client or AliyunSandboxClient(settings)
 
-    # 创建沙箱之前复核一次输入体积：允许名单显式指定的任务在创建接口处不拦截，
-    # 超限在这里以任务失败结束，不花创建沙箱的时间；也拦住排队期间工作区被写超限的情况。
+    # 创建沙箱之前复核一次输入体积（数据集与工作区都查，没有工作区的任务也查数据集）：
+    # 允许名单显式指定的任务在创建接口处不拦截，超限在这里以任务失败结束，不花创建
+    # 沙箱的时间；也拦住排队期间工作区被写超限的情况。
+    check_dataset_budget(config, dataset_ids, paths_dataset_csv, max_file_bytes=max_file_bytes)
     if workspace_mount is not None:
-        check_dataset_budget(config, dataset_ids, paths_dataset_csv, max_file_bytes=max_file_bytes)
         check_upload_budget(
             scan_workspace(Path(workspace_mount.host_dir)),
             max_file_bytes=max_file_bytes,
             max_total_bytes=max_total_bytes,
             max_entries=max_entries,
         )
+    if not settings.api_key:
+        # 进程重启后机器配置里的钥匙可能被清空；冻结为云端的任务在这里直接失败，
+        # 不带着空钥匙去创建沙箱。
+        raise CloudSandboxError("E2B_API_KEY is missing for frozen cloud task")
 
     t0 = time.monotonic()
     t_create = time.monotonic()
@@ -653,7 +759,7 @@ def run_in_cloud_sandbox(
     logger.info("CLOUD_SANDBOX_CREATED task=%s sandbox_id=%s image=%s create_ms=%s", task_id, sandbox_id, image_ref, create_ms)
     session = CloudSession(client, handle, sandbox_id=sandbox_id, command_user=config.container_user)
     result: Dict[str, Any] | None = None
-    sync_stats: Dict[str, int] = {}
+    sync_stats: Dict[str, Any] = {}
     try:
         # 先落库再执行：之后无论成败，任务表里都能查到沙箱编号。
         if on_sandbox_created is not None:
@@ -673,8 +779,28 @@ def run_in_cloud_sandbox(
                     cancel_requested=lambda: _cancel_requested(task_id),
                 )
             )
+            if sync_stats.get("upload_stopped_by_cancel"):
+                # 上传中途被取消：云沙箱里只有半截工作区，既不运行脚本也不同步回来，
+                # 直接按已取消收尾，宿主机工作区保持执行前的状态。
+                logger.info("CLOUD_TASK_CANCELLED_DURING_UPLOAD task=%s sandbox_id=%s sync=%s", task_id, sandbox_id, sync_stats)
+                execution_environment = collect_cloud_environment(image_ref)
+                result = _cancelled_before_run_result(
+                    config=config,
+                    dataset_ids=dataset_ids,
+                    sandbox_id=sandbox_id,
+                    queue_wait_ms=queue_wait_ms,
+                    resource_class=resource_class,
+                    execution_environment=execution_environment,
+                    init_timings=init_timings,
+                    create_ms=create_ms,
+                    sync_stats=sync_stats,
+                    t0=t0,
+                )
+                return result
             # 上传完成后再整体赋权一次：文件接口写出的属主未必是执行用户。
-            _exec_as_root(session, ["chown", "-R", f"{init['uid']}:{init['gid']}", config.workdir.rstrip("/")], "chown-workspace")
+            _exec_root_checked(
+                session, ["chown", "-R", f"{init['uid']}:{init['gid']}", config.workdir.rstrip("/")], "chown-workspace"
+            )
             _verify_persistent_workspace_writable(session, CLOUD_WORKSPACE_PATH)
         execution_environment = collect_cloud_environment(image_ref)
         write_runtime_environment_to_container(
@@ -739,6 +865,61 @@ def run_in_cloud_sandbox(
     finally:
         killed = client.kill(sandbox_id)
         logger.info("CLOUD_SANDBOX_DESTROYED task=%s sandbox_id=%s killed=%s", task_id, sandbox_id, killed)
+
+
+def _cancelled_before_run_result(
+    *,
+    config,
+    dataset_ids: List[str] | None,
+    sandbox_id: str,
+    queue_wait_ms: int,
+    resource_class: str,
+    execution_environment: ExecutionEnvironment,
+    init_timings: Dict[str, int],
+    create_ms: int,
+    sync_stats: Dict[str, Any],
+    t0: float,
+) -> Dict[str, Any]:
+    """上传中途被取消时的结果：与 ``run_in_open_session`` 观察到取消时的返回同形。
+
+    主流程按 ``cancel_observed`` 写已取消终态（不可重试、退出原因 CANCELED），
+    宿主机工作区不做任何改动。
+    """
+    timings: Dict[str, Any] = dict(init_timings)
+    timings["container_create_ms"] = create_ms
+    timings["cloud_sync"] = dict(sync_stats)
+    timings["total_duration_ms"] = int((time.monotonic() - t0) * 1000)
+    return {
+        "workspace_script_completed_safely": False,
+        "exit_code": -1,
+        "stdout": "",
+        "stderr": "cancel requested while the workspace was being uploaded; the script did not run",
+        "dataset_dir": (f"{config.workdir}/input/{dataset_ids[0]}" if dataset_ids else ""),
+        "timings": timings,
+        "container_id": sandbox_id,
+        "resource_usage": SandboxResourceUsage(
+            resource_class=resource_class,
+            queue_wait_millis=queue_wait_ms,
+            exit_reason="CANCELED",
+            attribution_complete=False,
+            missing_fields=[
+                "cpuMillis",
+                "memoryPeakBytes",
+                "logicalBytesScanned",
+                "prepareMillis",
+                "executionWallMillis",
+                "cleanupMillis",
+                "datasetOpenCount",
+            ],
+        ).model_dump(mode="json"),
+        "finance_record_channel": None,
+        "cancel_observed": True,
+        "collected_artifacts": None,
+        "skipped_artifacts": None,
+        "execution_environment": execution_environment.model_dump(mode="json"),
+        # 云端工作区只有半截，宿主机工作区没有动过：下一轮按「不能原地继续」处理。
+        "workspace_safe_to_continue": False,
+    }
 
 
 def _cancel_requested(task_id: str) -> bool:

@@ -1,12 +1,16 @@
 """阿里云沙箱执行器的单元测试（开发包用替身，不联网）。
 
 覆盖：
-- 沙箱创建后立即回调落库；创建沙箱之前的输入体积复核（超限则不创建沙箱）；
-- 初始化：按编号复用或新建执行用户（getent / useradd / usermod）、探测解释器、
+- 沙箱创建后立即回调落库；创建沙箱之前的输入体积复核（有无工作区都查数据集，
+  超限则不创建沙箱，错误消息带固定前缀）、钥匙缺失时拒绝创建；
+- 初始化：按编号复用或新建执行用户（getent / groupadd / useradd / usermod）、候选名字
+  被占用时改用带编号的名字、复用用户时对齐家目录、以执行用户身份探测解释器、
   建目录、平台脚本以 root 两层上传、整体赋权、平台目录只读，以及各步的先后顺序；
-- 工作区上行同步：过滤规则、上限、远端建目录分批、上传途中收到取消就停下；
+- 工作区上行同步：过滤规则、上限、远端建目录分批、上传途中收到取消就停下并按
+  已取消收尾（不运行脚本、不同步回来、宿主机文件完好）；
 - 下行同步：包装器安全完成才同步（取消或崩溃则跳过）、同名文件与目录互相替代、
-  指向宿主机其他位置的符号链接被替换成常规文件、变空的子目录删除、越界条目拒绝、
+  祖先位置上的外指 / 内指 / 悬空符号链接与命名管道被替换成常规文件或目录、
+  含受保护文件的旧目录拒绝被同名文件覆盖、变空的子目录删除、越界条目拒绝、
   符号链接与特殊文件跳过、超限时整任务失败且不碰宿主机目录、中途出错也规范属主
   并清理暂存目录；
 - 复用 run_in_open_session 时传入的三个云端钩子；冻结的镜像引用决定模板；
@@ -15,7 +19,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import stat
 import sys
 import tempfile
 import types
@@ -100,10 +106,14 @@ class FakeSandboxClient:
     """记录调用顺序的开发包替身；``remote_files`` 模拟云沙箱 /sandbox 下的常规文件。
 
     ``run_command`` 按命令内容模拟这台「机器」的应答：
-    - ``getent passwd <uid>``：``existing_users`` 里有该编号就回答那一行，否则非零；
+    - ``getent passwd <uid>``：``existing_users`` 里有该编号就回答那一行（家目录取
+      ``existing_home``），否则非零；``getent passwd <name>``：名字在 ``taken_user_names``
+      或 ``existing_users`` 的值里才成功；
+    - ``getent group <gid|name>``：``existing_groups`` 里有这个编号或名字才成功；
     - ``command -v python3 || command -v python``：回答 ``interpreter``（空串表示没有）；
     - ``test "$(id -g <user>)" = <gid>``：``wrong_primary_group`` 为真时非零；
-    - ``fail_on`` 里的子串出现在命令里就按给定退出码失败（模拟某一步出错）。
+    - ``fail_on`` 里的子串出现在命令里就按给定退出码失败（模拟某一步出错）；
+      ``fail_on_occurrence`` 里 ``{子串: n}`` 表示该子串第 n 次出现起才失败（0 起）。
 
     ``list_overrides`` 给某个目录额外塞目录项（符号链接、特殊文件、越界条目）；
     ``symlinked_dirs`` 里的目录当作符号链接的目标：其中的文件不会自动出现在列目录
@@ -124,9 +134,14 @@ class FakeSandboxClient:
         self.list_overrides: dict[str, list] = {}
         self.symlinked_dirs: set[str] = set()
         self.existing_users: dict[int, str] = {}
+        self.existing_home = "/sandbox"
+        self.taken_user_names: set[str] = set()
+        self.existing_groups: set[str] = set()
         self.wrong_primary_group = False
         self.interpreter = INTERPRETER
         self.fail_on: dict[str, int] = {}
+        self.fail_on_occurrence: dict[str, int] = {}
+        self._occurrences: dict[str, int] = {}
         self.handle = SimpleNamespace(sandbox_id=sandbox_id)
 
     def create(self, **kwargs):
@@ -148,12 +163,24 @@ class FakeSandboxClient:
         for marker, code in self.fail_on.items():
             if marker in command:
                 return CommandOutcome(code, "", f"{marker}: simulated failure")
-        if "getent passwd" in command:
-            uid = int(command.rsplit(" ", 1)[1])
-            if uid in self.existing_users:
-                name = self.existing_users[uid]
-                return CommandOutcome(0, f"{name}:x:{uid}:10001::/sandbox:/sbin/nologin\n", "")
-            return CommandOutcome(2, "", "")
+        for marker, nth in self.fail_on_occurrence.items():
+            if marker in command:
+                seen = self._occurrences[marker] = self._occurrences.get(marker, 0) + 1
+                if seen - 1 >= nth:
+                    return CommandOutcome(9, "", f"{marker}#{seen}: simulated failure")
+        if command.startswith("getent passwd"):
+            key = command.rsplit(" ", 1)[1]
+            if key.isdigit():
+                uid = int(key)
+                if uid in self.existing_users:
+                    name = self.existing_users[uid]
+                    return CommandOutcome(0, f"{name}:x:{uid}:10001::{self.existing_home}:/sbin/nologin\n", "")
+                return CommandOutcome(2, "", "")
+            known = key in self.taken_user_names or key in self.existing_users.values()
+            return CommandOutcome(0, "", "") if known else CommandOutcome(2, "", "")
+        if command.startswith("getent group"):
+            key = command.rsplit(" ", 1)[1]
+            return CommandOutcome(0, "", "") if key in self.existing_groups else CommandOutcome(2, "", "")
         if "command -v python3" in command:
             if self.interpreter:
                 return CommandOutcome(0, self.interpreter + "\n", "")
@@ -258,6 +285,7 @@ class _Base(unittest.TestCase):
             client=self.client,
         )
         kwargs.update(overrides)
+        dataset_ids = kwargs.pop("dataset_ids", [])
         patched = patch.object(executor, "run_in_open_session")
         if script is not None:
             patched = patch.object(executor, "run_in_open_session", side_effect=lambda *_args, **_kwargs: script())
@@ -265,7 +293,7 @@ class _Base(unittest.TestCase):
             self.runner = runner
             if script is None:
                 runner.return_value = result or _result()
-            outcome = run_in_cloud_sandbox(config, "task-1", [], "print(1)", None, 30.0, **kwargs)
+            outcome = run_in_cloud_sandbox(config, "task-1", dataset_ids, "print(1)", None, 30.0, **kwargs)
         self.outcome = outcome
         return outcome
 
@@ -290,15 +318,21 @@ class HappyPathTest(_Base):
         self.assertEqual(self.recorded, ["sbx-0001"], "sandbox id is recorded right after create")
         commands = [command for command, _ in self.client.commands]
         users = [user for _, user in self.client.commands]
-        # 初始化命令：按编号查组、查用户、新建用户（家目录在 /sandbox）、核对编号、探测解释器、
-        # 建目录、整体赋权、平台目录只读；全部以 root 执行。
-        self.assertTrue(any("getent group 10001 >/dev/null 2>&1 || groupadd -g 10001 alphafrog-sandbox" in c for c in commands))
+        # 初始化命令：按编号查组、候选组名没被占用才用它、按编号查用户、查候选用户名、
+        # 新建用户（家目录在 /sandbox）、核对编号、以执行用户身份探测解释器、建目录、
+        # 整体赋权、平台目录只读；除解释器探测外全部以 root 执行。
+        self.assertEqual(("getent group 10001", "root"), self.client.commands[0])
+        self.assertEqual(("getent group alphafrog-sandbox", "root"), self.client.commands[1])
+        self.assertIn("groupadd -g 10001 alphafrog-sandbox", commands)
         self.assertIn("getent passwd 10000", commands)
+        self.assertIn("getent passwd alphafrog-sandbox", commands)
         self.assertTrue(any("useradd -u 10000 -g 10001 -d /sandbox -M -s /sbin/nologin alphafrog-sandbox" in c for c in commands))
         self.assertTrue(any('test "$(id -u alphafrog-sandbox)" = 10000 && test "$(id -g alphafrog-sandbox)" = 10001' in c for c in commands))
+        probe_at = next(i for i, (command, _) in enumerate(self.client.commands) if "command -v python3" in command)
+        self.assertEqual(self.client.commands[probe_at], ("sh -c 'command -v python3 || command -v python'", "alphafrog-sandbox"))
+        self.assertEqual(set(users[:probe_at]), {"root"}, "every init step before the probe runs as root")
         self.assertTrue(any(f"mkdir -p /sandbox/alphafrog-task-control /sandbox/runs /sandbox/workspace /sandbox/input {PLATFORM_DIR}/app {PLATFORM_DIR}/alphafrog_finance" == c for c in commands))
         self.assertTrue(any("chown -R root:root /opt/alphafrog/sandbox-platform && chmod -R u=rwX,go=rX /opt/alphafrog/sandbox-platform" in c for c in commands))
-        self.assertEqual(users[0], "root")
         # 平台脚本两层结构：顶层 2 个 + app/ 5 个 + 金融包源码，全部以 root 写入。
         plan = platform_upload_plan(service_root())
         platform_writes = [(path, user) for path, user in self.client.writes if path.startswith(PLATFORM_DIR + "/")]
@@ -318,7 +352,7 @@ class HappyPathTest(_Base):
         # 写入探测与运行环境文件。
         self.assertTrue(any(c.startswith("touch /sandbox/workspace/.af-write-probe-") for c in commands))
         self.assertIn("/sandbox/runtime-environment.json", self.client.remote_files)
-        # 先后顺序：回调落库 → 查组 → 查用户 → 建用户 → 核对编号 → 探测解释器 → 建目录 →
+        # 先后顺序：回调落库 → 查组 → 建组 → 查用户 → 建用户 → 核对编号 → 探测解释器 → 建目录 →
         # 平台脚本 → 第一次整体赋权 → 平台目录只读 → 工作区建目录 → 工作区上传 →
         # 上传后再整体赋权 → 写入探测 → 运行环境文件 → 列目录 → 读文件 → 销毁。
         events = self.client.events
@@ -326,6 +360,7 @@ class HappyPathTest(_Base):
         self.assertEqual(self.recorded, ["sbx-0001"])
         order = [
             self.client.event_index("command", "getent group 10001"),
+            self.client.event_index("command", "groupadd -g 10001 alphafrog-sandbox"),
             self.client.event_index("command", "getent passwd 10000"),
             self.client.event_index("command", "useradd -u 10000"),
             self.client.event_index("command", 'test "$(id -u alphafrog-sandbox)"'),
@@ -418,6 +453,77 @@ class HappyPathTest(_Base):
         self.assertEqual(target.read_bytes(), b"plain")
         self.assertEqual(Path("/etc/hosts").read_bytes(), hosts_before, "the link target is never written through")
 
+    def test_download_replaces_ancestor_links_and_special_entries_with_cloud_content(self):
+        # 宿主机旧条目：外指软链接、内指软链接、悬空软链接、命名管道、普通文件；云端把它们
+        # 都变成了目录（或文件）。逐级清掉旧条目再写：不顺着旧链接写到别处，也不因为
+        # 父位置不是目录而报错。
+        os.symlink(self.host_dir / "sub", self.host_dir / "dir_link")
+        os.symlink(self.host_dir / "nowhere", self.host_dir / "dangling")
+        os.mkfifo(self.host_dir / "pipe")
+        (self.host_dir / "old_file").write_bytes(b"old")
+        hosts_before = Path("/etc/hosts").read_bytes()
+
+        def user_script():
+            root = CLOUD_WORKSPACE_PATH
+            self.client.remote_files[f"{root}/hosts_link/x.txt"] = b"external"
+            self.client.remote_files[f"{root}/dir_link/y.txt"] = b"internal"
+            self.client.remote_files[f"{root}/dangling/z.txt"] = b"dangling"
+            self.client.remote_files[f"{root}/pipe"] = b"no-longer-a-pipe"
+            self.client.remote_files[f"{root}/old_file/a/b.txt"] = b"multi-level"
+            return _result()
+
+        self._run(self._mount(), script=user_script)
+        for name, leaf, payload in (("hosts_link", "x.txt", b"external"), ("dir_link", "y.txt", b"internal"), ("dangling", "z.txt", b"dangling")):
+            path = self.host_dir / name
+            self.assertFalse(path.is_symlink(), name)
+            self.assertTrue(path.is_dir(), name)
+            self.assertEqual((path / leaf).read_bytes(), payload)
+        self.assertEqual(Path("/etc/hosts").read_bytes(), hosts_before, "external link target never written through")
+        self.assertEqual((self.host_dir / "sub" / "data.csv").read_bytes(), b"a,b\n1,2\n", "internal link target never written through")
+        self.assertFalse((self.host_dir / "sub" / "y.txt").exists())
+        pipe = self.host_dir / "pipe"
+        self.assertTrue(pipe.is_file() and not stat.S_ISFIFO(pipe.stat().st_mode))
+        self.assertEqual(pipe.read_bytes(), b"no-longer-a-pipe")
+        self.assertEqual((self.host_dir / "old_file" / "a" / "b.txt").read_bytes(), b"multi-level")
+
+    def test_download_refuses_to_replace_a_directory_holding_protected_files(self):
+        # 宿主机 sub/ 里有从不上传的受保护文件（.env、*.log）；云端把 sub 目录删掉并建了同名文件。
+        # 旧目录不能整树删除：受保护文件原样保留，任务以明确错误失败。
+        (self.host_dir / "sub" / ".env").write_bytes(b"SECRET=2")
+        (self.host_dir / "sub" / "inner").mkdir()
+        (self.host_dir / "sub" / "inner" / "k.log").write_bytes(b"log")
+
+        def user_script():
+            del self.client.remote_files[f"{CLOUD_WORKSPACE_PATH}/sub/data.csv"]
+            self.client.remote_files[f"{CLOUD_WORKSPACE_PATH}/sub"] = b"now-a-file"
+            return _result()
+
+        with self.assertRaises(CloudSandboxError) as raised:
+            self._run(self._mount(), script=user_script)
+        self.assertIn("refusing to replace directory", str(raised.exception))
+        self.assertTrue((self.host_dir / "sub").is_dir())
+        self.assertEqual((self.host_dir / "sub" / ".env").read_bytes(), b"SECRET=2")
+        self.assertEqual((self.host_dir / "sub" / "inner" / "k.log").read_bytes(), b"log")
+        self.assertFalse((self.host_dir / "sub" / "data.csv").exists(), "the in-scope file gone on the cloud is removed first")
+        self.assertFalse(self._staging_left())
+        self.assertEqual(self.client.killed, ["sbx-0001"])
+
+    def test_download_replaces_a_directory_whose_only_leftovers_are_in_scope_links(self):
+        # 目录里只剩过滤范围内的软链接与空子目录：清掉后目录被云端同名文件替代。
+        os.symlink("/etc/hosts", self.host_dir / "sub" / "hosts_link")
+        (self.host_dir / "sub" / "inner").mkdir()
+        hosts_before = Path("/etc/hosts").read_bytes()
+
+        def user_script():
+            del self.client.remote_files[f"{CLOUD_WORKSPACE_PATH}/sub/data.csv"]
+            self.client.remote_files[f"{CLOUD_WORKSPACE_PATH}/sub"] = b"now-a-file"
+            return _result()
+
+        self._run(self._mount(), script=user_script)
+        self.assertFalse((self.host_dir / "sub").is_symlink() or (self.host_dir / "sub").is_dir())
+        self.assertEqual((self.host_dir / "sub").read_bytes(), b"now-a-file")
+        self.assertEqual(Path("/etc/hosts").read_bytes(), hosts_before)
+
     def test_download_removes_emptied_in_scope_directories_only(self):
         def user_script():
             del self.client.remote_files[f"{CLOUD_WORKSPACE_PATH}/sub/data.csv"]
@@ -453,13 +559,33 @@ class HappyPathTest(_Base):
 
     def test_existing_user_with_the_same_uid_is_reused_and_primary_group_fixed(self):
         self.client.existing_users = {10000: "somebody"}
+        self.client.existing_home = "/home/somebody"
         self._run(self._mount())
         commands = [command for command, _ in self.client.commands]
         self.assertEqual([c for c in commands if "useradd" in c], [], "no new user when the uid already exists")
         self.assertTrue(any('test "$(id -g somebody)" = 10001 || usermod -g 10001 somebody' in c for c in commands))
+        self.assertIn("usermod -d /sandbox somebody", commands, "home directory aligned with the local runtime image")
         self.assertTrue(any("chown -R 10000:10001 /sandbox" == c for c in commands))
         self.assertEqual({user for path, user in self.client.writes if path.startswith(CLOUD_WORKSPACE_PATH)}, {"somebody"})
         self.assertEqual(self.runner.call_args.args[1].command_user, "somebody")
+        # 家目录已经在 /sandbox 的既有用户：不再发 usermod -d。
+        self.client = FakeSandboxClient()
+        self.client.existing_users = {10000: "somebody"}
+        self._run(self._mount())
+        self.assertEqual([c for c, _ in self.client.commands if "usermod -d" in c], [])
+
+    def test_candidate_name_taken_by_another_id_falls_back_to_a_numbered_name(self):
+        # 模板里已有别的编号占用了 alphafrog-sandbox 这个组名和用户名：改用「默认名-编号」，
+        # 编号不变，与本地运行镜像仍然对齐。
+        self.client.existing_groups = {"alphafrog-sandbox"}
+        self.client.taken_user_names = {"alphafrog-sandbox"}
+        self._run(self._mount())
+        commands = [command for command, _ in self.client.commands]
+        self.assertIn("groupadd -g 10001 alphafrog-sandbox-10001", commands)
+        self.assertIn("useradd -u 10000 -g 10001 -d /sandbox -M -s /sbin/nologin alphafrog-sandbox-10000", commands)
+        self.assertTrue(any('test "$(id -u alphafrog-sandbox-10000)" = 10000 && test "$(id -g alphafrog-sandbox-10000)" = 10001' in c for c in commands))
+        self.assertEqual(commands.count("chown -R 10000:10001 /sandbox"), 2)
+        self.assertEqual(self.runner.call_args.args[1].command_user, "alphafrog-sandbox-10000")
 
     def test_child_user_spec_forms(self):
         self.assertEqual(parse_child_user(None), ("alphafrog-sandbox", 10000, 10001))
@@ -468,10 +594,15 @@ class HappyPathTest(_Base):
         self.assertEqual(parse_child_user("2000:2000"), ("alphafrog-sandbox", 2000, 2000))
         self.assertEqual(parse_child_user("2000:"), ("alphafrog-sandbox", 2000, 10001))
         self.assertEqual(parse_child_user("ubuntu"), ("ubuntu", 10000, 10001))
+        # 冒号两侧各自为名称或数字：数字侧取编号，名称侧作候选用户名，缺的编号用默认值。
+        self.assertEqual(parse_child_user("ubuntu:2000"), ("ubuntu", 10000, 2000))
+        self.assertEqual(parse_child_user("2000:alphafrog-sandbox"), ("alphafrog-sandbox", 2000, 10001))
+        self.assertEqual(parse_child_user("ubuntu:staff"), ("ubuntu", 10000, 10001))
         # 编号与主组由配置决定：查组、建用户、赋权都用解析出的数值。
         self._run(self._mount(), config=_config(container_user="2000:2000"))
         commands = [command for command, _ in self.client.commands]
-        self.assertTrue(any("getent group 2000 >/dev/null 2>&1 || groupadd -g 2000 alphafrog-sandbox" in c for c in commands))
+        self.assertIn("getent group 2000", commands)
+        self.assertIn("groupadd -g 2000 alphafrog-sandbox", commands)
         self.assertIn("getent passwd 2000", commands)
         self.assertTrue(any("useradd -u 2000 -g 2000 -d /sandbox -M -s /sbin/nologin alphafrog-sandbox" in c for c in commands))
         self.assertEqual(commands.count("chown -R 2000:2000 /sandbox"), 2, "once after platform upload, once after workspace upload")
@@ -479,6 +610,7 @@ class HappyPathTest(_Base):
         self.client = FakeSandboxClient()
         self._run(None, config=_config(container_user="ubuntu"))
         commands = [command for command, _ in self.client.commands]
+        self.assertIn("getent group ubuntu", commands, "the candidate group name is checked before groupadd")
         self.assertTrue(any("groupadd -g 10001 ubuntu" in c for c in commands))
         self.assertTrue(any("useradd -u 10000 -g 10001 -d /sandbox -M -s /sbin/nologin ubuntu" in c for c in commands))
         self.assertEqual(self.runner.call_args.args[1].command_user, "ubuntu")
@@ -492,6 +624,12 @@ class HappyPathTest(_Base):
         self.assertEqual(_resolve_wrapper_interpreter(cloud_session, _config(skip_environment_setup=False), "task-1"), INTERPRETER)
         self.assertEqual(cloud_session._client.commands, [])
         self.assertEqual(_resolve_wrapper_interpreter(SimpleNamespace(), _config(), "task-1"), "python")
+        # 探测结果不是非空字符串（替身对象上的真值子对象、空白串、None）：当作没探测到，
+        # 走本地规则，不把奇怪的值交给包装器。
+        for bogus in (MagicMock(), "   ", "", None, 12345):
+            with self.subTest(bogus=bogus):
+                session = SimpleNamespace(probed_python_executable=bogus)
+                self.assertEqual(_resolve_wrapper_interpreter(session, _config(), "task-1"), "python")
         # 没有解释器、或探测结果不是绝对路径：任务失败、沙箱销毁、沙箱编号已落库、工作区不上传。
         for interpreter in ("", "python3"):
             with self.subTest(interpreter=interpreter):
@@ -518,15 +656,45 @@ class HappyPathTest(_Base):
         self.runner.assert_not_called()
 
     def test_upload_stops_once_cancel_is_requested(self):
+        # 上传途中被取消：云沙箱里只有半截工作区。不运行脚本、不同步回来，直接按已取消
+        # 收尾；宿主机上没传上去的文件必须原样保留（否则会被当成「云端已删」而删除）。
         handle = MagicMock()
         handle.stop_requested.side_effect = [False, True, True, True]
-        with patch("app.cancel_registry.registry") as registry:
+        with patch("app.cancel_registry.registry") as registry, self.assertLogs(executor.logger, level="INFO") as logs:
             registry.get.return_value = handle
             result = self._run(self._mount())
         registry.get.assert_called_with("task-1")
         self.assertEqual(self._workspace_writes(), {f"{CLOUD_WORKSPACE_PATH}/note.py"})
-        self.assertEqual(result["timings"]["cloud_sync"]["uploaded_files"], 1)
-        self.runner.assert_called()
+        sync = result["timings"]["cloud_sync"]
+        self.assertEqual((sync["uploaded_files"], sync["uploaded_bytes"], sync["upload_stopped_by_cancel"]), (1, len(b"print('v1')"), True))
+        self.runner.assert_not_called()
+        self.assertEqual(self.client.reads, [], "nothing downloaded")
+        self.assertFalse(any(kind == "list" for kind, _ in self.client.events))
+        self.assertEqual(self.client.killed, ["sbx-0001"])
+        self.assertTrue((self.host_dir / "sub" / "data.csv").exists(), "the file that was never uploaded stays on the host")
+        self.assertEqual((self.host_dir / "note.py").read_bytes(), b"print('v1')")
+        # 主流程按这组字段写已取消终态。
+        self.assertTrue(result["cancel_observed"])
+        self.assertFalse(result["workspace_safe_to_continue"])
+        self.assertFalse(result["workspace_script_completed_safely"])
+        self.assertEqual(result["container_id"], "sbx-0001")
+        self.assertEqual(result["resource_usage"]["exit_reason"], "CANCELED")
+        self.assertEqual(result["resource_usage"]["queue_wait_millis"], 0)
+        self.assertFalse(result["resource_usage"]["attribution_complete"])
+        self.assertEqual(result["stderr"], "cancel requested while the workspace was being uploaded; the script did not run")
+        self.assertEqual(result["execution_environment"]["image_digest"], IMAGE_REF)
+        self.assertIn("init_total_ms", result["timings"])
+        self.assertIn("container_create_ms", result["timings"])
+        self.assertTrue(any("CLOUD_TASK_CANCELLED_DURING_UPLOAD" in line for line in logs.output))
+
+    def test_workspace_chown_failure_after_upload_fails_the_task(self):
+        # 上传后的第二次整体赋权非零退出：不能静默吞掉，任务失败、沙箱销毁、脚本不运行。
+        self.client.fail_on_occurrence = {"chown -R 10000:10001 /sandbox": 1}
+        with self.assertRaises(CloudSandboxError) as raised:
+            self._run(self._mount())
+        self.assertIn("cloud step 'chown-workspace' failed", str(raised.exception))
+        self.assertEqual(self.client.killed, ["sbx-0001"])
+        self.runner.assert_not_called()
 
     def test_remote_directories_are_created_in_batches(self):
         for index in range(450):
@@ -621,6 +789,7 @@ class FailureHandlingTest(_Base):
         with self.assertRaises(InputTooLargeForCloudError) as raised:
             self._run(self._mount(), cloud_settings=_settings(upload_max_bytes=16 * KB))
         self.assertIn("big.bin", str(raised.exception))
+        self.assertTrue(str(raised.exception).startswith("INPUT_TOO_LARGE_FOR_CLOUD: "), str(raised.exception))
         self.assertEqual(self.client.created, [], "no sandbox created")
         self.assertEqual(self.recorded, [])
         self.assertEqual(self.client.killed, [])
@@ -633,7 +802,24 @@ class FailureHandlingTest(_Base):
         with self.assertRaises(InputTooLargeForCloudError) as raised:
             self._run(self._mount(), archive_limits={"archiveMaxEntries": 4})
         self.assertIn("files", str(raised.exception))
+        self.assertTrue(str(raised.exception).startswith("INPUT_TOO_LARGE_FOR_CLOUD: "))
         self.assertEqual(self.client.created, [])
+
+    def test_every_over_limit_message_carries_the_fixed_prefix(self):
+        # 落库终态的 error / stderr 按这个前缀检索：四处抛错点都要带。
+        files = [(self.host_dir / "note.py", "note.py"), (self.host_dir / "sub" / "data.csv", "sub/data.csv")]
+        checks = {
+            "entries": lambda: executor.check_upload_budget(files, max_file_bytes=10 * KB, max_total_bytes=10 * KB, max_entries=1),
+            "single file": lambda: executor.check_upload_budget(files, max_file_bytes=5, max_total_bytes=10 * KB, max_entries=10),
+            "total": lambda: executor.check_upload_budget(files, max_file_bytes=10 * KB, max_total_bytes=5, max_entries=10),
+            "dataset": lambda: executor.check_dataset_budget(
+                _config(data_dir=self.host_dir), ["sub"], None, max_file_bytes=5
+            ),
+        }
+        for name, check in checks.items():
+            with self.subTest(name), self.assertRaises(InputTooLargeForCloudError) as raised:
+                check()
+            self.assertTrue(str(raised.exception).startswith("INPUT_TOO_LARGE_FOR_CLOUD: "), str(raised.exception))
 
     def test_dataset_file_over_limit_is_refused_before_create(self):
         data_dir = self.tmp / "data"
@@ -641,10 +827,53 @@ class FailureHandlingTest(_Base):
         big = data_dir / "big.csv"
         big.write_bytes(b"0" * (20 * KB))
         csv_text = f"agent_run_dataset_id,dataset_file_path,from_ts_code,source_path\n1,/sandbox/input/big.csv,,{big}\n"
+        # 有无工作区都查数据集：没有工作区的任务带上超限数据集同样不创建沙箱。
+        for mount in (self._mount(), None):
+            with self.subTest(workspace=mount is not None):
+                self.client = FakeSandboxClient()
+                with self.assertRaises(InputTooLargeForCloudError) as raised:
+                    self._run(mount, paths_dataset_csv=csv_text, cloud_settings=_settings(upload_max_bytes=16 * KB))
+                self.assertIn("big.csv", str(raised.exception))
+                self.assertTrue(str(raised.exception).startswith("INPUT_TOO_LARGE_FOR_CLOUD: "))
+                self.assertEqual(self.client.created, [])
+                self.runner.assert_not_called()
+
+    def test_manifest_dataset_members_are_measured(self):
+        # 清单数据集按成员展开统计：成员的大文件能被查到（展开结果与清单自身目录都算）；
+        # 成员目录或文件缺失不在这里报错，能展开多少就统计多少。
+        data_dir = self.tmp / "data"
+        (data_dir / "ds-member").mkdir(parents=True)
+        (data_dir / "ds-member" / "ds-member.csv").write_bytes(b"0" * (20 * KB))
+        (data_dir / "ds-nocsv").mkdir()
+        manifest_dir = data_dir / "mf-1"
+        manifest_dir.mkdir()
+        (manifest_dir / "mf-1.manifest.json").write_text(
+            json.dumps(
+                {"members": [
+                    {"tsCode": "000001.SZ", "datasetId": "ds-member", "status": "ready"},
+                    {"tsCode": "000002.SZ", "datasetId": "ds-nocsv", "status": "ready"},
+                    {"tsCode": "000003.SZ", "datasetId": "ds-missing", "status": "ready"},
+                    {"tsCode": "000004.SZ", "datasetId": "ds-failed", "status": "failed"},
+                ]}
+            )
+        )
+        paths = dataset_source_paths(_config(data_dir=data_dir), ["mf-1"], None)
+        # 数据集目录按解析后的真实位置查找（macOS 的 /var 是 /private/var 的链接），按文件名比较。
+        self.assertEqual([p.name for p in paths], ["mf-1.manifest.json", "ds-member.csv"])
+        self.assertTrue(any(p.parent.name == "ds-member" for p in paths))
+        self.client = FakeSandboxClient()
         with self.assertRaises(InputTooLargeForCloudError) as raised:
-            self._run(self._mount(), paths_dataset_csv=csv_text, cloud_settings=_settings(upload_max_bytes=16 * KB))
-        self.assertIn("big.csv", str(raised.exception))
+            self._run(None, dataset_ids=["mf-1"], config=_config(data_dir=data_dir), cloud_settings=_settings(upload_max_bytes=16 * KB))
+        self.assertIn("ds-member.csv", str(raised.exception))
         self.assertEqual(self.client.created, [])
+
+    def test_missing_api_key_is_refused_before_create(self):
+        # 进程重启后机器配置里的钥匙被清空：冻结为云端的任务直接失败，不带着空钥匙去创建沙箱。
+        with self.assertRaises(CloudSandboxError) as raised:
+            self._run(self._mount(), cloud_settings=_settings(api_key=""))
+        self.assertIn("E2B_API_KEY is missing for frozen cloud task", str(raised.exception))
+        self.assertEqual(self.client.created, [])
+        self.assertEqual(self.client.killed, [])
 
     def test_dataset_source_paths_survive_a_broken_manifest(self):
         data_dir = self.tmp / "data"

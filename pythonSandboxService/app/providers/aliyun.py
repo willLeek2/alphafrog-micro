@@ -66,8 +66,10 @@ def _describe(exc: BaseException, *secrets: str) -> str:
 
 
 # ``files.list`` 权限串（形如 ``rwxr-xr-x``）的首字符：``-`` 常规文件、``d`` 目录，
-# 其余都是不该上传下载的特殊条目。
-_SPECIAL_PERMISSION_PREFIXES = ("l", "p", "s", "c", "b")
+# 其余都是不该上传下载的特殊条目。沙箱里的守护进程 envd 是 Go 程序，它的
+# ``io/fs.FileMode.String()`` 对软链接输出大写 ``L``、套接字 ``S``、设备文件 ``D``、
+# 未知非常规文件 ``?``，大小写两套都认；小写 ``d`` 是目录，绝不能加进来。
+_SPECIAL_PERMISSION_PREFIXES = ("l", "L", "p", "P", "s", "S", "c", "C", "b", "B", "D", "?")
 
 
 def classify_entry(entry: Any, listed_dir: str) -> RemoteEntry:
@@ -75,8 +77,8 @@ def classify_entry(entry: Any, listed_dir: str) -> RemoteEntry:
 
     ``type`` 在 e2b 2.31.0 里是 ``enum.Enum``（``FileType.FILE`` / ``FileType.DIR``），
     ``str()`` 得到的是 ``"FileType.DIR"`` 而不是 ``"dir"``，所以先取 ``.value``。
-    符号链接由 ``symlink_target`` 非空或权限串首字符 ``l`` 识别；命名管道、套接字、
-    设备文件由权限串首字符识别。开发包没有列出 ``path`` 时按所列目录拼出来。
+    符号链接由 ``symlink_target`` 非空或权限串首字符 ``l`` / ``L`` 识别；命名管道、
+    套接字、设备文件由权限串首字符识别。开发包没有列出 ``path`` 时按所列目录拼出来。
     """
     name = str(getattr(entry, "name", "") or "")
     raw_type = getattr(entry, "type", None)
@@ -84,7 +86,7 @@ def classify_entry(entry: Any, listed_dir: str) -> RemoteEntry:
     entry_path = str(getattr(entry, "path", "") or "")
     permissions = str(getattr(entry, "permissions", "") or "")
     symlink_target = getattr(entry, "symlink_target", None)
-    is_symlink = symlink_target is not None or entry_type == "symlink" or permissions[:1] == "l"
+    is_symlink = symlink_target is not None or entry_type == "symlink" or permissions[:1] in ("l", "L")
     special = permissions[:1] in _SPECIAL_PERMISSION_PREFIXES
     is_dir = (not is_symlink) and (not special) and entry_type in ("dir", "directory")
     is_regular_file = (not is_symlink) and (not special) and entry_type == "file"
