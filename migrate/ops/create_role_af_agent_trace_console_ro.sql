@@ -21,4 +21,4 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM af_agent_trace_console_ro;
 GRANT USAGE ON SCHEMA public TO af_agent_trace_console_ro;
 GRANT SELECT ON alphafrog_agent_run TO af_agent_trace_console_ro;
 GRANT SELECT ON alphafrog_agent_run_trace_event TO af_agent_trace_console_ro;
-GRANT SELECT ON alphafrog_agent_trace_detail TO af_agent_trace_console_ro;
+GRANT SELECT ON alphafrog_agent_run_trace_detail TO af_agent_trace_console_ro;

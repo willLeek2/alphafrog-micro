@@ -119,6 +119,16 @@ class V17AgentRunTraceEventMigrationTest(unittest.TestCase):
         self.assertIn("NOREPLICATION", role_text)
         self.assertIn("NOBYPASSRLS", role_text)
         self.assertIn("ALTER ROLE af_agent_trace_console_ro", role_text)
+        self.assertIn("GRANT SELECT ON alphafrog_agent_run TO af_agent_trace_console_ro", role_text)
+        self.assertIn(
+            "GRANT SELECT ON alphafrog_agent_run_trace_event TO af_agent_trace_console_ro",
+            role_text,
+        )
+        self.assertIn(
+            "GRANT SELECT ON alphafrog_agent_run_trace_detail TO af_agent_trace_console_ro",
+            role_text,
+        )
+        self.assertNotIn("alphafrog_agent_trace_detail", role_text)
         self.assertNotRegex(role_text, r"(?i)PASSWORD\s+'")
         upgrade = self._upgrade_text()
         rollback = self._rollback_path().read_text(encoding="utf-8")
