@@ -28,7 +28,6 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.SiloSnapshot;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
-import world.willfrog.alphafrogmicro.portfolioservice.ledger.MarketCalendarPolicy;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyDefinitionMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyRuleVersionMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyTargetMapper;
@@ -79,10 +78,11 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
                                       DisciplineLedgerService ledgerService,
                                       PortfolioMetricsService metricsService,
                                       MarketQuotePort quotePort,
-                                      CandidateIndicatorCatalog catalog) {
+                                      CandidateIndicatorCatalog catalog,
+                                      Clock clock) {
         this(siloService, strategyDefinitionMapper, strategyTargetMapper, strategyRuleVersionMapper,
                 triggerEventMapper, ledgerService, metricsService, quotePort, catalog,
-                Clock.system(MarketCalendarPolicy.SHANGHAI), new ObjectMapper());
+                clock, new ObjectMapper());
     }
 
     DisciplineCheckServiceImpl(PortfolioSiloService siloService,
@@ -127,7 +127,7 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
             return new DisciplineCheckResult(checkBatchId, List.of(), snapshot);
         }
         boolean navMissing = Boolean.TRUE.equals(snapshot.getMultiCurrencyMixed()) && snapshot.getNetValue() == null;
-        DisciplineCalendarDue calendarDue = new DisciplineCalendarDue(this::isTradingDay);
+        DisciplineCalendarDue calendarDue = new DisciplineCalendarDue(this::calendarDay);
         List<StrategyTriggerEventPo> events = new ArrayList<>();
         SiloSnapshot current = snapshot;
         for (StrategyDefinitionPo rule : rules) {
@@ -175,24 +175,37 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
     }
 
     private RuleOutcome skipUnstructuredOr(StrategyDefinitionPo rule, String reasonCode) {
-        if (!hasStructuredVersion(rule)) {
+        if (!hasStructuredLook(rule)) {
             return RuleOutcome.skip(DisciplineCheckReasons.UNSTRUCTURED_RULE, null);
         }
-        DisciplineRuleJson parsed = DisciplineRuleJson.parse(rule.getRuleJson());
-        return RuleOutcome.skip(reasonCode, parsed.triggerMode().name());
+        try {
+            DisciplineRuleJson parsed = DisciplineRuleJson.parse(rule.getRuleJson());
+            return RuleOutcome.skip(reasonCode, parsed.triggerMode().name());
+        } catch (BizException ex) {
+            return parseFailure(ex);
+        }
     }
 
     private RuleOutcome evaluateRule(Long portfolioId, String userId, StrategyDefinitionPo rule,
                                      SiloSnapshot snapshot, LocalDate checkDate,
                                      DisciplineCalendarDue calendarDue) {
-        if (!hasStructuredVersion(rule)) {
+        if (!hasStructuredLook(rule)) {
             return RuleOutcome.skip(DisciplineCheckReasons.UNSTRUCTURED_RULE, null);
         }
-        DisciplineRuleJson parsed = DisciplineRuleJson.parse(rule.getRuleJson());
+        DisciplineRuleJson parsed;
+        try {
+            parsed = DisciplineRuleJson.parse(rule.getRuleJson());
+        } catch (BizException ex) {
+            return parseFailure(ex);
+        }
         String triggerMode = parsed.triggerMode().name();
         List<StrategyTargetPo> allTargets = strategyTargetMapper.listByStrategy(rule.getId(), userId);
         if (parsed.triggerMode() == DisciplineRuleJson.TriggerMode.FIXED_CALENDAR) {
-            if (!calendarDue.isDue(checkDate, parsed.calendar())) {
+            DisciplineCalendarDue.Result due = calendarDue.evaluate(checkDate, parsed.calendar());
+            if (due.due() == DisciplineCalendarDue.Due.UNKNOWN) {
+                return RuleOutcome.skip(due.reasonCode(), triggerMode);
+            }
+            if (due.due() != DisciplineCalendarDue.Due.DUE) {
                 return RuleOutcome.skip(DisciplineCheckReasons.CALENDAR_NOT_DUE, triggerMode);
             }
         }
@@ -269,7 +282,7 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
                     .withWeights(targets);
         }
         return RuleOutcome.ready(
-                triggerMode, group, String.valueOf(rule.getCurrentVersionId()),
+                triggerMode, group, ledgerRuleVersion(rule),
                 UUID.randomUUID().toString(), orders, skips, targets, priceStatus);
     }
 
@@ -432,16 +445,25 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
         }
         for (int i = 1; i <= 15; i++) {
             LocalDate candidate = checkDate.plusDays(i);
-            if (isTradingDay(candidate)) {
+            if (calendarDay(candidate) == DisciplineCalendarDue.DayStatus.TRADING) {
                 return candidate;
             }
         }
         return checkDate.plusDays(1);
     }
 
-    private boolean isTradingDay(LocalDate date) {
-        LocalDate nearest = quotePort.nearestTradingDayOnOrBefore("stock", date);
-        return date.equals(nearest);
+    private DisciplineCalendarDue.DayStatus calendarDay(LocalDate date) {
+        MarketQuotePort.TradingDayStatus status = quotePort.tradingDayStatus("stock", date);
+        if (status == null) {
+            return DisciplineCalendarDue.DayStatus.QUERY_FAILED;
+        }
+        return switch (status) {
+            case TRADING -> DisciplineCalendarDue.DayStatus.TRADING;
+            case NOT_TRADING -> DisciplineCalendarDue.DayStatus.NOT_TRADING;
+            case RECORD_MISSING -> DisciplineCalendarDue.DayStatus.RECORD_MISSING;
+            case QUERY_FAILED -> DisciplineCalendarDue.DayStatus.QUERY_FAILED;
+            case NEAREST_MISSING -> DisciplineCalendarDue.DayStatus.NEAREST_MISSING;
+        };
     }
 
     private LocalDate tradingDayOnOrBefore(LocalDate date) {
@@ -491,8 +513,26 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
         }
     }
 
-    private static boolean hasStructuredVersion(StrategyDefinitionPo rule) {
-        return rule.getCurrentVersionId() != null && DisciplineRuleJson.isStructured(rule.getRuleJson());
+    private String ledgerRuleVersion(StrategyDefinitionPo rule) {
+        if (rule.getCurrentVersionId() == null) {
+            return null;
+        }
+        StrategyRuleVersionPo version = strategyRuleVersionMapper.findById(rule.getCurrentVersionId());
+        if (version == null || version.getVersionNo() == null) {
+            return null;
+        }
+        return String.valueOf(version.getVersionNo());
+    }
+
+    private static boolean hasStructuredLook(StrategyDefinitionPo rule) {
+        return rule.getCurrentVersionId() != null && DisciplineRuleJson.looksStructured(rule.getRuleJson());
+    }
+
+    private static RuleOutcome parseFailure(BizException ex) {
+        if (ex.getMessage() != null && ex.getMessage().startsWith(DisciplineRuleJson.MESSAGE_UNKNOWN_FIELD)) {
+            return RuleOutcome.skip(DisciplineCheckReasons.RULE_UNKNOWN_FIELD, null).withText(ex.getMessage());
+        }
+        return RuleOutcome.skip(DisciplineCheckReasons.UNSTRUCTURED_RULE, null);
     }
 
     private static List<DisciplineOrderPlanner.Target> targetsOf(List<StrategyTargetPo> all, String group) {

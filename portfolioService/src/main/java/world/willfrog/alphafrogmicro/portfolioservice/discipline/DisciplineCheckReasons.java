@@ -12,6 +12,10 @@ public final class DisciplineCheckReasons {
     public static final String MIN_TRADE_FILTERED = "MIN_TRADE_FILTERED";
     public static final String NAV_NOT_PUBLISHED = "NAV_NOT_PUBLISHED";
     public static final String UNSTRUCTURED_RULE = "UNSTRUCTURED_RULE";
+    public static final String RULE_UNKNOWN_FIELD = "RULE_UNKNOWN_FIELD";
+    public static final String CALENDAR_RECORD_MISSING = "CALENDAR_RECORD_MISSING";
+    public static final String CALENDAR_QUERY_FAILED = "CALENDAR_QUERY_FAILED";
+    public static final String CALENDAR_NEAREST_MISSING = "CALENDAR_NEAREST_MISSING";
 
     public static final String GROUP_DEFAULT = "DEFAULT";
     public static final String GROUP_ON_TRUE = "ON_TRUE";
@@ -33,6 +37,10 @@ public final class DisciplineCheckReasons {
             case MIN_TRADE_FILTERED -> "低于最低交易额，未发出指令";
             case NAV_NOT_PUBLISHED -> "净值尚未公布";
             case UNSTRUCTURED_RULE -> "未配置结构化规则";
+            case RULE_UNKNOWN_FIELD -> "规则内容包含不认识的字段";
+            case CALENDAR_RECORD_MISSING -> "无法判断：交易日历没有当天记录";
+            case CALENDAR_QUERY_FAILED -> "无法判断：交易日历查询出错";
+            case CALENDAR_NEAREST_MISSING -> "无法判断：找到日历记录但无法确定最近交易日";
             case DisciplineOrderPlanner.SKIP_PRICE_UNAVAILABLE -> "成交价不可用";
             default -> code;
         };

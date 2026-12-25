@@ -10,8 +10,10 @@ import world.willfrog.alphafrogmicro.portfolioservice.ledger.QuoteRules;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * 纪律规则 {@code rule_json} 的结构化解析。旧策略可能是空对象或任意文本，用 {@link #isStructured} 区分。
@@ -31,6 +33,7 @@ public record DisciplineRuleJson(
     public static final String MESSAGE_ONE_LAYER = "规则只支持一层条件";
     public static final String MESSAGE_TARGET_SUM = "目标比例合计必须为 100%";
     public static final String MESSAGE_FORMAT = "规则格式不正确";
+    public static final String MESSAGE_UNKNOWN_FIELD = "规则内容包含不认识的字段：";
     public static final String MESSAGE_REQUIRE_NEW_BACKTEST = "该规则需按新回测接口运行";
 
     private static final BigDecimal TARGET_SUM = new BigDecimal("100");
@@ -41,6 +44,11 @@ public record DisciplineRuleJson(
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     private static final CandidateIndicatorCatalog CATALOG = new CandidateIndicatorCatalog();
+    private static final Set<String> ROOT_FIELDS = Set.of(
+            "triggerMode", "calendar", "deviationType", "deviationThreshold",
+            "minTradeAmount", "executionPrice", "conditions", "conditionJoin");
+    private static final Set<String> CONDITION_FIELDS = Set.of(
+            "indicator", "operator", "value", "window");
 
     public enum TriggerMode {
         FIXED_CALENDAR,
@@ -94,11 +102,16 @@ public record DisciplineRuleJson(
         }
     }
 
+    public static boolean looksStructured(String json) {
+        return looksStructured(readObject(json));
+    }
+
     public static DisciplineRuleJson requireStructured(String json) {
         JsonNode root = readObject(json);
         if (root == null || !looksStructured(root)) {
             throw formatError();
         }
+        rejectUnknown(root, ROOT_FIELDS);
         TriggerMode triggerMode = readEnum(root.get("triggerMode"), TriggerMode.class);
         Calendar calendar = null;
         DeviationType deviationType = null;
@@ -157,10 +170,6 @@ public record DisciplineRuleJson(
         }
     }
 
-    private static boolean looksStructured(String json) {
-        return looksStructured(readObject(json));
-    }
-
     private static boolean looksStructured(JsonNode root) {
         if (root == null || !root.isObject()) {
             return false;
@@ -208,6 +217,7 @@ public record DisciplineRuleJson(
             if (nested != null && !nested.isNull() && (nested.isArray() || nested.isObject())) {
                 throw oneLayer();
             }
+            rejectUnknown(item, CONDITION_FIELDS);
             conditions.add(readCondition(item));
         }
         return conditions;
@@ -284,6 +294,16 @@ public record DisciplineRuleJson(
     private static boolean hasNonNull(JsonNode root, String field) {
         JsonNode node = root.get(field);
         return node != null && !node.isNull();
+    }
+
+    private static void rejectUnknown(JsonNode node, Set<String> allowed) {
+        Iterator<String> names = node.fieldNames();
+        while (names.hasNext()) {
+            String name = names.next();
+            if (!allowed.contains(name)) {
+                throw new BizException(ResponseCode.PARAM_ERROR, MESSAGE_UNKNOWN_FIELD + name);
+            }
+        }
     }
 
     private static BizException formatError() {

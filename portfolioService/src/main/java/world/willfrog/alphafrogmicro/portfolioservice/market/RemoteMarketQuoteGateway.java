@@ -271,6 +271,26 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
     }
 
     @Override
+    public TradingDayStatus tradingDayStatus(String symbolType, LocalDate date) {
+        String type = normalizeType(symbolType);
+        try {
+            CalendarState calendar = calendar(type, date);
+            if (!calendar.recordFound) {
+                return TradingDayStatus.RECORD_MISSING;
+            }
+            if (calendar.tradingDay) {
+                return TradingDayStatus.TRADING;
+            }
+            if (calendar.nearest == null || calendar.nearest.isBlank()) {
+                return TradingDayStatus.NEAREST_MISSING;
+            }
+            return TradingDayStatus.NOT_TRADING;
+        } catch (RpcException ex) {
+            return TradingDayStatus.QUERY_FAILED;
+        }
+    }
+
+    @Override
     public LocalDate tradingWindowStart(String symbolType, LocalDate anchor, int tradingDays) {
         String type = normalizeType(symbolType);
         try {

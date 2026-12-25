@@ -159,6 +159,7 @@
         SELECT MAX(rank)
         FROM alphafrog_strategy_definition
         WHERE silo_id = #{siloId}
+          AND status != 'archived'
     </select>
 
     <select id="countBySiloIdAndRank" resultType="int">
@@ -166,6 +167,7 @@
         FROM alphafrog_strategy_definition
         WHERE silo_id = #{siloId}
           AND rank = #{rank}
+          AND status != 'archived'
         <if test="excludeId != null">
             AND id != #{excludeId}
         </if>

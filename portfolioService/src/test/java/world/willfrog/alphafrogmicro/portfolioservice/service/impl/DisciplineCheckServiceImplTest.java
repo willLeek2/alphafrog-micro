@@ -218,6 +218,7 @@ class DisciplineCheckServiceImplTest {
         assertEquals(PortfolioConstants.SILO_DISCIPLINE, sent.silo());
         assertEquals(result.checkBatchId() + ":21", sent.checkBatchId());
         assertEquals("21", sent.ruleId());
+        assertEquals("1", sent.ruleVersion());
         assertFalse(sent.orders().isEmpty());
         assertEquals("BUY", sent.orders().get(0).side());
         assertEquals("600000.SH", sent.orders().get(0).symbol());
@@ -382,7 +383,9 @@ class DisciplineCheckServiceImplTest {
         when(strategyTargetMapper.listByStrategy(21L, USER_ID)).thenReturn(List.of(target("600000.SH", "stock", "100", "DEFAULT")));
         when(strategyTargetMapper.listByStrategy(22L, USER_ID)).thenReturn(List.of(target("000001.SZ", "stock", "100", "DEFAULT")));
         when(strategyRuleVersionMapper.findById(100L)).thenReturn(version(100L, CALENDAR_JSON));
-        when(strategyRuleVersionMapper.findById(101L)).thenReturn(version(101L, CALENDAR_JSON));
+        StrategyRuleVersionPo secondVersion = version(101L, CALENDAR_JSON);
+        secondVersion.setVersionNo(2);
+        when(strategyRuleVersionMapper.findById(101L)).thenReturn(secondVersion);
         SiloSnapshot afterSecond = SiloSnapshot.builder()
                 .portfolioId(PORTFOLIO_ID)
                 .silo(PortfolioConstants.SILO_DISCIPLINE)
@@ -405,6 +408,57 @@ class DisciplineCheckServiceImplTest {
         assertEquals(2, result.events().size());
         assertSame(afterSecond, result.after());
         verify(siloService).getSilo(PORTFOLIO_ID, USER_ID, PortfolioConstants.SILO_DISCIPLINE);
+        assertEquals("1", commands.getAllValues().get(0).ruleVersion());
+        assertEquals("2", commands.getAllValues().get(1).ruleVersion());
+    }
+
+    @Test
+    void unknownFieldDoesNotOrder() {
+        stubSilo();
+        String json = "{\"triggerMode\":\"FIXED_CALENDAR\",\"calendar\":\"MONTHLY\",\"minTradeAmount\":1,\"foo\":1}";
+        when(strategyDefinitionMapper.listEnabledBySiloId(SILO_ID)).thenReturn(List.of(structured(21L, 1, json)));
+        when(strategyRuleVersionMapper.findById(100L)).thenReturn(version(100L, json));
+
+        DisciplineCheckResult result = service.checkOnce(PORTFOLIO_ID, USER_ID);
+
+        assertEquals(DisciplineCheckReasons.RULE_UNKNOWN_FIELD, result.events().get(0).getReasonCode());
+        assertEquals("规则内容包含不认识的字段：foo", result.events().get(0).getReasonText());
+        assertFalse(result.events().get(0).getFired());
+        verify(ledgerService, never()).executeOrders(any());
+    }
+
+    @Test
+    void calendarRecordMissingDoesNotOrder() {
+        stubSilo();
+        when(quotePort.tradingDayStatus(eq("stock"), any()))
+                .thenReturn(MarketQuotePort.TradingDayStatus.RECORD_MISSING);
+        when(strategyDefinitionMapper.listEnabledBySiloId(SILO_ID)).thenReturn(List.of(structured(21L, 1, CALENDAR_JSON)));
+        when(strategyTargetMapper.listByStrategy(21L, USER_ID)).thenReturn(List.of(target("600000.SH", "stock", "100", "DEFAULT")));
+        when(strategyRuleVersionMapper.findById(100L)).thenReturn(version(100L, CALENDAR_JSON));
+
+        DisciplineCheckResult result = service.checkOnce(PORTFOLIO_ID, USER_ID);
+
+        assertEquals(DisciplineCheckReasons.CALENDAR_RECORD_MISSING, result.events().get(0).getReasonCode());
+        assertEquals("无法判断：交易日历没有当天记录", result.events().get(0).getReasonText());
+        assertFalse(result.events().get(0).getFired());
+        verify(ledgerService, never()).executeOrders(any());
+    }
+
+    @Test
+    void calendarQueryFailedDoesNotOrder() {
+        stubSilo();
+        when(quotePort.tradingDayStatus(eq("stock"), any()))
+                .thenReturn(MarketQuotePort.TradingDayStatus.QUERY_FAILED);
+        when(strategyDefinitionMapper.listEnabledBySiloId(SILO_ID)).thenReturn(List.of(structured(21L, 1, CALENDAR_JSON)));
+        when(strategyTargetMapper.listByStrategy(21L, USER_ID)).thenReturn(List.of(target("600000.SH", "stock", "100", "DEFAULT")));
+        when(strategyRuleVersionMapper.findById(100L)).thenReturn(version(100L, CALENDAR_JSON));
+
+        DisciplineCheckResult result = service.checkOnce(PORTFOLIO_ID, USER_ID);
+
+        assertEquals(DisciplineCheckReasons.CALENDAR_QUERY_FAILED, result.events().get(0).getReasonCode());
+        assertEquals("无法判断：交易日历查询出错", result.events().get(0).getReasonText());
+        assertFalse(result.events().get(0).getFired());
+        verify(ledgerService, never()).executeOrders(any());
     }
 
     @Test
@@ -437,7 +491,14 @@ class DisciplineCheckServiceImplTest {
     }
 
     private void stubTradingDays() {
-        when(quotePort.nearestTradingDayOnOrBefore(eq("stock"), any())).thenAnswer(invocation -> {
+        when(quotePort.tradingDayStatus(eq("stock"), any())).thenAnswer(invocation -> {
+            LocalDate date = invocation.getArgument(1);
+            return switch (date.getDayOfWeek()) {
+                case SATURDAY, SUNDAY -> MarketQuotePort.TradingDayStatus.NOT_TRADING;
+                default -> MarketQuotePort.TradingDayStatus.TRADING;
+            };
+        });
+        org.mockito.Mockito.lenient().when(quotePort.nearestTradingDayOnOrBefore(eq("stock"), any())).thenAnswer(invocation -> {
             LocalDate date = invocation.getArgument(1);
             return switch (date.getDayOfWeek()) {
                 case SATURDAY, SUNDAY -> null;

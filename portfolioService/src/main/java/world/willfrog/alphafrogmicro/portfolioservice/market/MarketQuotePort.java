@@ -29,6 +29,20 @@ public interface MarketQuotePort {
     LocalDate nearestTradingDayOnOrBefore(String symbolType, LocalDate date);
 
     /**
+     * 某个市场在 date 当天的交易日状态。没有日历记录、查询失败、找到记录但 21 天内没有最近交易日，
+     * 都与「非交易日」分开，供纪律检查写成无法判断。
+     */
+    TradingDayStatus tradingDayStatus(String symbolType, LocalDate date);
+
+    enum TradingDayStatus {
+        TRADING,
+        NOT_TRADING,
+        RECORD_MISSING,
+        QUERY_FAILED,
+        NEAREST_MISSING
+    }
+
+    /**
      * 从 anchor（含，必须是交易日）往前数第 tradingDays 个交易日，作为回溯窗口的起点。
      * 日历覆盖不够 tradingDays 个交易日时，返回能找到的最早交易日。
      */

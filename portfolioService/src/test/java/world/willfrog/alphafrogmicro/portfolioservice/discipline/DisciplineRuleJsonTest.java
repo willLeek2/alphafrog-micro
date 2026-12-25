@@ -20,7 +20,7 @@ class DisciplineRuleJsonTest {
     void parsesFixedCalendarAndDeviationThreshold() {
         DisciplineRuleJson calendar = DisciplineRuleJson.parse("""
                 {"triggerMode":"FIXED_CALENDAR","calendar":"WEEKLY","minTradeAmount":100.5,
-                 "executionPrice":"CLOSE","foo":"ignored"}
+                 "executionPrice":"CLOSE"}
                 """);
         assertEquals(DisciplineRuleJson.TriggerMode.FIXED_CALENDAR, calendar.triggerMode());
         assertEquals(DisciplineRuleJson.Calendar.WEEKLY, calendar.calendar());
@@ -91,6 +91,29 @@ class DisciplineRuleJsonTest {
                  ]}
                 """));
         assertEquals("规则只支持一层条件", tooMany.getMessage());
+    }
+
+    @Test
+    void unknownRootAndConditionFieldsAreRejected() {
+        BizException root = assertThrows(BizException.class, () -> DisciplineRuleJson.parse("""
+                {"triggerMode":"FIXED_CALENDAR","calendar":"WEEKLY","minTradeAmount":1,"foo":"ignored"}
+                """));
+        assertEquals(ResponseCode.PARAM_ERROR, root.getCode());
+        assertEquals("规则内容包含不认识的字段：foo", root.getMessage());
+        assertTrue(DisciplineRuleJson.looksStructured("""
+                {"triggerMode":"FIXED_CALENDAR","calendar":"WEEKLY","minTradeAmount":1,"foo":"ignored"}
+                """));
+        assertFalse(DisciplineRuleJson.isStructured("""
+                {"triggerMode":"FIXED_CALENDAR","calendar":"WEEKLY","minTradeAmount":1,"foo":"ignored"}
+                """));
+
+        BizException nested = assertThrows(BizException.class, () -> DisciplineRuleJson.parse("""
+                {"triggerMode":"DEVIATION_THRESHOLD","deviationType":"RELATIVE_PERCENT",
+                 "deviationThreshold":5,"minTradeAmount":1,"conditionJoin":"ALL","conditions":[
+                   {"indicator":"return_pct","operator":">=","value":0.1,"window":20,"bar":1}
+                 ]}
+                """));
+        assertEquals("规则内容包含不认识的字段：bar", nested.getMessage());
     }
 
     @Test
