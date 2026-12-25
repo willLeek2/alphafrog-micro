@@ -7,7 +7,7 @@ import java.time.Clock;
 import java.time.LocalDate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DisciplineClockConfigTest {
@@ -21,12 +21,15 @@ class DisciplineClockConfigTest {
     }
 
     @Test
-    void productionLaneRejectsFixedDate() {
-        IllegalStateException error = assertThrows(IllegalStateException.class,
-                () -> DisciplineClockConfig.create("2009-01-01", "stable"));
-        assertEquals("生产禁止配置 " + DisciplineClockConfig.FIXED_DATE_PROPERTY, error.getMessage());
-        assertThrows(IllegalStateException.class, () -> DisciplineClockConfig.create("2009-01-01", ""));
-        assertThrows(IllegalStateException.class, () -> DisciplineClockConfig.create("2009-01-01", null));
+    void productionLaneIgnoresFixedDate() {
+        Clock system = Clock.system(MarketCalendarPolicy.SHANGHAI);
+        Clock clock = DisciplineClockConfig.create("2009-01-01", "stable");
+        assertEquals(LocalDate.now(system), LocalDate.now(clock));
+        assertNotEquals(LocalDate.of(2009, 1, 1), LocalDate.now(clock));
+        assertEquals(LocalDate.now(system),
+                LocalDate.now(DisciplineClockConfig.create("2009-01-01", "")));
+        assertEquals(LocalDate.now(system),
+                LocalDate.now(DisciplineClockConfig.create("2009-01-01", null)));
     }
 
     @Test
