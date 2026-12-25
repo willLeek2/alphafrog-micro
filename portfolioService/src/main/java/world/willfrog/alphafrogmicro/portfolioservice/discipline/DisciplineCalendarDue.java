@@ -71,11 +71,12 @@ public final class DisciplineCalendarDue {
     private Result firstTradingDayOfIsoWeek(LocalDate checkDate) {
         LocalDate monday = checkDate.with(DayOfWeek.MONDAY);
         for (LocalDate cursor = monday; cursor.isBefore(checkDate); cursor = cursor.plusDays(1)) {
-            Result unknown = unknownOf(probe.status(cursor));
+            DayStatus status = probe.status(cursor);
+            Result unknown = unknownOf(status);
             if (unknown != null) {
                 return unknown;
             }
-            if (probe.status(cursor) == DayStatus.TRADING) {
+            if (status == DayStatus.TRADING) {
                 return Result.notDue();
             }
         }
@@ -104,11 +105,12 @@ public final class DisciplineCalendarDue {
      */
     private Result hasLaterTradingDay(LocalDate checkDate, LocalDate lastDay) {
         for (LocalDate cursor = checkDate.plusDays(1); !cursor.isAfter(lastDay); cursor = cursor.plusDays(1)) {
-            Result unknown = unknownOf(probe.status(cursor));
+            DayStatus status = probe.status(cursor);
+            Result unknown = unknownOf(status);
             if (unknown != null) {
                 return unknown;
             }
-            if (probe.status(cursor) == DayStatus.TRADING) {
+            if (status == DayStatus.TRADING) {
                 return Result.notDue();
             }
         }
