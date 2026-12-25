@@ -257,6 +257,33 @@ class DisciplineCheckServiceImplTest {
     }
 
     @Test
+    void cashTargetUsesCashBalanceForDeviation() {
+        stubSilo();
+        SiloSnapshot withCash = SiloSnapshot.builder()
+                .portfolioId(PORTFOLIO_ID)
+                .silo(PortfolioConstants.SILO_DISCIPLINE)
+                .currency("CNY")
+                .cashBalance(new BigDecimal("20000"))
+                .marketValue(new BigDecimal("80000"))
+                .netValue(new BigDecimal("100000"))
+                .multiCurrencyMixed(false)
+                .positions(List.of(position("600000.SH", "stock", "8000", "80000", "10")))
+                .build();
+        when(siloService.getSilo(PORTFOLIO_ID, USER_ID, PortfolioConstants.SILO_DISCIPLINE)).thenReturn(withCash);
+        when(strategyDefinitionMapper.listEnabledBySiloId(SILO_ID)).thenReturn(List.of(structured(21L, 1, DEVIATION_JSON)));
+        when(strategyTargetMapper.listByStrategy(21L, USER_ID)).thenReturn(List.of(
+                target("600000.SH", "stock", "80", "DEFAULT"),
+                target("CASH", "etf", "20", "DEFAULT")));
+        when(strategyRuleVersionMapper.findById(100L)).thenReturn(version(100L, DEVIATION_JSON));
+
+        DisciplineCheckResult result = service.checkOnce(PORTFOLIO_ID, USER_ID);
+
+        assertEquals(DisciplineCheckReasons.DRIFT_WITHIN_BAND, result.events().get(0).getReasonCode());
+        assertFalse(result.events().get(0).getFired());
+        verify(ledgerService, never()).executeOrders(any());
+    }
+
+    @Test
     void unavailableIndicatorDoesNotOrderAndDoesNotCallLedger() {
         stubSilo();
         stubTradingDays();

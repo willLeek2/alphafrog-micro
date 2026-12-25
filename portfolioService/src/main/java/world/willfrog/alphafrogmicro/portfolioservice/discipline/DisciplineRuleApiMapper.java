@@ -138,7 +138,7 @@ public final class DisciplineRuleApiMapper {
                 .build();
     }
 
-    private static DisciplineTriggerEventResponse toEvent(StrategyTriggerEventPo event) {
+    public static DisciplineTriggerEventResponse toEvent(StrategyTriggerEventPo event) {
         return DisciplineTriggerEventResponse.builder()
                 .id(event.getId())
                 .checkBatchId(event.getCheckBatchId())

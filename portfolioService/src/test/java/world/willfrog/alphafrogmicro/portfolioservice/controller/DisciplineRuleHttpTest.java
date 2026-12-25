@@ -15,6 +15,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleS
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService.TargetView;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService.VersionView;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyTriggerEventPo;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.SiloSnapshot;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.handler.GlobalExceptionHandler;
@@ -168,6 +169,28 @@ class DisciplineRuleHttpTest {
                 .andExpect(jsonPath("$.data.events[0].reasonCode").value("CALENDAR_NOT_DUE"))
                 .andExpect(jsonPath("$.data.after.silo").value("DISCIPLINE"));
         verify(checkService).checkOnce(PORTFOLIO_ID, USER_ID);
+    }
+
+    @Test
+    void listTriggerEventsReturnsNewestFirstPage() throws Exception {
+        StrategyTriggerEventPo event = new StrategyTriggerEventPo();
+        event.setId(9L);
+        event.setCheckBatchId("batch-1");
+        event.setPortfolioId(PORTFOLIO_ID);
+        event.setReasonCode("CALENDAR_NOT_DUE");
+        when(checkService.listTriggerEvents(PORTFOLIO_ID, USER_ID, 1, 20)).thenReturn(PageResult.<StrategyTriggerEventPo>builder()
+                .items(List.of(event))
+                .total(1)
+                .page(1)
+                .size(20)
+                .build());
+
+        mockMvc.perform(get("/api/portfolios/7/discipline-rules:trigger-events").header("X-User-Id", USER_ID))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(1))
+                .andExpect(jsonPath("$.data.items[0].checkBatchId").value("batch-1"))
+                .andExpect(jsonPath("$.data.items[0].reasonCode").value("CALENDAR_NOT_DUE"));
+        verify(checkService).listTriggerEvents(PORTFOLIO_ID, USER_ID, 1, 20);
     }
 
     @Test

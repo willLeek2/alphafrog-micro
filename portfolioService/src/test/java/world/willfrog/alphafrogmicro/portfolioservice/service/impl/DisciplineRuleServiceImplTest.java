@@ -167,7 +167,37 @@ class DisciplineRuleServiceImplTest {
 
         assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
         assertEquals("规则格式不正确", error.getMessage());
+        verify(strategyDefinitionMapper, never()).insert(any());
         verify(strategyRuleVersionMapper, never()).insert(any());
+    }
+
+    @Test
+    void createRejectsMissingSymbolTypeAsFormatError() {
+        when(siloService.requireSiloForUser(PORTFOLIO_ID, USER_ID, PortfolioConstants.SILO_DISCIPLINE))
+                .thenReturn(disciplineSilo());
+
+        BizException error = assertThrows(BizException.class, () -> service.create(PORTFOLIO_ID, USER_ID, saveRequest(
+                "缺类别", CALENDAR_JSON, 1, true,
+                List.of(new TargetInput("600000.SH", null, new BigDecimal("100"), "DEFAULT")))));
+
+        assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
+        assertEquals("规则格式不正确", error.getMessage());
+        verify(strategyDefinitionMapper, never()).insert(any());
+    }
+
+    @Test
+    void createMapsDuplicateKeyToConflict() {
+        when(siloService.requireSiloForUser(PORTFOLIO_ID, USER_ID, PortfolioConstants.SILO_DISCIPLINE))
+                .thenReturn(disciplineSilo());
+        when(strategyDefinitionMapper.maxRankBySiloId(SILO_ID)).thenReturn(null);
+        when(strategyDefinitionMapper.insert(any())).thenThrow(
+                new org.springframework.dao.DuplicateKeyException("ERROR: duplicate key value violates unique constraint \"uq_strategy_definition_silo_rank\""));
+
+        BizException error = assertThrows(BizException.class, () -> service.create(PORTFOLIO_ID, USER_ID, saveRequest(
+                "并发名次", CALENDAR_JSON, null, true, defaultTargets())));
+
+        assertEquals(ResponseCode.DATA_EXIST, error.getCode());
+        assertEquals("同一个纪律分仓里的规则名次不能重复", error.getMessage());
     }
 
     @Test

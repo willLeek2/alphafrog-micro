@@ -7,6 +7,7 @@ import org.springframework.transaction.annotation.Transactional;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.portfolioservice.constants.PortfolioConstants;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.CandidateIndicatorCatalog;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCash;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCalendarDue;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCheckReasons;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCheckResult;
@@ -23,6 +24,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyRuleVersion
 import world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyTargetPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyTriggerEventPo;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.MetricsResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.SiloSnapshot;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
@@ -151,6 +153,25 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
             events.add(event);
         }
         return new DisciplineCheckResult(checkBatchId, List.copyOf(events), current);
+    }
+
+    @Override
+    public PageResult<StrategyTriggerEventPo> listTriggerEvents(Long portfolioId, String userId, int page, int size) {
+        if (portfolioId == null) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "请填写组合编号");
+        }
+        siloService.requireSiloForUser(portfolioId, userId, PortfolioConstants.SILO_DISCIPLINE);
+        int pageNum = Math.max(page, PortfolioConstants.DEFAULT_PAGE);
+        int pageSize = Math.min(Math.max(size, 1), PortfolioConstants.MAX_PAGE_SIZE);
+        int offset = (pageNum - 1) * pageSize;
+        List<StrategyTriggerEventPo> items = triggerEventMapper.listByPortfolio(portfolioId, userId, offset, pageSize);
+        long total = triggerEventMapper.countByPortfolio(portfolioId, userId);
+        return PageResult.<StrategyTriggerEventPo>builder()
+                .items(items == null ? List.of() : items)
+                .total(total)
+                .page(pageNum)
+                .size(pageSize)
+                .build();
     }
 
     private RuleOutcome skipUnstructuredOr(StrategyDefinitionPo rule, String reasonCode) {
@@ -317,7 +338,10 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
         }
         boolean anyOver = false;
         for (DisciplineOrderPlanner.Target target : targets) {
-            BigDecimal actual = zeroIfNull(market.get(target.symbol()))
+            BigDecimal heldValue = DisciplineCash.isCashSymbol(target.symbol())
+                    ? zeroIfNull(snapshot.getCashBalance())
+                    : zeroIfNull(market.get(target.symbol()));
+            BigDecimal actual = heldValue
                     .multiply(new BigDecimal("100"))
                     .divide(nav, RATIO_SCALE, RoundingMode.HALF_UP);
             BigDecimal wanted = zeroIfNull(target.percent());

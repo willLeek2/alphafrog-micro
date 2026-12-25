@@ -11,6 +11,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetUpsertItem;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInputCanonicalizer;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.CandidateIndicatorCatalog;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.service.StrategyService;
 
@@ -27,9 +28,11 @@ import java.util.List;
 public class StrategyDubboServiceImpl extends DubboStrategyDubboServiceTriple.StrategyDubboServiceImplBase {
 
     private final StrategyService strategyService;
+    private final CandidateIndicatorCatalog indicatorCatalog;
 
-    public StrategyDubboServiceImpl(StrategyService strategyService) {
+    public StrategyDubboServiceImpl(StrategyService strategyService, CandidateIndicatorCatalog indicatorCatalog) {
         this.strategyService = strategyService;
+        this.indicatorCatalog = indicatorCatalog;
     }
 
     @Override
@@ -174,6 +177,23 @@ public class StrategyDubboServiceImpl extends DubboStrategyDubboServiceTriple.St
                     .setSize(page.getSize());
             page.getItems().forEach(item -> b.addItems(toNavMessage(item)));
             return b.build();
+        });
+    }
+
+    @Override
+    public ListStrategyIndicatorsResponse listStrategyIndicators(ListStrategyIndicatorsRequest request) {
+        return call(() -> {
+            ListStrategyIndicatorsResponse.Builder builder = ListStrategyIndicatorsResponse.newBuilder();
+            for (CandidateIndicatorCatalog.Indicator item : indicatorCatalog.list()) {
+                StrategyIndicatorMessage.Builder message = StrategyIndicatorMessage.newBuilder()
+                        .setName(nvl(item.name()))
+                        .setField(nvl(item.field()));
+                if (item.defaultWindow() != null) {
+                    message.setDefaultWindow(item.defaultWindow());
+                }
+                builder.addItems(message.build());
+            }
+            return builder.build();
         });
     }
 

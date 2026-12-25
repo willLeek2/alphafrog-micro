@@ -5,10 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.portfolioservice.constants.PortfolioConstants;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineConflicts;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleJson;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioSiloPo;
@@ -90,9 +92,13 @@ public class DisciplineRuleServiceImpl implements DisciplineRuleService {
         po.setSiloId(silo.getId());
         po.setRank(rank);
         po.setEnabled(enabled);
-        strategyDefinitionMapper.insert(po);
-        attachTargets(po.getId(), targets);
-        insertVersionAndPoint(po, userId, parsed, targets);
+        try {
+            strategyDefinitionMapper.insert(po);
+            attachTargets(po.getId(), targets);
+            insertVersionAndPoint(po, userId, parsed, targets);
+        } catch (DuplicateKeyException ex) {
+            throw DisciplineConflicts.mapDuplicate(ex);
+        }
 
         OffsetDateTime now = OffsetDateTime.now();
         po.setCreatedAt(now);
@@ -122,10 +128,14 @@ public class DisciplineRuleServiceImpl implements DisciplineRuleService {
         if (request.enabled() != null) {
             po.setEnabled(request.enabled());
         }
-        strategyDefinitionMapper.updateDisciplineFields(po);
-        strategyTargetMapper.deleteByStrategyId(id, userId);
-        attachTargets(id, targets);
-        insertVersionAndPoint(po, userId, parsed, targets);
+        try {
+            strategyDefinitionMapper.updateDisciplineFields(po);
+            strategyTargetMapper.deleteByStrategyId(id, userId);
+            attachTargets(id, targets);
+            insertVersionAndPoint(po, userId, parsed, targets);
+        } catch (DuplicateKeyException ex) {
+            throw DisciplineConflicts.mapDuplicate(ex);
+        }
 
         po.setUpdatedAt(OffsetDateTime.now());
         return toView(po, targets);
@@ -149,18 +159,22 @@ public class DisciplineRuleServiceImpl implements DisciplineRuleService {
         Map<Long, Integer> rankMap = ranks == null ? Map.of() : ranks;
         validateWholeGroupRanks(rules, rankMap);
 
-        int temp = -1;
-        for (StrategyDefinitionPo rule : rules) {
-            strategyDefinitionMapper.updateRank(rule.getId(), userId, temp);
-            temp--;
-        }
-        for (StrategyDefinitionPo rule : rules) {
-            Integer rank = rankMap.get(rule.getId());
-            if (strategyDefinitionMapper.countBySiloIdAndRank(silo.getId(), rank, null) > 0) {
-                throw rankDuplicate();
+        try {
+            int temp = -1;
+            for (StrategyDefinitionPo rule : rules) {
+                strategyDefinitionMapper.updateRank(rule.getId(), userId, temp);
+                temp--;
             }
-            strategyDefinitionMapper.updateRank(rule.getId(), userId, rank);
-            rule.setRank(rank);
+            for (StrategyDefinitionPo rule : rules) {
+                Integer rank = rankMap.get(rule.getId());
+                if (strategyDefinitionMapper.countBySiloIdAndRank(silo.getId(), rank, null) > 0) {
+                    throw rankDuplicate();
+                }
+                strategyDefinitionMapper.updateRank(rule.getId(), userId, rank);
+                rule.setRank(rank);
+            }
+        } catch (DuplicateKeyException ex) {
+            throw DisciplineConflicts.mapDuplicate(ex);
         }
 
         List<RuleView> views = new ArrayList<>(rules.size());
@@ -291,7 +305,8 @@ public class DisciplineRuleServiceImpl implements DisciplineRuleService {
         Set<String> seen = new HashSet<>();
         List<StrategyTargetPo> targets = new ArrayList<>(inputs.size());
         for (TargetInput item : inputs) {
-            if (item == null || StringUtils.isBlank(item.symbol()) || item.targetWeight() == null) {
+            if (item == null || StringUtils.isBlank(item.symbol()) || item.targetWeight() == null
+                    || StringUtils.isBlank(item.symbolType())) {
                 throw new BizException(ResponseCode.PARAM_ERROR, DisciplineRuleJson.MESSAGE_FORMAT);
             }
             if (!SYMBOL_TYPES.contains(item.symbolType())) {

@@ -68,6 +68,9 @@ public final class DisciplineOrderPlanner {
         List<Pending> buys = new ArrayList<>();
         List<Skip> skips = new ArrayList<>();
         for (String symbol : symbols) {
+            if (DisciplineCash.isCashSymbol(symbol)) {
+                continue;
+            }
             Position position = holdingMap.get(symbol);
             String symbolType = types.get(symbol);
             BigDecimal percent = targetBySymbol.containsKey(symbol)

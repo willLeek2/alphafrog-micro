@@ -165,7 +165,7 @@ class StrategyBacktestCreateTest {
     }
 
     @Test
-    void weightSumMustBeOne() {
+    void weightSumMustBeOneHundred() {
         when(strategyDefinitionMapper.findByIdAndUser(STRATEGY_ID, USER_ID)).thenReturn(activeStrategy(new BigDecimal("1000000")));
         when(portfolioMapper.findByIdAndUser(PORTFOLIO_ID, USER_ID)).thenReturn(portfolio("Asia/Shanghai"));
         when(strategyTargetMapper.listByStrategy(STRATEGY_ID, USER_ID)).thenReturn(List.of(
@@ -174,7 +174,24 @@ class StrategyBacktestCreateTest {
 
         BizException ex = assertThrows(BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, validRequest()));
         assertEquals(ResponseCode.PARAM_ERROR, ex.getCode());
-        assertEquals("目标比例之和必须为 1", ex.getMessage());
+        assertEquals("目标比例合计必须为 100%", ex.getMessage());
+    }
+
+    @Test
+    void structuredRuleRequiresNewBacktest() {
+        StrategyDefinitionPo strategy = activeStrategy(new BigDecimal("1000000"));
+        strategy.setRuleJson("""
+                {"triggerMode":"FIXED_CALENDAR","calendar":"WEEKLY","minTradeAmount":100}
+                """);
+        when(strategyDefinitionMapper.findByIdAndUser(STRATEGY_ID, USER_ID)).thenReturn(strategy);
+        when(portfolioMapper.findByIdAndUser(PORTFOLIO_ID, USER_ID)).thenReturn(portfolio("Asia/Shanghai"));
+        when(strategyTargetMapper.listByStrategy(STRATEGY_ID, USER_ID)).thenReturn(List.of(
+                target("600036.SH", "stock", "100")
+        ));
+
+        BizException ex = assertThrows(BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, validRequest()));
+        assertEquals(ResponseCode.PARAM_ERROR, ex.getCode());
+        assertEquals("该规则需按新回测接口运行", ex.getMessage());
     }
 
     @Test
@@ -378,9 +395,9 @@ class StrategyBacktestCreateTest {
         when(strategyDefinitionMapper.findByIdAndUser(STRATEGY_ID, USER_ID)).thenReturn(activeStrategy(new BigDecimal("1000000")));
         when(portfolioMapper.findByIdAndUser(PORTFOLIO_ID, USER_ID)).thenReturn(portfolio(portfolioTimezone));
         when(strategyTargetMapper.listByStrategy(STRATEGY_ID, USER_ID)).thenReturn(List.of(
-                target("600036.SH", "stock", "0.40"),
-                target("600900.SH", "stock", "0.35"),
-                target("510300.SH", "etf", "0.25")
+                target("600036.SH", "stock", "40"),
+                target("600900.SH", "stock", "35"),
+                target("510300.SH", "etf", "25")
         ));
         when(strategyBacktestRunMapper.insert(any())).thenAnswer(invocation -> {
             StrategyBacktestRunPo po = invocation.getArgument(0);

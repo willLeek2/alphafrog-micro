@@ -3,6 +3,7 @@ package world.willfrog.alphafrogmicro.portfolioservice.handler;
 import jakarta.validation.ConstraintViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
@@ -15,6 +16,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.calculation.DelistedBuyRej
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.InvalidCalculationRequestException;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.LotSizeRejectedException;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.UnsupportedCalculationObjectException;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineConflicts;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 
 @RestControllerAdvice
@@ -71,6 +73,12 @@ public class GlobalExceptionHandler {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
         return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "参数格式错误");
+    }
+
+    @ExceptionHandler(DuplicateKeyException.class)
+    public ResponseWrapper<Void> handleDuplicateKey(DuplicateKeyException ex) {
+        BizException mapped = DisciplineConflicts.mapDuplicate(ex);
+        return ResponseWrapper.error(mapped.getCode(), mapped.getMessage());
     }
 
     @ExceptionHandler(Exception.class)

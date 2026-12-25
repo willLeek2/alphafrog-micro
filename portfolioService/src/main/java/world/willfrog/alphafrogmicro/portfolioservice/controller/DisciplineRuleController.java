@@ -9,6 +9,7 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
@@ -16,12 +17,15 @@ import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCheck
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleApiMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService;
 import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService.RuleView;
+import world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyTriggerEventPo;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineCheckOnceResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleEnabledRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleRankUpdateRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleSaveRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleVersionResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineTriggerEventResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 
 import java.util.List;
@@ -123,6 +127,27 @@ public class DisciplineRuleController {
             @PathVariable("id") Long portfolioId) {
         return ResponseWrapper.success(DisciplineRuleApiMapper.toCheckResponse(
                 checkService.checkOnce(portfolioId, userId)));
+    }
+
+    @GetMapping("/{id}/discipline-rules:trigger-events")
+    public ResponseWrapper<PageResult<DisciplineTriggerEventResponse>> listTriggerEvents(
+            @RequestHeader("X-User-Id") String userId,
+            @PathVariable("id") Long portfolioId,
+            @RequestParam(value = "page", defaultValue = "1") int page,
+            @RequestParam(value = "size", defaultValue = "20") int size) {
+        PageResult<StrategyTriggerEventPo> result = checkService.listTriggerEvents(portfolioId, userId, page, size);
+        List<DisciplineTriggerEventResponse> items = new java.util.ArrayList<>();
+        if (result.getItems() != null) {
+            for (StrategyTriggerEventPo event : result.getItems()) {
+                items.add(DisciplineRuleApiMapper.toEvent(event));
+            }
+        }
+        return ResponseWrapper.success(PageResult.<DisciplineTriggerEventResponse>builder()
+                .items(items)
+                .total(result.getTotal())
+                .page(result.getPage())
+                .size(result.getSize())
+                .build());
     }
 
     private static RuleView requireRuleInPortfolio(Long portfolioId, RuleView view) {

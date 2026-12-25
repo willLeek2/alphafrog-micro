@@ -661,6 +661,34 @@ message DisciplineCheckOnceResponse {
   SiloMessage after = 3;
 }
 
+message ListDisciplineTriggerEventsRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int32 page = 3;
+  int32 size = 4;
+}
+
+message ListDisciplineTriggerEventsResponse {
+  repeated DisciplineTriggerEventMessage items = 1;
+  int64 total = 2;
+  int32 page = 3;
+  int32 size = 4;
+}
+
+message StrategyIndicatorMessage {
+  string name = 1;
+  string field = 2;
+  optional int32 default_window = 3;
+}
+
+message ListStrategyIndicatorsRequest {
+  string user_id = 1;
+}
+
+message ListStrategyIndicatorsResponse {
+  repeated StrategyIndicatorMessage items = 1;
+}
+
 service PortfolioDubboService {
   rpc CreatePortfolio(CreatePortfolioRequest) returns (PortfolioMessage);
   rpc UpdatePortfolio(UpdatePortfolioRequest) returns (PortfolioMessage);
@@ -690,6 +718,7 @@ service PortfolioDubboService {
   rpc ListDisciplineRuleVersions(ListDisciplineRuleVersionsRequest) returns (ListDisciplineRuleVersionsResponse);
   rpc GetDisciplineRuleVersion(GetDisciplineRuleVersionRequest) returns (DisciplineRuleVersionMessage);
   rpc DisciplineCheckOnce(DisciplineCheckOnceRequest) returns (DisciplineCheckOnceResponse);
+  rpc ListDisciplineTriggerEvents(ListDisciplineTriggerEventsRequest) returns (ListDisciplineTriggerEventsResponse);
 }
 
 service StrategyDubboService {
@@ -703,4 +732,5 @@ service StrategyDubboService {
   rpc BacktestRunCreate(StrategyBacktestRunCreateRequest) returns (StrategyBacktestRunMessage);
   rpc BacktestRunList(StrategyBacktestRunListRequest) returns (StrategyBacktestRunListResponse);
   rpc NavList(StrategyNavListRequest) returns (StrategyNavListResponse);
+  rpc ListStrategyIndicators(ListStrategyIndicatorsRequest) returns (ListStrategyIndicatorsResponse);
 }

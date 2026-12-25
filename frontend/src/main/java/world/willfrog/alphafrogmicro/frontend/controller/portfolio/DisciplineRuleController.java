@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
@@ -29,6 +30,7 @@ import world.willfrog.alphafrogmicro.portfolio.idl.GetDisciplineRuleRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.GetDisciplineRuleVersionRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.ListDisciplineRuleVersionsRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.ListDisciplineRulesRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListDisciplineTriggerEventsRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
 import world.willfrog.alphafrogmicro.portfolio.idl.SetDisciplineRuleEnabledRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.SiloMessage;
@@ -44,6 +46,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleTargetRe
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleTargetResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleVersionResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineTriggerEventResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.SiloSnapshot;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse;
 
@@ -274,6 +277,39 @@ public class DisciplineRuleController {
         }
     }
 
+    @GetMapping("/{id}/discipline-rules:trigger-events")
+    public ResponseWrapper<PageResult<DisciplineTriggerEventResponse>> listTriggerEvents(
+            Authentication authentication,
+            @PathVariable("id") Long portfolioId,
+            @RequestParam(value = "page", defaultValue = "1") int page,
+            @RequestParam(value = "size", defaultValue = "20") int size) {
+        String userId = resolveUserId(authentication);
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            ListDisciplineTriggerEventsRequest req = ListDisciplineTriggerEventsRequest.newBuilder()
+                    .setUserId(userId)
+                    .setPortfolioId(portfolioId)
+                    .setPage(page)
+                    .setSize(size)
+                    .build();
+            var response = portfolioDubboService.listDisciplineTriggerEvents(req);
+            List<DisciplineTriggerEventResponse> items = new ArrayList<>();
+            response.getItemsList().forEach(event -> items.add(toEvent(event)));
+            return ResponseWrapper.success(PageResult.<DisciplineTriggerEventResponse>builder()
+                    .items(items)
+                    .total(response.getTotal())
+                    .page(response.getPage())
+                    .size(response.getSize())
+                    .build());
+        } catch (RpcException e) {
+            return handleRpcError(e, "读取触发事件");
+        } catch (Exception e) {
+            return handleError(e, "读取触发事件");
+        }
+    }
+
     private CreateDisciplineRuleRequest toCreateRequest(String userId, Long portfolioId, DisciplineRuleSaveRequest request) {
         CreateDisciplineRuleRequest.Builder builder = CreateDisciplineRuleRequest.newBuilder()
                 .setUserId(nvl(userId))
@@ -382,30 +418,34 @@ public class DisciplineRuleController {
             world.willfrog.alphafrogmicro.portfolio.idl.DisciplineCheckOnceResponse msg) {
         List<DisciplineTriggerEventResponse> events = new ArrayList<>();
         for (DisciplineTriggerEventMessage event : msg.getEventsList()) {
-            events.add(DisciplineTriggerEventResponse.builder()
-                    .id(zeroToNull(event.getId()))
-                    .checkBatchId(emptyToNull(event.getCheckBatchId()))
-                    .portfolioId(zeroToNull(event.getPortfolioId()))
-                    .siloId(zeroToNull(event.getSiloId()))
-                    .strategyId(zeroToNull(event.getStrategyId()))
-                    .ruleVersionId(zeroToNull(event.getRuleVersionId()))
-                    .rank(event.getRank() == 0 ? null : event.getRank())
-                    .checkedAt(parseTime(event.getCheckedAt()))
-                    .triggerMode(emptyToNull(event.getTriggerMode()))
-                    .fired(event.getFired())
-                    .targetGroupUsed(emptyToNull(event.getTargetGroupUsed()))
-                    .reasonCode(emptyToNull(event.getReasonCode()))
-                    .reasonText(emptyToNull(event.getReasonText()))
-                    .priceStatus(emptyToNull(event.getPriceStatus()))
-                    .targetWeightsJson(emptyToNull(event.getTargetWeightsJson()))
-                    .orderSummaryJson(emptyToNull(event.getOrderSummaryJson()))
-                    .ruleSnapshotJson(emptyToNull(event.getRuleSnapshotJson()))
-                    .build());
+            events.add(toEvent(event));
         }
         return DisciplineCheckOnceResponse.builder()
                 .checkBatchId(emptyToNull(msg.getCheckBatchId()))
                 .events(events)
                 .after(msg.hasAfter() ? toSilo(msg.getAfter()) : null)
+                .build();
+    }
+
+    private DisciplineTriggerEventResponse toEvent(DisciplineTriggerEventMessage event) {
+        return DisciplineTriggerEventResponse.builder()
+                .id(zeroToNull(event.getId()))
+                .checkBatchId(emptyToNull(event.getCheckBatchId()))
+                .portfolioId(zeroToNull(event.getPortfolioId()))
+                .siloId(zeroToNull(event.getSiloId()))
+                .strategyId(zeroToNull(event.getStrategyId()))
+                .ruleVersionId(zeroToNull(event.getRuleVersionId()))
+                .rank(event.getRank() == 0 ? null : event.getRank())
+                .checkedAt(parseTime(event.getCheckedAt()))
+                .triggerMode(emptyToNull(event.getTriggerMode()))
+                .fired(event.getFired())
+                .targetGroupUsed(emptyToNull(event.getTargetGroupUsed()))
+                .reasonCode(emptyToNull(event.getReasonCode()))
+                .reasonText(emptyToNull(event.getReasonText()))
+                .priceStatus(emptyToNull(event.getPriceStatus()))
+                .targetWeightsJson(emptyToNull(event.getTargetWeightsJson()))
+                .orderSummaryJson(emptyToNull(event.getOrderSummaryJson()))
+                .ruleSnapshotJson(emptyToNull(event.getRuleSnapshotJson()))
                 .build();
     }
 

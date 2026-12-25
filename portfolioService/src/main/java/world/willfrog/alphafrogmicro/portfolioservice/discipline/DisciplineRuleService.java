@@ -14,6 +14,7 @@ public interface DisciplineRuleService {
 
     String MESSAGE_RANK_DUPLICATE = "同一个纪律分仓里的规则名次不能重复";
     String MESSAGE_RESAVE = "请重新保存规则";
+    String MESSAGE_CONFLICT = "数据冲突";
 
     record TargetInput(String symbol, String symbolType, BigDecimal targetWeight, String targetGroup) {
     }

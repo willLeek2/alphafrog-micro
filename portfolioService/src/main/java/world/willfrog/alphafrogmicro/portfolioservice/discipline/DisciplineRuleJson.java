@@ -31,6 +31,7 @@ public record DisciplineRuleJson(
     public static final String MESSAGE_ONE_LAYER = "规则只支持一层条件";
     public static final String MESSAGE_TARGET_SUM = "目标比例合计必须为 100%";
     public static final String MESSAGE_FORMAT = "规则格式不正确";
+    public static final String MESSAGE_REQUIRE_NEW_BACKTEST = "该规则需按新回测接口运行";
 
     private static final BigDecimal TARGET_SUM = new BigDecimal("100");
     private static final BigDecimal TARGET_TOLERANCE = new BigDecimal("0.01");

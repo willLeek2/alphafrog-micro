@@ -7,6 +7,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import world.willfrog.alphafrogmicro.portfolio.idl.StrategyBacktestRunCreateRequest;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.CandidateIndicatorCatalog;
 import world.willfrog.alphafrogmicro.portfolioservice.service.StrategyService;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -27,7 +28,7 @@ class StrategyDubboServiceImplTest {
 
     @BeforeEach
     void setUp() {
-        dubboService = new StrategyDubboServiceImpl(strategyService);
+        dubboService = new StrategyDubboServiceImpl(strategyService, new CandidateIndicatorCatalog());
     }
 
     @Test

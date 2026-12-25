@@ -427,6 +427,26 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                 request.getPortfolioId(), request.getUserId())));
     }
 
+    @Override
+    public ListDisciplineTriggerEventsResponse listDisciplineTriggerEvents(
+            ListDisciplineTriggerEventsRequest request) {
+        return call(() -> {
+            PageResult<world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyTriggerEventPo> page =
+                    disciplineCheckService.listTriggerEvents(
+                            request.getPortfolioId(), request.getUserId(), request.getPage(), request.getSize());
+            ListDisciplineTriggerEventsResponse.Builder builder = ListDisciplineTriggerEventsResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            if (page.getItems() != null) {
+                for (world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyTriggerEventPo event : page.getItems()) {
+                    builder.addItems(toTriggerEventMessage(DisciplineRuleApiMapper.toEvent(event)));
+                }
+            }
+            return builder.build();
+        });
+    }
+
     private SaveRequest toSaveRequest(CreateDisciplineRuleRequest request) {
         List<TargetInput> targets = new ArrayList<>();
         for (DisciplineRuleTargetInput item : request.getTargetsList()) {
@@ -519,31 +539,35 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                         .setCheckBatchId(nvl(dto.getCheckBatchId()));
         if (dto.getEvents() != null) {
             for (DisciplineTriggerEventResponse event : dto.getEvents()) {
-                builder.addEvents(DisciplineTriggerEventMessage.newBuilder()
-                        .setId(nvl(event.getId()))
-                        .setCheckBatchId(nvl(event.getCheckBatchId()))
-                        .setPortfolioId(nvl(event.getPortfolioId()))
-                        .setSiloId(nvl(event.getSiloId()))
-                        .setStrategyId(nvl(event.getStrategyId()))
-                        .setRuleVersionId(nvl(event.getRuleVersionId()))
-                        .setRank(event.getRank() == null ? 0 : event.getRank())
-                        .setCheckedAt(event.getCheckedAt() != null ? event.getCheckedAt().toString() : "")
-                        .setTriggerMode(nvl(event.getTriggerMode()))
-                        .setFired(Boolean.TRUE.equals(event.getFired()))
-                        .setTargetGroupUsed(nvl(event.getTargetGroupUsed()))
-                        .setReasonCode(nvl(event.getReasonCode()))
-                        .setReasonText(nvl(event.getReasonText()))
-                        .setPriceStatus(nvl(event.getPriceStatus()))
-                        .setTargetWeightsJson(nvl(event.getTargetWeightsJson()))
-                        .setOrderSummaryJson(nvl(event.getOrderSummaryJson()))
-                        .setRuleSnapshotJson(nvl(event.getRuleSnapshotJson()))
-                        .build());
+                builder.addEvents(toTriggerEventMessage(event));
             }
         }
         if (dto.getAfter() != null) {
             builder.setAfter(toSiloProto(dto.getAfter()));
         }
         return builder.build();
+    }
+
+    private DisciplineTriggerEventMessage toTriggerEventMessage(DisciplineTriggerEventResponse event) {
+        return DisciplineTriggerEventMessage.newBuilder()
+                .setId(nvl(event.getId()))
+                .setCheckBatchId(nvl(event.getCheckBatchId()))
+                .setPortfolioId(nvl(event.getPortfolioId()))
+                .setSiloId(nvl(event.getSiloId()))
+                .setStrategyId(nvl(event.getStrategyId()))
+                .setRuleVersionId(nvl(event.getRuleVersionId()))
+                .setRank(event.getRank() == null ? 0 : event.getRank())
+                .setCheckedAt(event.getCheckedAt() != null ? event.getCheckedAt().toString() : "")
+                .setTriggerMode(nvl(event.getTriggerMode()))
+                .setFired(Boolean.TRUE.equals(event.getFired()))
+                .setTargetGroupUsed(nvl(event.getTargetGroupUsed()))
+                .setReasonCode(nvl(event.getReasonCode()))
+                .setReasonText(nvl(event.getReasonText()))
+                .setPriceStatus(nvl(event.getPriceStatus()))
+                .setTargetWeightsJson(nvl(event.getTargetWeightsJson()))
+                .setOrderSummaryJson(nvl(event.getOrderSummaryJson()))
+                .setRuleSnapshotJson(nvl(event.getRuleSnapshotJson()))
+                .build();
     }
 
     private String emptyToNull(String value) {
