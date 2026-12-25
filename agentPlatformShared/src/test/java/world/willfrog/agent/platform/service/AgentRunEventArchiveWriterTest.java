@@ -145,6 +145,18 @@ class AgentRunEventArchiveWriterTest {
     }
 
     @Test
+    void secretListRuntimeExceptionIsMaskFailed() {
+        AgentRunEvent canonical = event("run-1", 1, "PLAN_READY", "{}");
+        when(secretListProvider.listSecrets()).thenThrow(new IllegalStateException("loader boom"));
+
+        assertThatThrownBy(() -> writer.archive("u1", canonical, "{}"))
+                .isInstanceOf(ArchiveStepFailure.class)
+                .extracting(failure -> ((ArchiveStepFailure) failure).reasonCode())
+                .isEqualTo(ArchiveStepFailure.ARCHIVE_MASK_FAILED);
+        verify(archiveEventMapper, never()).insertIgnore(any());
+    }
+
+    @Test
     void extractTraceIdSkipsBlankAndOverlongThenTakesNextKey() {
         String overlong = "x".repeat(AgentRunEventArchiveWriter.TRACE_ID_MAX_LENGTH + 1);
         String json = "{\"trace_id\":\"  \",\"llm_call_id\":\"" + overlong

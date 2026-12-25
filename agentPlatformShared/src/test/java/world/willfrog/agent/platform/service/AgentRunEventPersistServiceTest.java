@@ -1,6 +1,11 @@
 package world.willfrog.agent.platform.service;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -8,6 +13,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.platform.entity.AgentRunTraceEvent;
@@ -42,12 +48,26 @@ class AgentRunEventPersistServiceTest {
     private AgentRunEventServiceTestSupport.NestedCapableTransactionManager transactionManager;
     private AgentRunEventPersistService persistService;
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private ListAppender<ILoggingEvent> persistLogs;
 
     @BeforeEach
     void setUp() {
         transactionManager = new AgentRunEventServiceTestSupport.NestedCapableTransactionManager();
         persistService = new AgentRunEventPersistService(
                 runMapper, eventMapper, archiveWriter, transactionManager, null, objectMapper);
+        lenient().when(archiveWriter.recordFailure()).thenReturn(1L);
+        lenient().when(archiveWriter.failureTotal()).thenReturn(0L);
+        lenient().when(archiveWriter.conflictTotal()).thenReturn(0L);
+        Logger logger = (Logger) LoggerFactory.getLogger(AgentRunEventPersistService.class);
+        persistLogs = new ListAppender<>();
+        persistLogs.start();
+        logger.addAppender(persistLogs);
+    }
+
+    @AfterEach
+    void tearDown() {
+        Logger logger = (Logger) LoggerFactory.getLogger(AgentRunEventPersistService.class);
+        logger.detachAppender(persistLogs);
     }
 
     @Test
@@ -66,7 +86,48 @@ class AgentRunEventPersistServiceTest {
 
         assertThat(returned).isSameAs(canonical);
         verify(runMapper).markTraceIncomplete("run-1", ArchiveStepFailure.ARCHIVE_MASK_FAILED);
+        verify(archiveWriter).recordFailure();
         assertThat(projected.get()).isEqualTo(1);
+        ILoggingEvent warning = persistLogs.list.stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .findFirst()
+                .orElseThrow();
+        assertThat(warning.getFormattedMessage())
+                .contains("AF_TRACE_EVENT_ARCHIVE")
+                .contains("event=ARCHIVE_MASK_FAILED")
+                .contains("runId=run-1")
+                .contains("seq=3")
+                .contains("eventType=PLAN_READY")
+                .contains("reason=ARCHIVE_MASK_FAILED")
+                .contains("causeClass=java.lang.IllegalStateException")
+                .contains("causeMessage=mask failed")
+                .contains("failureTotal=1");
+    }
+
+    @Test
+    void sqlExceptionDiagnosticOmitsParameterValues() {
+        PSQLException withServer = mock(PSQLException.class);
+        ServerErrorMessage server = mock(ServerErrorMessage.class);
+        when(withServer.getSQLState()).thenReturn("42P01");
+        when(withServer.getServerErrorMessage()).thenReturn(server);
+        when(server.getMessage()).thenReturn("relation \"alphafrog_agent_run_trace_event\" does not exist");
+
+        String fromServer = AgentRunEventPersistService.diagnosticMessage(withServer);
+        assertThat(fromServer).contains("42P01");
+        assertThat(fromServer).contains("does not exist");
+
+        PSQLException withDetail = mock(PSQLException.class);
+        when(withDetail.getSQLState()).thenReturn("23505");
+        when(withDetail.getServerErrorMessage()).thenReturn(null);
+        when(withDetail.getMessage()).thenReturn(
+                "ERROR: relation \"alphafrog_agent_run_trace_event\" does not exist "
+                        + "Detail: Key (run_id, seq)=(secret-payload, 1) already exists.");
+
+        String fromMessage = AgentRunEventPersistService.diagnosticMessage(withDetail);
+        assertThat(fromMessage).contains("23505");
+        assertThat(fromMessage).contains("does not exist");
+        assertThat(fromMessage).doesNotContain("secret-payload");
+        assertThat(fromMessage).doesNotContain("Key (");
     }
 
     @Test

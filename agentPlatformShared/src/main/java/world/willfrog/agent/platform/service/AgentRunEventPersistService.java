@@ -8,6 +8,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -242,6 +244,21 @@ public class AgentRunEventPersistService {
                 return null;
             });
         } catch (ArchiveStepFailure failure) {
+            long failures = ArchiveStepFailure.ARCHIVE_CONFLICT.equals(failure.reasonCode())
+                    ? archiveWriter.failureTotal()
+                    : archiveWriter.recordFailure();
+            Throwable diagnostic = diagnosticCause(failure);
+            log.warn("AF_TRACE_EVENT_ARCHIVE event={} runId={} seq={} eventType={} reason={} "
+                            + "causeClass={} causeMessage={} failureTotal={} conflictTotal={}",
+                    failure.reasonCode(),
+                    canonical.getRunId(),
+                    canonical.getSeq(),
+                    canonical.getEventType(),
+                    failure.reasonCode(),
+                    diagnostic.getClass().getName(),
+                    diagnosticMessage(diagnostic),
+                    failures,
+                    archiveWriter.conflictTotal());
             int rows = runMapper.markTraceIncomplete(canonical.getRunId(), failure.reasonCode());
             if (rows != 1) {
                 throw new IllegalStateException(
@@ -249,6 +266,64 @@ public class AgentRunEventPersistService {
                                 + ", reason=" + failure.reasonCode() + ", rows=" + rows);
             }
         }
+    }
+
+    private static Throwable diagnosticCause(ArchiveStepFailure failure) {
+        return failure.getCause() == null ? failure : failure.getCause();
+    }
+
+    /**
+     * 日志用的异常消息：SQL 异常只保留 SQLState 与服务端主消息（带占位符的语句文本），
+     * 去掉 Detail 等可能含参数值的部分。
+     */
+    static String diagnosticMessage(Throwable error) {
+        if (error == null) {
+            return "";
+        }
+        if (error instanceof PSQLException psql) {
+            String sqlState = psql.getSQLState();
+            ServerErrorMessage server = psql.getServerErrorMessage();
+            String main = server == null ? stripSqlDetail(psql.getMessage()) : server.getMessage();
+            if (main == null || main.isBlank()) {
+                main = stripSqlDetail(psql.getMessage());
+            }
+            return joinSqlState(sqlState, main);
+        }
+        if (error instanceof SQLException sql) {
+            return joinSqlState(sql.getSQLState(), stripSqlDetail(sql.getMessage()));
+        }
+        return error.getMessage() == null ? "" : error.getMessage();
+    }
+
+    private static String joinSqlState(String sqlState, String message) {
+        String text = message == null ? "" : message.trim();
+        if (sqlState == null || sqlState.isBlank()) {
+            return text;
+        }
+        if (text.isBlank()) {
+            return sqlState;
+        }
+        return sqlState + " " + text;
+    }
+
+    private static String stripSqlDetail(String message) {
+        if (message == null) {
+            return "";
+        }
+        String text = message;
+        int detailAt = indexOfIgnoreCase(text, "Detail:");
+        if (detailAt >= 0) {
+            text = text.substring(0, detailAt);
+        }
+        int keyAt = indexOfIgnoreCase(text, "Key (");
+        if (keyAt >= 0) {
+            text = text.substring(0, keyAt);
+        }
+        return text.trim();
+    }
+
+    private static int indexOfIgnoreCase(String text, String token) {
+        return text.toLowerCase().indexOf(token.toLowerCase());
     }
 
     private void registerAfterCommit(EventProjection projection, AgentRunEvent event) {

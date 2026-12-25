@@ -6,6 +6,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.childrun.ChildRunControlBinding;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -370,6 +371,123 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         verify(eventRedisStore, never()).append(any());
         verify(eventRedisStore, never()).flush(anyString());
         verify(redisTemplate, never()).convertAndSend(anyString(), anyString());
+    }
+
+    @Test
+    void appendOnce_newRowRedisFailureWithoutCallerTransactionThrowsAfterCommit() {
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run("r1", "u1"));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment("agent:run:event_seq:r1")).thenReturn(8L);
+        doThrow(new RuntimeException("redis down")).when(eventRedisStore).append(any());
+
+        IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> service.appendOnce(
+                "r1", "u1", "TOOL_CALL_FINISHED", "r1:tc1:logical_terminal", Map.of("success", true)));
+
+        assertTrue(thrown.getMessage().contains("Redis 投影失败"));
+        verify(eventMapper).insertOnce(any());
+    }
+
+    @Test
+    void appendOnce_newRowRedisFailureWithCallerTransactionDoesNotThrow() {
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run("r1", "u1"));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment("agent:run:event_seq:r1")).thenReturn(8L);
+        doThrow(new RuntimeException("redis down")).when(eventRedisStore).append(any());
+        TransactionTemplate outer = new TransactionTemplate(transactionManager);
+
+        Boolean inserted = outer.execute(status -> service.appendOnce(
+                "r1", "u1", "TOOL_CALL_FINISHED", "r1:tc1:logical_terminal", Map.of("success", true)));
+
+        assertTrue(inserted);
+        verify(eventMapper).insertOnce(any());
+        verify(eventRedisStore).append(any());
+    }
+
+    @Test
+    void appendOnce_newRowLivePublishFailureDoesNotThrow() {
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run("r1", "u1"));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment("agent:run:event_seq:r1")).thenReturn(8L);
+        doThrow(new RuntimeException("pubsub down")).when(redisTemplate).convertAndSend(anyString(), anyString());
+
+        assertTrue(service.appendOnce(
+                "r1", "u1", "TOOL_CALL_FINISHED", "r1:tc1:logical_terminal", Map.of("success", true)));
+        verify(eventRedisStore).append(any());
+    }
+
+    @Test
+    void appendOnce_logicalDuplicateRepairMissingDeferredAndSwallowedWhenCallerHasTransaction() {
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run("r1", "u1"));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment("agent:run:event_seq:r1")).thenReturn(9L);
+        when(eventMapper.insertOnce(any())).thenReturn(0);
+        AgentRunEvent persisted = new AgentRunEvent();
+        persisted.setRunId("r1");
+        persisted.setSeq(4);
+        persisted.setEventType("TOOL_CALL_FINISHED");
+        persisted.setDedupeKey("r1:tc1:logical_terminal");
+        when(eventMapper.findByRunIdAndDedupeKey("r1", "r1:tc1:logical_terminal")).thenReturn(persisted);
+        doThrow(new RuntimeException("repair fail")).when(eventRedisStore).repairMissing(persisted);
+        TransactionTemplate outer = new TransactionTemplate(transactionManager);
+
+        Boolean inserted = outer.execute(status -> service.appendOnce(
+                "r1", "u1", "TOOL_CALL_FINISHED", "r1:tc1:logical_terminal", Map.of("success", true)));
+
+        assertFalse(inserted);
+        verify(eventRedisStore).repairMissing(persisted);
+        verify(eventRedisStore, never()).append(any());
+    }
+
+    @Test
+    void appendOnce_logicalDuplicateRepairMissingPropagatesWithoutCallerTransaction() {
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run("r1", "u1"));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment("agent:run:event_seq:r1")).thenReturn(9L);
+        when(eventMapper.insertOnce(any())).thenReturn(0);
+        AgentRunEvent persisted = new AgentRunEvent();
+        persisted.setRunId("r1");
+        persisted.setSeq(4);
+        persisted.setDedupeKey("r1:tc1:logical_terminal");
+        when(eventMapper.findByRunIdAndDedupeKey("r1", "r1:tc1:logical_terminal")).thenReturn(persisted);
+        doThrow(new IllegalStateException("repair fail")).when(eventRedisStore).repairMissing(persisted);
+
+        IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> service.appendOnce(
+                "r1", "u1", "TOOL_CALL_FINISHED", "r1:tc1:logical_terminal", Map.of("success", true)));
+        assertEquals("repair fail", thrown.getMessage());
+    }
+
+    @Test
+    void createRun_projectsReceivedEventOnceAfterCommit() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        when(runMapper.findByIdAndUserForDeployment(
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run("r-recv", "u-recv"));
+
+        service.createRun("u-recv", "hello", "{}",
+                "idem-recv", "m", "e", false, "openrouter", 2, false, "{}",
+                DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false);
+
+        ArgumentCaptor<AgentRunEvent> eventCaptor = ArgumentCaptor.forClass(AgentRunEvent.class);
+        verify(eventRedisStore, times(1)).append(eventCaptor.capture());
+        assertEquals("RUN_RECEIVED", eventCaptor.getValue().getEventType());
+        verify(eventRedisStore, never()).repairMissing(any());
+    }
+
+    @Test
+    void createChildRun_projectsReceivedEventOnceAfterCommit() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        AgentRun parent = run("parent-recv", "u-recv");
+        parent.setSchedulerVersion("DUAL_POOL_V2");
+        parent.setExt("{}");
+
+        createChild(parent, "child-recv", member(1, "branch-a", 0, 2, 3, 0, "call-a"));
+
+        ArgumentCaptor<AgentRunEvent> eventCaptor = ArgumentCaptor.forClass(AgentRunEvent.class);
+        verify(eventRedisStore, times(1)).append(eventCaptor.capture());
+        assertEquals("RUN_RECEIVED", eventCaptor.getValue().getEventType());
+        verify(eventRedisStore, never()).repairMissing(any());
     }
 
     @Test

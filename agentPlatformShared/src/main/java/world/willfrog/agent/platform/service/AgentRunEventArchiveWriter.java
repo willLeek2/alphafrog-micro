@@ -40,6 +40,7 @@ public class AgentRunEventArchiveWriter {
     private final AgentRunTraceSettings runTraceSettings;
     private final ObjectMapper objectMapper;
     private final AtomicLong conflictTotal = new AtomicLong();
+    private final AtomicLong failureTotal = new AtomicLong();
 
     public AgentRunEventArchiveWriter(AgentRunTraceEventMapper archiveEventMapper,
                                       AgentRunEventArchiveSecretListProvider secretListProvider,
@@ -71,10 +72,8 @@ public class AgentRunEventArchiveWriter {
     }
 
     private void archiveUnlocked(String userId, AgentRunEvent canonical, String unmaskedPayloadJson) {
-        List<String> secrets = secretListProvider.listSecrets();
-        AgentRunTraceCredentialMasker.MaskResult masked =
-                AgentRunTraceCredentialMasker.maskWithResult(
-                        AgentRunTraceCredentialMasker.CONTENT_TYPE_EVENT, unmaskedPayloadJson, secrets);
+        List<String> secrets = loadSecrets();
+        AgentRunTraceCredentialMasker.MaskResult masked = maskPayload(unmaskedPayloadJson, secrets);
         if (masked == null || masked.failed() || masked.content() == null) {
             throw new ArchiveStepFailure(ArchiveStepFailure.ARCHIVE_MASK_FAILED,
                     new IllegalStateException("归档凭据替换未确认完成"));
@@ -122,6 +121,29 @@ public class AgentRunEventArchiveWriter {
         log.warn("AF_TRACE_EVENT_ARCHIVE event=ARCHIVE_CONFLICT runId={} seq={} existingDigest={} newDigest={} fields={} conflictTotal={}",
                 canonical.getRunId(), canonical.getSeq(), existing.getPayloadDigest(), digest, diffs, total);
         throw new ArchiveConflictException(canonical.getRunId(), canonical.getSeq(), diffs);
+    }
+
+    /**
+     * 密钥清单读取失败一律标成 {@code ARCHIVE_MASK_FAILED}，包括供应器抛出的普通运行时异常。
+     */
+    private List<String> loadSecrets() {
+        try {
+            return secretListProvider.listSecrets();
+        } catch (ArchiveStepFailure failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new ArchiveStepFailure(ArchiveStepFailure.ARCHIVE_MASK_FAILED, failure);
+        }
+    }
+
+    private AgentRunTraceCredentialMasker.MaskResult maskPayload(String unmaskedPayloadJson,
+                                                                 List<String> secrets) {
+        try {
+            return AgentRunTraceCredentialMasker.maskWithResult(
+                    AgentRunTraceCredentialMasker.CONTENT_TYPE_EVENT, unmaskedPayloadJson, secrets);
+        } catch (RuntimeException failure) {
+            throw new ArchiveStepFailure(ArchiveStepFailure.ARCHIVE_MASK_FAILED, failure);
+        }
     }
 
     /**
@@ -197,5 +219,16 @@ public class AgentRunEventArchiveWriter {
 
     long conflictTotal() {
         return conflictTotal.get();
+    }
+
+    /**
+     * 归档写入失败或凭据替换失败的进程内累计。冲突走 {@link #conflictTotal()}，不计入这里。
+     */
+    long recordFailure() {
+        return failureTotal.incrementAndGet();
+    }
+
+    long failureTotal() {
+        return failureTotal.get();
     }
 }

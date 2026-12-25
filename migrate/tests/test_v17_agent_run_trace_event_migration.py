@@ -137,6 +137,7 @@ class V17AgentRunTraceEventMigrationTest(unittest.TestCase):
         self.assertIn(":'batchRunIds'", text)
         self.assertIn(":'windowStartedAt'", text)
         self.assertIn(":'windowEndedAt'", text)
+        self.assertIn('{"run-a","run-b"}', text)
         self.assertFalse(
             (MIGRATIONS_DIR / "upgrades" / VERSION_DIR
              / "backfill_trace_incomplete_archive_release_gap.sql").is_file()

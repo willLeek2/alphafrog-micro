@@ -28,13 +28,13 @@
 --          ORDER BY r.id
 --          LIMIT :batchSize;"
 --
--- 3. 把本批编号写成 PostgreSQL 数组字面量，例如 {run-a,run-b}。
+-- 3. 把本批编号写成带双引号的 PostgreSQL 数组字面量，例如 {"run-a","run-b"}。
 -- 4. 执行本文件：
 --
 --    psql -v ON_ERROR_STOP=1 \
 --      -v windowStartedAt='...' \
 --      -v windowEndedAt='...' \
---      -v batchRunIds='{run-a,run-b}' \
+--      -v batchRunIds='{"run-a","run-b"}' \
 --      -f backfill_trace_incomplete_archive_release_gap.sql
 --
 -- 5. 核对本批影响行数。锁超时会回滚本批，整批重试。然后把 afterRunId 设为本批最后一个

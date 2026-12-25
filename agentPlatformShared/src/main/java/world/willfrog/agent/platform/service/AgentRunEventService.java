@@ -92,9 +92,6 @@ import java.util.concurrent.TimeUnit;
      * 因此它例外地对未知值失败即关闭。多数方法还兼容 ext 顶层 / context_json 嵌套两种位置,
  * 同时兼容 camelCase / snake_case 两种命名。
  *
- * <h3>Payload 截断</h3>
- * 事件 payload 超长时通过 {@link #normalizePayloadJson} 截断为摘要对象,避免单事件膨胀打爆 DB。
- *
  * <h3>TTL 管理</h3>
  * - {@link #nextTtlExpiresAt()} 计算正常执行的 run TTL(默认 60 分钟)
  * - {@link #nextInterruptedExpiresAt()} 计算中断状态(FAILED/WAITING/CANCELED)的延长 TTL,
@@ -280,14 +277,6 @@ public class AgentRunEventService {
     void logPythonWorkspaceSetting() {
         log.info("Python 持久工作区新 Run 应用配置默认值: enabled={}", pythonWorkspaceEnabled);
     }
-
-    /** 单事件 payload JSON 最大字符数,超出会被截断为摘要对象 */
-    @Value("${agent.event.payload.max-chars:10000}")
-    private int payloadMaxChars;
-
-    /** 截断时保留的预览字符数 */
-    @Value("${agent.event.payload.preview-chars:4096}")
-    private int payloadPreviewChars;
 
     /**
      * 创建并冻结部署身份。调用方只能传入当前服务实例已经验证过的可信值。
@@ -2111,68 +2100,6 @@ public class AgentRunEventService {
      */
     private String eventSeqKey(String runId) {
         return EVENT_SEQ_KEY_PREFIX + runId;
-    }
-
-    /**
-     * 规范化事件 payload。
-     * <p>
-     * 策略：
-     * 1. 默认允许原样写入；
-     * 2. 当 payload 长度超过上限时，写入“截断摘要对象”，避免事件体无限增长；
-     * 3. 摘要对象保留 event_type、原始长度和预览内容，便于排查。
-     *
-     * <p>三级降级:</p>
-     * <ol>
-     *   <li>正常预览(payloadPreviewChars 字符):若摘要对象总长仍在限制内,直接落库。</li>
-     *   <li>缩减预览(maxChars/4 字符):适用于摘要对象元数据加预览仍超长的极端场景。</li>
-     *   <li>最简标记 {@code {"truncated":true}}:作为保护，确保任何情况下都能落库。</li>
-     * </ol>
-     *
-     * @param eventType   事件类型
-     * @param payloadJson 原始 payload JSON
-     * @return 可落库的 payload JSON
-     */
-    private String normalizePayloadJson(String eventType, String payloadJson) {
-        String normalized = payloadJson == null || payloadJson.isBlank() ? "{}" : payloadJson;
-        // 未超限直接返回原文
-        if (payloadMaxChars <= 0 || normalized.length() <= payloadMaxChars) {
-            return normalized;
-        }
-
-        // 计算合理的预览长度,夹在 [128, payloadMaxChars] 之间
-        int previewChars = payloadPreviewChars <= 0 ? 1024 : payloadPreviewChars;
-        previewChars = Math.min(previewChars, payloadMaxChars);
-        previewChars = Math.max(previewChars, 128);
-        String preview = normalized.substring(0, Math.min(previewChars, normalized.length()));
-
-        // 第一级:正常预览
-        Map<String, Object> compact = new HashMap<>();
-        compact.put("truncated", true);
-        compact.put("event_type", eventType == null ? "" : eventType);
-        compact.put("original_size", normalized.length());
-        compact.put("max_size", payloadMaxChars);
-        compact.put("payload_preview", preview);
-        String compactJson = writeJson(compact);
-        if (compactJson.length() <= payloadMaxChars) {
-            log.warn("Event payload truncated: eventType={}, originalSize={}, maxSize={}",
-                    eventType, normalized.length(), payloadMaxChars);
-            return compactJson;
-        }
-
-        // 第二级:极端情况下继续缩减，确保落库字符串可控。
-        int adjustedPreview = Math.max(64, payloadMaxChars / 4);
-        compact.put("payload_preview", normalized.substring(0, Math.min(adjustedPreview, normalized.length())));
-        compactJson = writeJson(compact);
-        if (compactJson.length() <= payloadMaxChars) {
-            log.warn("Event payload truncated with compact preview: eventType={}, originalSize={}, maxSize={}",
-                    eventType, normalized.length(), payloadMaxChars);
-            return compactJson;
-        }
-
-        // 第三级:最简标记作为保护
-        log.warn("Event payload replaced by minimal marker: eventType={}, originalSize={}, maxSize={}",
-                eventType, normalized.length(), payloadMaxChars);
-        return "{\"truncated\":true}";
     }
 
     /**
