@@ -1,6 +1,7 @@
 package world.willfrog.alphafrogmicro.portfolioservice.service.impl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
@@ -67,6 +68,7 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
     private final Clock clock;
     private final ObjectMapper objectMapper;
 
+    @Autowired
     public DisciplineCheckServiceImpl(PortfolioSiloService siloService,
                                       StrategyDefinitionMapper strategyDefinitionMapper,
                                       StrategyTargetMapper strategyTargetMapper,
