@@ -63,8 +63,7 @@ class AgentRunEventServiceIdempotencyTest {
     private AgentRunEventRedisStore eventRedisStore;
     @Mock
     private AgentPromptService mockPromptService;
-    @Mock
-    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+    private AgentRunEventServiceTestSupport.NestedCapableTransactionManager transactionManager;
     @Mock
     private RunServiceLeaseStore leaseStore;
     @Mock
@@ -76,6 +75,7 @@ class AgentRunEventServiceIdempotencyTest {
 
     @BeforeEach
     void setUp() {
+        transactionManager = new AgentRunEventServiceTestSupport.NestedCapableTransactionManager();
         objectMapper = new ObjectMapper();
         coordinationStore = org.mockito.Mockito.mock(world.willfrog.agent.platform.coordination.RunCoordinationStore.class);
         org.mockito.Mockito.lenient().when(coordinationStore.ensure(anyString())).thenReturn(true);

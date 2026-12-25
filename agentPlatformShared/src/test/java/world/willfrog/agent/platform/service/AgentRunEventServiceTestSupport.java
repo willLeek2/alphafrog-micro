@@ -3,14 +3,17 @@ package world.willfrog.agent.platform.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.time.OffsetDateTime;
-import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.mockito.Mock;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.SavepointManager;
 import world.willfrog.agent.platform.childrun.ChildRunControlBinding;
 import world.willfrog.agent.platform.childrun.ChildRunMemberIdentity;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
@@ -54,8 +57,7 @@ abstract class AgentRunEventServiceTestSupport {
     AgentRunEventRedisStore eventRedisStore;
     @Mock
     AgentPromptService mockPromptService;
-    @Mock
-    org.springframework.transaction.PlatformTransactionManager transactionManager;
+    NestedCapableTransactionManager transactionManager;
     @Mock
     RunServiceLeaseStore leaseStore;
     @Mock
@@ -67,6 +69,7 @@ abstract class AgentRunEventServiceTestSupport {
 
     @BeforeEach
     void setUp() {
+        transactionManager = new NestedCapableTransactionManager();
         objectMapper = new ObjectMapper();
         org.mockito.Mockito.lenient().when(llmLocalConfigLoader.hotConfigIsAuthoritative()).thenReturn(true);
         org.mockito.Mockito.lenient().when(llmLocalConfigLoader.current()).thenReturn(Optional.empty());
@@ -144,15 +147,10 @@ abstract class AgentRunEventServiceTestSupport {
                                  ChildRunMemberIdentity identity) {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.increment("agent:run:event_seq:" + childId)).thenReturn(1L);
-        TransactionSynchronizationManager.setActualTransactionActive(true);
-        TransactionSynchronizationManager.initSynchronization();
-        try {
-            return service.createChildRun(parent, childId, parent.getId(), "calculate", "",
-                    null, null, 6, identity);
-        } finally {
-            TransactionSynchronizationManager.clearSynchronization();
-            TransactionSynchronizationManager.setActualTransactionActive(false);
-        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        return template.execute(status -> service.createChildRun(
+                parent, childId, parent.getId(), "calculate", "",
+                null, null, 6, identity));
     }
 
     static ChildRunMemberIdentity member(int plan, String node, int attempt,
@@ -172,5 +170,78 @@ abstract class AgentRunEventServiceTestSupport {
     static RunServiceLease ownedLease(String runId, String owner) {
         OffsetDateTime now = OffsetDateTime.now();
         return new RunServiceLease(runId, owner, 1L, now, now, now.plusMinutes(2));
+    }
+
+    /**
+     * 内存事务管理器：允许 {@code NESTED} 保存点，并在提交时触发 {@code afterCommit}。
+     */
+    static final class NestedCapableTransactionManager extends AbstractPlatformTransactionManager {
+        private final ThreadLocal<TxResource> current = new ThreadLocal<>();
+
+        NestedCapableTransactionManager() {
+            setNestedTransactionAllowed(true);
+        }
+
+        @Override
+        protected Object doGetTransaction() {
+            return new TxHandle(current.get());
+        }
+
+        @Override
+        protected boolean isExistingTransaction(Object transaction) {
+            return ((TxHandle) transaction).resource != null;
+        }
+
+        @Override
+        protected void doBegin(Object transaction, TransactionDefinition definition) {
+            TxResource resource = new TxResource();
+            ((TxHandle) transaction).resource = resource;
+            current.set(resource);
+        }
+
+        @Override
+        protected void doCommit(DefaultTransactionStatus status) {
+        }
+
+        @Override
+        protected void doRollback(DefaultTransactionStatus status) {
+        }
+
+        @Override
+        protected void doCleanupAfterCompletion(Object transaction) {
+            TxHandle handle = (TxHandle) transaction;
+            if (current.get() == handle.resource) {
+                current.remove();
+            }
+        }
+
+        static final class TxHandle implements SavepointManager {
+            private TxResource resource;
+
+            TxHandle(TxResource resource) {
+                this.resource = resource;
+            }
+
+            @Override
+            public Object createSavepoint() {
+                return resource == null ? new Object() : resource.nextSavepoint();
+            }
+
+            @Override
+            public void rollbackToSavepoint(Object savepoint) {
+            }
+
+            @Override
+            public void releaseSavepoint(Object savepoint) {
+            }
+        }
+
+        static final class TxResource {
+            private int seq;
+
+            Object nextSavepoint() {
+                return ++seq;
+            }
+        }
     }
 }

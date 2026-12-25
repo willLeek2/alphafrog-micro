@@ -102,6 +102,9 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
 
     private volatile boolean syncedFromNacos;
 
+    /** 最近一次重载或解析失败尚未被后续成功加载清除。 */
+    private volatile boolean lastReloadFailed;
+
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
 
@@ -196,6 +199,15 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
      */
     public boolean hotConfigIsAuthoritative() {
         return !nacosEnabled || syncedFromNacos;
+    }
+
+    /**
+     * 最近一次重载或解析失败尚未被后续成功加载清除。
+     *
+     * <p>归档密钥清单在此为 true 时不得使用旧快照继续脱敏。</p>
+     */
+    public boolean lastReloadFailed() {
+        return lastReloadFailed;
     }
 
     private String resolvedConfigFile() {
@@ -314,6 +326,7 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         this.loadedConfigLastModified = lastModified;
         this.loadedConfigBytes = bytes;
         this.loadedPromptFileModifiedTimes = promptFileTimes;
+        this.lastReloadFailed = false;
         if (fromNacos) {
             syncedFromNacos = sanitized != null;
         }
@@ -346,6 +359,7 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
     }
 
     private void markPromptReloadFailure(String reason) {
+        lastReloadFailed = true;
         promptReloadFailureCount.incrementAndGet();
         if (meterRegistry != null) {
             Counter.builder("agent.prompt.config.reload.failures")

@@ -18,11 +18,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 运行轨迹长期明细表的到期清理任务。
+ * 运行轨迹到期清理任务。
  *
- * <p>职责边界：只删除 {@code alphafrog_agent_run_trace_detail} 中 {@code expires_at < CURRENT_TIMESTAMP}
- * 的行，不修改运行表与事件表，不按当前保留天数重算旧记录。每条记录写入时已经按当时保留天数算好
- * {@code expires_at}，所以热改保留天数只影响之后新写入的记录。</p>
+ * <p>职责边界：删除 {@code alphafrog_agent_run_trace_detail} 与
+ * {@code alphafrog_agent_run_trace_event} 中 {@code expires_at < CURRENT_TIMESTAMP}
+ * 的行，不修改运行表，不清除轨迹不完整标记，不按当前保留天数重算旧记录。每条记录写入时已经按当时保留天数算好
+ * {@code expires_at}，所以热改保留天数只影响之后新写入的记录。两张表共用一次锁会话，各自独立批次预算；
+ * 一张表的批次失败后跳过该表剩余批次，另一张表继续。</p>
  *
  * <p>调度与执行分离：{@link #scheduledTrigger()} 只检查热开关
  * {@code agent.runTrace.cleanup.enabled} 并把一轮清理提交到专用单线程执行器后立即返回，
@@ -33,8 +35,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 再按 {@code (expires_at, id)} 索引删除，每批最多 {@code batchSize} 行），批间停顿
  * {@code pauseMillis}，直到某批少于 {@code batchSize} 行或达到 {@code maxBatchesPerRun} 批。
  * 达到批次上限时用同一连接统计剩余到期行数写进 {@code remainingDueRows}；统计失败单独记录日志，
- * 汇总字段写 {@code unknown}，已删除批次仍然有效，本轮不记为失败。删除失败则记录
- * {@code CLEANUP_FAILED} 并结束本轮，剩余记录等下一次调度继续，不另设重试队列。</p>
+ * 汇总字段写 {@code unknown}，已删除批次仍然有效，本轮不记为失败。一张表的删除失败记录
+ * {@code CLEANUP_FAILED}，跳过该表剩余批次，另一张表继续；剩余记录等下一次调度继续，不另设重试队列。
+ * 每轮先清理归档表，再清理长期明细表。</p>
  *
  * <p>每轮执行结束（拿到清理会话后）固定输出一条 {@code AF_TRAJECTORY_CLEANUP event=CLEANUP_SUMMARY}
  * 结构化日志；结构化日志统一走固定 logger 名 {@code AgentRunTraceMetrics}，日志里不出现内容原文
@@ -261,15 +264,11 @@ public class AgentRunTraceRetentionCleanupJob {
             return;
         }
 
-        RuntimeException cleanupFailure = null;
+        TableRun archive = new TableRun("archive");
+        TableRun detail = new TableRun("detail");
         try {
-            deleteDueRows(session, config, stats);
-            if (stats.reachedMaxBatches) {
-                recordRemainingDueRows(session, config, stats);
-            }
-        } catch (RuntimeException failure) {
-            cleanupFailure = failure;
-            stats.remainingDueRows = REMAINING_UNKNOWN;
+            cleanupOneTable(session, config, archive);
+            cleanupOneTable(session, config, detail);
         } finally {
             try {
                 session.close();
@@ -278,54 +277,108 @@ public class AgentRunTraceRetentionCleanupJob {
                         closeFailure.getClass().getSimpleName(), closeFailure);
             }
         }
+        stats.deleted = detail.deleted + archive.deleted;
+        stats.batches = detail.batches + archive.batches;
+        stats.remainingDueRows = combineRemaining(detail, archive);
         WriteMetrics write = currentWriteMetrics();
+        RuntimeException cleanupFailure = firstFailure(detail, archive);
         if (cleanupFailure != null) {
             logCleanupFailed("delete_batch", stats, startedAtNanos, cleanupFailure, write);
         }
         logSummary(stats, startedAtNanos, write);
     }
 
-    /** 循环分批删除，直到某批少于批次大小（正常删完）或达到单次批次上限。 */
+    /**
+     * 单张表独立批次循环。计数或任一批次失败时回滚该批次、跳过本表剩余批次，不重试到耗尽预算。
+     */
+    private void cleanupOneTable(AgentRunTraceCleanupDatabase.Session session,
+                                 CleanupConfig config,
+                                 TableRun table) {
+        try {
+            deleteDueRows(session, config, table);
+            if (table.reachedMaxBatches) {
+                recordRemainingDueRows(session, config, table);
+            }
+        } catch (RuntimeException failure) {
+            table.failure = failure;
+            table.remainingDueRows = REMAINING_UNKNOWN;
+            log.warn("运行轨迹到期清理跳过该表本轮剩余批次: table={} deleted={} batches={} error={}",
+                    table.name, table.deleted, table.batches, failure.getClass().getSimpleName(), failure);
+        }
+    }
+
+    /** 循环分批删除，直到某批少于批次大小（正常删完）或达到该表单次批次上限。 */
     private void deleteDueRows(AgentRunTraceCleanupDatabase.Session session,
                                CleanupConfig config,
-                               RunStats stats) {
+                               TableRun table) {
         while (true) {
-            long affected = session.deleteDueBatch(
-                    config.batchSize(), config.lockTimeoutMs(), config.statementTimeoutMs());
-            stats.batches++;
-            stats.deleted += affected;
+            long affected = table.name.equals("archive")
+                    ? session.deleteArchiveEventDueBatch(
+                            config.batchSize(), config.lockTimeoutMs(), config.statementTimeoutMs())
+                    : session.deleteDueBatch(
+                            config.batchSize(), config.lockTimeoutMs(), config.statementTimeoutMs());
+            table.batches++;
+            table.deleted += affected;
             pauseAfterBatch(config.pauseMillis());
             if (affected < config.batchSize()) {
-                // 已不足一整批，说明按到期条件没有下一批了；正常收敛时 remainingDueRows 固定写 0。
-                stats.remainingDueRows = REMAINING_ZERO;
+                table.remainingDueRows = REMAINING_ZERO;
                 return;
             }
-            if (stats.batches >= config.maxBatchesPerRun()) {
-                // 达到单次上限：剩余到期行数交给 recordRemainingDueRows 统计。
-                stats.reachedMaxBatches = true;
+            if (table.batches >= config.maxBatchesPerRun()) {
+                table.reachedMaxBatches = true;
                 return;
             }
         }
     }
 
     /**
-     * 达到批次上限后统计剩余到期行数。
+     * 达到批次上限后统计该表剩余到期行数。
      *
-     * <p>该统计只是给运维观察「清理是否追得上」，失败（例如统计查询本身超过语句超时）时
-     * 单独记一条告警，汇总字段写 {@code unknown}，已删批次有效，本轮不记为失败。</p>
+     * <p>该统计只是给运维观察「清理是否追得上」，失败时单独记一条告警，该表 remaining 写
+     * {@code unknown}，已删批次有效，本轮不把该表记为删除失败。</p>
      */
     private void recordRemainingDueRows(AgentRunTraceCleanupDatabase.Session session,
                                         CleanupConfig config,
-                                        RunStats stats) {
+                                        TableRun table) {
         try {
-            long remaining = session.countDue(config.lockTimeoutMs(), config.statementTimeoutMs());
-            stats.remainingDueRows = Long.toString(remaining);
+            long remaining = table.name.equals("archive")
+                    ? session.countArchiveEventDue(config.lockTimeoutMs(), config.statementTimeoutMs())
+                    : session.countDue(config.lockTimeoutMs(), config.statementTimeoutMs());
+            table.remainingDueRows = Long.toString(remaining);
         } catch (RuntimeException countFailure) {
-            stats.remainingDueRows = REMAINING_UNKNOWN;
+            table.remainingDueRows = REMAINING_UNKNOWN;
             log.warn("运行轨迹到期清理达到批次上限后统计剩余到期行数失败，汇总日志 remainingDueRows 记为 unknown，"
-                            + "本轮已删除批次有效、不记为失败: deleted={} batches={} error={}",
-                    stats.deleted, stats.batches, countFailure.getClass().getSimpleName(), countFailure);
+                            + "本轮已删除批次有效、不记为失败: table={} deleted={} batches={} error={}",
+                    table.name, table.deleted, table.batches, countFailure.getClass().getSimpleName(),
+                    countFailure);
         }
+    }
+
+    private static String combineRemaining(TableRun detail, TableRun archive) {
+        if (detail.failure != null || archive.failure != null) {
+            return REMAINING_UNKNOWN;
+        }
+        if (REMAINING_UNKNOWN.equals(detail.remainingDueRows)
+                || REMAINING_UNKNOWN.equals(archive.remainingDueRows)) {
+            return REMAINING_UNKNOWN;
+        }
+        long detailRemaining = parseRemaining(detail.remainingDueRows);
+        long archiveRemaining = parseRemaining(archive.remainingDueRows);
+        return Long.toString(detailRemaining + archiveRemaining);
+    }
+
+    private static long parseRemaining(String remaining) {
+        if (remaining == null || remaining.isBlank() || REMAINING_UNKNOWN.equals(remaining)) {
+            return 0L;
+        }
+        return Long.parseLong(remaining);
+    }
+
+    private static RuntimeException firstFailure(TableRun detail, TableRun archive) {
+        if (detail.failure != null) {
+            return detail.failure;
+        }
+        return archive.failure;
     }
 
     private void pauseAfterBatch(long pauseMillis) {
@@ -449,12 +502,25 @@ public class AgentRunTraceRetentionCleanupJob {
         }
     }
 
-    /** 一轮清理的计数与剩余行数字段。 */
+    /** 一轮清理的合计计数与剩余行数字段。 */
     private static final class RunStats {
+        private long deleted;
+        private int batches;
+        private String remainingDueRows = REMAINING_UNKNOWN;
+    }
+
+    /** 单张表本轮的独立批次预算与结果。 */
+    private static final class TableRun {
+        private final String name;
         private long deleted;
         private int batches;
         private boolean reachedMaxBatches;
         private String remainingDueRows = REMAINING_UNKNOWN;
+        private RuntimeException failure;
+
+        private TableRun(String name) {
+            this.name = name;
+        }
     }
 
     /** 启动绑定的清理参数快照；非正数已回退默认值，避免批大小为零导致无限循环。 */

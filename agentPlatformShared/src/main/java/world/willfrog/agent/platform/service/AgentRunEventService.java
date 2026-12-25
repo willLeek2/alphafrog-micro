@@ -10,6 +10,7 @@ import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.postgresql.util.PSQLException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -162,6 +163,9 @@ public class AgentRunEventService {
     /** 子运行控制编号的解析入口；生产默认实现永远返回空。 */
     private final ChildRunControlBinding childRunControlBinding;
 
+    /** 现有事件与归档写入的独立事务 Bean。 */
+    private final AgentRunEventPersistService persistService;
+
     /**
      * 归档版本表查询。创建 Run 时核验恢复来源并冻结真实对象路径；
      * 未请求恢复时不会访问。
@@ -190,11 +194,30 @@ public class AgentRunEventService {
     }
 
     /**
+     * 测试与省略持久化 Bean 的构造：内部用同一组依赖组装 {@link AgentRunEventPersistService}。
+     */
+    public AgentRunEventService(AgentRunMapper runMapper,
+                                AgentRunEventMapper eventMapper,
+                                AgentRunEventRedisStore eventRedisStore,
+                                ObjectMapper objectMapper,
+                                StringRedisTemplate redisTemplate,
+                                AgentLlmLocalConfigLoader llmLocalConfigLoader,
+                                AgentMessageService messageService,
+                                AgentPromptService agentPromptService,
+                                PlatformTransactionManager transactionManager,
+                                RunCoordinationStore coordinationStore,
+                                RunServiceLeaseStore leaseStore,
+                                ProcessInstanceIdentity instanceIdentity,
+                                ChildRunControlBinding childRunControlBinding) {
+        this(runMapper, eventMapper, eventRedisStore, objectMapper, redisTemplate,
+                llmLocalConfigLoader, messageService, agentPromptService, transactionManager,
+                coordinationStore, leaseStore, instanceIdentity, childRunControlBinding, null);
+    }
+
+    /**
      * 生产注入用的构造函数。
      *
-     * <p>本类有两个公开构造函数（另一个是省略子运行控制绑定的旧参数重载），Spring 在
-     * 「多个构造函数又没标 @Autowired」时不会自己挑一个，启动会直接报「找不到默认构造函数」。
-     * 标在参数最全的这个上，让容器走 13 参数版本。</p>
+     * <p>标在参数最全的这个上，让容器走带持久化 Bean 的版本。</p>
      */
     @Autowired
     public AgentRunEventService(AgentRunMapper runMapper,
@@ -209,7 +232,8 @@ public class AgentRunEventService {
                                 RunCoordinationStore coordinationStore,
                                 RunServiceLeaseStore leaseStore,
                                 ProcessInstanceIdentity instanceIdentity,
-                                ChildRunControlBinding childRunControlBinding) {
+                                ChildRunControlBinding childRunControlBinding,
+                                AgentRunEventPersistService persistService) {
         this.runMapper = runMapper;
         this.eventMapper = eventMapper;
         this.eventRedisStore = eventRedisStore;
@@ -223,6 +247,9 @@ public class AgentRunEventService {
         this.leaseStore = leaseStore;
         this.instanceIdentity = instanceIdentity;
         this.childRunControlBinding = childRunControlBinding;
+        this.persistService = persistService != null
+                ? persistService
+                : new AgentRunEventPersistService(runMapper, eventMapper, transactionManager, objectMapper);
     }
 
     /** Run 正常生命周期 TTL(分钟),默认 60 分钟,过期后视为 EXPIRED */
@@ -515,9 +542,8 @@ public class AgentRunEventService {
         run.setRequestDigest(requestDigest);
         // Run 主记录与 RUN_RECEIVED 事件在同一条事务里落库：进程恰好在两者之间退出时，库里不会留下
         // 「有 Run、没有接收事实」的半成品——那种记录会被幂等重试直接读回，缺失的事实再也没人补。
-        AgentRunEvent received;
         try {
-            received = rootCreationTransactionTemplate().execute(status -> {
+            rootCreationTransactionTemplate().execute(status -> {
                 runMapper.insert(run);
                 String persistedId = run.getId();
                 // 排进共享候选与创建同一条事务：资格行缺了，这条 Run 在候选里就没有位置，
@@ -531,8 +557,8 @@ public class AgentRunEventService {
                     throw new IllegalStateException(
                             "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + persistedId);
                 }
-                // 接收事实与 Run 主记录同一条事务：只落库，投射留到提交之后。
-                return persistEvent(persistedId, "RUN_RECEIVED", ext);
+                // 接收事实与 Run 主记录同一条事务：归档与投影由持久化 Bean 在本事务内注册。
+                return persistNewEvent(userId, persistedId, "RUN_RECEIVED", ext);
             });
         } catch (DuplicateKeyException duplicate) {
             // 同一瞬间两个请求带着同一个键一起进来：唯一索引只放行一条，另一条在这里读回同一个 Run。
@@ -550,10 +576,6 @@ public class AgentRunEventService {
             throw duplicate;
         }
         runId = run.getId();
-
-        // 事务已经提交，Run 与接收事实都在库里了，这时才把接收事实投射到 Redis 与实时频道。
-        // 投射失败不回退创建：数据库那一行是权威，事件流可以由它重建。
-        projectAppended(received);
 
         // 写入首条用户消息（initial）。它不在上面那条事务里，写失败只记日志：这是明确保留的
         // 用户可见缺口——Run 已经可执行，而首条用户消息可能缺失。
@@ -768,14 +790,8 @@ public class AgentRunEventService {
             throw new IllegalStateException(
                     "创建子 Run 时没有拿到服务所有权，整次创建回滚：runId=" + childRunId);
         }
-        AgentRunEvent received = persistEvent(childRunId, "RUN_RECEIVED", ext);
+        persistNewEvent(parent.getUserId(), childRunId, "RUN_RECEIVED", ext);
         messageService.createInitialMessage(childRunId, childGoal);
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                projectAppended(received);
-            }
-        });
         return child;
     }
 
@@ -962,45 +978,36 @@ public class AgentRunEventService {
         if (run == null) {
             return;
         }
-        projectAppended(persistEvent(runId, eventType, payload));
+        boolean callerHasTx = TransactionSynchronizationManager.isActualTransactionActive();
+        persistAppendWithSeqRetry(userId, runId, eventType, payload, callerHasTx, true);
     }
 
     /**
-     * 只把事件写进数据库，不碰 Redis 与实时频道；返回落库后的那一行。
-     *
-     * <p>给创建 Run 那条路用：它要在同一条事务里写 Run 与接收事实，投射必须等事务提交之后再做，
-     * 否则事务回滚会把已经发出去的事件留在外面。</p>
-     *
-     * <p>事件序号仍然是 Redis 的自增计数：它只是一次号码预留，不发布任何内容，事务回滚最多浪费
-     * 一个号，不会在读者那边留下孤儿事件。</p>
+     * 创建根运行和子运行时使用：序号在持久化 Bean 外预留，投影由持久化 Bean 在提交后注册。
      */
-    private AgentRunEvent persistEvent(String runId, String eventType, Object payload) {
-        return persistEvent(runId, eventType, payload, true);
+    private AgentRunEvent persistNewEvent(String userId, String runId, String eventType, Object payload) {
+        int seq = nextSeq(runId);
+        return persistService.persistAppend(userId, runId, eventType, toPayloadJson(payload), seq,
+                this::projectAppended);
     }
 
     /**
-     * 事件序号用 Redis 原子递增。序号键过期后，自增会从 1 重新开始，和库里已有序号撞车。
-     * 键刚好被建成 1 时，若库里已经有事件，改按库里的最大序号续上再自增。
-     * 插入仍然撞上 (run_id, seq) 时，在创建事务外面按库里的最大序号重铺一次并再写一行。
-     * 创建事务里插入失败会把整段事务作废，那里不重试。
+     * 事件序号用 Redis 原子递增。插入仍然撞上现有事件表 {@code (run_id, seq)} 时，
+     * 仅当调用方原本没有事务、且约束名精确为 {@code alphafrog_agent_run_event_run_id_seq_key}
+     * 时，按库里的最大序号重铺一次并再写一行。归档表唯一约束不进入序号重试。
      */
-    private AgentRunEvent persistEvent(String runId, String eventType, Object payload, boolean allowSeqRetry) {
+    private AgentRunEvent persistAppendWithSeqRetry(String userId, String runId, String eventType,
+                                                    Object payload, boolean callerHasTx, boolean allowSeqRetry) {
         int nextSeq = nextSeq(runId);
-        AgentRunEvent event = new AgentRunEvent();
-        event.setRunId(runId);
-        event.setSeq(nextSeq);
-        event.setEventType(eventType);
-        String payloadJson = payload instanceof String ? (String) payload : writeJson(payload);
-        event.setPayloadJson(normalizePayloadJson(eventType, payloadJson));
-        event.setCreatedAt(OffsetDateTime.now());
         try {
-            eventMapper.insert(event);
+            return persistService.persistAppend(userId, runId, eventType, toPayloadJson(payload), nextSeq,
+                    this::projectAppended);
         } catch (RuntimeException failure) {
             if (allowSeqRetry
-                    && isRunSeqConflict(failure)
-                    && !TransactionSynchronizationManager.isActualTransactionActive()) {
+                    && !callerHasTx
+                    && isRunSeqConflict(failure)) {
                 reseedEventSeqFromDatabase(runId);
-                return persistEvent(runId, eventType, payload, false);
+                return persistAppendWithSeqRetry(userId, runId, eventType, payload, callerHasTx, false);
             }
             String msg = String.format(
                     "Append event failed (fail-fast): runId=%s, eventType=%s, seq=%d",
@@ -1009,25 +1016,10 @@ public class AgentRunEventService {
             log.error(msg, failure);
             throw new IllegalStateException(msg, failure);
         }
-        return canonicalEvent(runId, nextSeq, eventType);
     }
 
-    /**
-     * 拿数据库里刚写进去的那一行当投射来源。
-     *
-     * <p>插入不写 {@code created_at}（用库自己的当前时间），负载又存成 jsonb：读回来的时间与文本
-     * 与 Java 对象里的那两样都不保证一样。事件流的成员里带着它们，于是「按 Java 对象投一次、
-     * 按库里的行再投一次」会写出两个不同的成员，同一个事件在流里出现两条。补投是按库里的行做的，
-     * 所以首次投射也要用库里的行——两条路取的必须是同一份值。</p>
-     */
-    private AgentRunEvent canonicalEvent(String runId, int seq, String eventType) {
-        AgentRunEvent persisted = eventMapper.findByRunIdAndSeq(runId, seq);
-        if (persisted == null) {
-            // 刚写进去却读不回来：往外投一个与库里不一致的成员，比在这里停下更糟。
-            throw new IllegalStateException("事件刚落库却读不回来: runId=" + runId
-                    + ", eventType=" + eventType + ", seq=" + seq);
-        }
-        return persisted;
+    private String toPayloadJson(Object payload) {
+        return payload instanceof String ? (String) payload : writeJson(payload);
     }
 
     /**
@@ -1071,38 +1063,68 @@ public class AgentRunEventService {
         if (run == null) {
             return false;
         }
-        AgentRunEvent event = new AgentRunEvent();
-        event.setRunId(runId);
-        event.setSeq(nextSeq(runId));
-        event.setEventType(eventType);
-        event.setDedupeKey(dedupeKey.trim());
-        String payloadJson = payload instanceof String ? (String) payload : writeJson(payload);
-        event.setPayloadJson(normalizePayloadJson(eventType, payloadJson));
-        event.setCreatedAt(OffsetDateTime.now());
-
-        int inserted = eventMapper.insertOnce(event);
-        if (inserted == 0) {
-            AgentRunEvent existing = eventMapper.findByRunIdAndDedupeKey(runId, event.getDedupeKey());
+        boolean callerHasTx = TransactionSynchronizationManager.isActualTransactionActive();
+        String trimmedKey = dedupeKey.trim();
+        int seq = nextSeq(runId);
+        AgentRunEventPersistService.PersistOnceOutcome outcome = persistService.persistAppendOnce(
+                userId, runId, eventType, toPayloadJson(payload), seq, trimmedKey,
+                this::projectAppendOnceNewRow);
+        if (!outcome.inserted()) {
+            AgentRunEvent existing = outcome.event();
             if (existing == null) {
                 throw new IllegalStateException("Dedupe conflict without persisted event: runId=" + runId
-                        + ", dedupeKey=" + event.getDedupeKey());
+                        + ", dedupeKey=" + trimmedKey);
             }
-            // 这里也是「按已落库的事实补缺」，不是普通投射：普通写入会顺手把整条 Run 的事件
-            // 重新设成完整保留期，重复写同一个逻辑事件就能一次次把它续满。
-            eventRedisStore.repairMissing(existing);
+            if (callerHasTx) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        try {
+                            eventRedisStore.repairMissing(existing);
+                        } catch (Exception e) {
+                            log.warn("逻辑重复事件补投 Redis 失败: runId={}, seq={}, error={}",
+                                    existing.getRunId(), existing.getSeq(), e.getMessage());
+                        }
+                    }
+                });
+            } else {
+                eventRedisStore.repairMissing(existing);
+            }
             return false;
         }
-
-        // 同样按库里的那一行投射：这条路的另一半（去重冲突读回）本来就是按行投的，
-        // 两边取同一份值，同一个逻辑事件才不会在流里变成两个成员。
-        AgentRunEvent persisted = canonicalEvent(runId, event.getSeq(), eventType);
-        eventRedisStore.append(persisted);
-        if (isTerminalEventType(eventType) || "TOOL_CALL_FINISHED".equals(eventType)) {
-            eventRedisStore.flush(runId);
+        if (!callerHasTx && outcome.redisAppendOrFlushFailure() != null) {
+            throw new IllegalStateException(
+                    "appendOnce 已提交但 Redis 投影失败: runId=" + runId + ", seq=" + seq,
+                    outcome.redisAppendOrFlushFailure());
         }
-        publishLiveEvent(runId, persisted.getSeq(), eventType, persisted.getPayloadJson(),
-                persisted.getCreatedAt());
         return true;
+    }
+
+    /**
+     * {@code appendOnce} 新行提交后的 Redis 追加、条件冲刷与实时发布。
+     * {@code append} 或 {@code flush} 失败记入返回值，不逃出 {@code afterCommit}。
+     */
+    private Exception projectAppendOnceNewRow(AgentRunEvent event) {
+        Exception redisFailure = null;
+        try {
+            eventRedisStore.append(event);
+        } catch (Exception e) {
+            redisFailure = e;
+            log.warn("事件已落库但 Redis append 失败: runId={}, eventType={}, seq={}, error={}",
+                    event.getRunId(), event.getEventType(), event.getSeq(), e.getMessage());
+        }
+        try {
+            if (isTerminalEventType(event.getEventType()) || "TOOL_CALL_FINISHED".equals(event.getEventType())) {
+                eventRedisStore.flush(event.getRunId());
+            }
+        } catch (Exception e) {
+            redisFailure = e;
+            log.warn("事件已落库但 Redis flush 失败: runId={}, eventType={}, seq={}, error={}",
+                    event.getRunId(), event.getEventType(), event.getSeq(), e.getMessage());
+        }
+        publishLiveEvent(event.getRunId(), event.getSeq(), event.getEventType(),
+                event.getPayloadJson(), event.getCreatedAt());
+        return redisFailure;
     }
 
     /**
@@ -2060,15 +2082,21 @@ public class AgentRunEventService {
         return max == null ? 0 : max;
     }
 
-    private static boolean isRunSeqConflict(RuntimeException failure) {
+    /**
+     * 只有现有事件表 {@code (run_id, seq)} 唯一约束冲突才允许序号重试。
+     * 沿原因链确认 SQLState 为 {@code 23505}，且约束名为
+     * {@code alphafrog_agent_run_event_run_id_seq_key}。归档表同形状唯一约束不进入重试。
+     */
+    static boolean isRunSeqConflict(RuntimeException failure) {
         Throwable current = failure;
         while (current != null) {
-            if (current instanceof DuplicateKeyException) {
-                return true;
-            }
-            String message = current.getMessage();
-            if (message != null && message.contains("(run_id, seq)")) {
-                return true;
+            if (current instanceof PSQLException psql) {
+                if ("23505".equals(psql.getSQLState())
+                        && psql.getServerErrorMessage() != null
+                        && "alphafrog_agent_run_event_run_id_seq_key"
+                        .equals(psql.getServerErrorMessage().getConstraint())) {
+                    return true;
+                }
             }
             current = current.getCause();
         }

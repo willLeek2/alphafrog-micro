@@ -105,6 +105,14 @@ public interface AgentRunMapper {
 
     int sumCompletedCreditsByUser(@Param("userId") String userId);
 
+    /**
+     * 归档专用步骤失败时写入轨迹不完整标记。使用 {@code COALESCE} 保留首次失败时间与原因码，
+     * 不修改 {@code ext} 或 {@code updated_at}。
+     *
+     * @return 影响行数，必须等于 1
+     */
+    int markTraceIncomplete(@Param("id") String id, @Param("reasonCode") String reasonCode);
+
     /** 业务状态写入：条件只用 id + user + 精确原状态。 */
     int updateStatus(@Param("id") String id,
                      @Param("userId") String userId,

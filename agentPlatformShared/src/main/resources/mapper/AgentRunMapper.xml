@@ -541,6 +541,14 @@
           AND e.event_type = 'WORKFLOW_COMPLETED'
     </select>
 
+    <!-- 归档专用失败标记：COALESCE 保留首次值，不改 ext / updated_at。 -->
+    <update id="markTraceIncomplete">
+        UPDATE alphafrog_agent_run
+        SET trace_incomplete_at = COALESCE(trace_incomplete_at, clock_timestamp()),
+            trace_incomplete_reason = COALESCE(trace_incomplete_reason, #{reasonCode})
+        WHERE id = #{id}
+    </update>
+
     <!-- 业务写入：条件只用业务字段（id、user、精确原状态）。 -->
     <update id="updateStatus">
         UPDATE alphafrog_agent_run

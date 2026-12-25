@@ -99,7 +99,9 @@ class AdminUserAccessServiceTest {
 
         AdminConsoleAccess read = service.requireConsoleRead(authentication, RoleCapabilityDefaults.SECTION_FETCH_TASK);
         assertFalse(read.allowAdminWrite());
-        assertEquals(List.of(RoleCapabilityDefaults.SECTION_FETCH_TASK), read.adminConsoleSections());
+        assertEquals(RoleCapabilityDefaults.READONLY_ADMIN_CONSOLE_SECTIONS, read.adminConsoleSections());
+        AdminConsoleAccess trace = service.requireConsoleRead(authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
+        assertEquals(RoleCapabilityDefaults.READONLY_ADMIN_CONSOLE_SECTIONS, trace.adminConsoleSections());
 
         AdminAccessDeniedException denied = assertThrows(
                 AdminAccessDeniedException.class,
