@@ -284,6 +284,28 @@ class DisciplineCheckServiceImplTest {
     }
 
     @Test
+    void cashTargetDoesNotFetchQuoteOrWritePriceSkip() {
+        stubSilo();
+        stubTradingDays();
+        stubQuote("600000.SH", "stock", "10", "11", "9", "10");
+        String json = "{\"triggerMode\":\"FIXED_CALENDAR\",\"calendar\":\"MONTHLY\",\"minTradeAmount\":99999999}";
+        when(strategyDefinitionMapper.listEnabledBySiloId(SILO_ID)).thenReturn(List.of(structured(21L, 1, json)));
+        when(strategyTargetMapper.listByStrategy(21L, USER_ID)).thenReturn(List.of(
+                target("600000.SH", "stock", "80", "DEFAULT"),
+                target("CASH", "etf", "20", "DEFAULT")));
+        when(strategyRuleVersionMapper.findById(100L)).thenReturn(version(100L, json));
+
+        DisciplineCheckResult result = service.checkOnce(PORTFOLIO_ID, USER_ID);
+
+        assertEquals(DisciplineCheckReasons.MIN_TRADE_FILTERED, result.events().get(0).getReasonCode());
+        assertFalse(result.events().get(0).getFired());
+        String summary = result.events().get(0).getOrderSummaryJson();
+        assertTrue(summary == null || !summary.contains("CASH"));
+        verify(quotePort, never()).dayQuote(eq("CASH"), any(), any());
+        verify(ledgerService, never()).executeOrders(any());
+    }
+
+    @Test
     void unavailableIndicatorDoesNotOrderAndDoesNotCallLedger() {
         stubSilo();
         stubTradingDays();

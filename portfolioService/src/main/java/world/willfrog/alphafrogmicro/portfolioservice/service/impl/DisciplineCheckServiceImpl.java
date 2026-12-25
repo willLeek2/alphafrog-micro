@@ -236,6 +236,9 @@ public class DisciplineCheckServiceImpl implements DisciplineCheckService {
         List<DisciplineOrderPlanner.Skip> priceSkips = new ArrayList<>();
         String priceStatus = null;
         for (String symbol : symbolsOf(targets, holdings)) {
+            if (DisciplineCash.isCashSymbol(symbol)) {
+                continue;
+            }
             String type = typeOf(symbol, targets, holdings);
             ValuationResponse.ValuationPosition holding = holdingOf(snapshot, symbol);
             ResolvedPrice resolved = resolvePrice(symbol, type, parsed.executionPrice(), checkDate, holding);
