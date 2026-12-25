@@ -119,16 +119,30 @@ class V17AgentRunTraceEventMigrationTest(unittest.TestCase):
         self.assertIn("NOREPLICATION", role_text)
         self.assertIn("NOBYPASSRLS", role_text)
         self.assertIn("ALTER ROLE af_agent_trace_console_ro", role_text)
-        self.assertIn("GRANT SELECT ON alphafrog_agent_run TO af_agent_trace_console_ro", role_text)
-        self.assertIn(
-            "GRANT SELECT ON alphafrog_agent_run_trace_event TO af_agent_trace_console_ro",
+        grant_tables = re.findall(
+            r"GRANT SELECT ON\s+([A-Za-z0-9_]+)",
             role_text,
+            flags=re.IGNORECASE,
         )
-        self.assertIn(
-            "GRANT SELECT ON alphafrog_agent_run_trace_detail TO af_agent_trace_console_ro",
-            role_text,
+        self.assertEqual(
+            {
+                "alphafrog_agent_run",
+                "alphafrog_agent_run_trace_event",
+                "alphafrog_agent_run_trace_detail",
+            },
+            set(grant_tables),
         )
-        self.assertNotIn("alphafrog_agent_trace_detail", role_text)
+        created_tables = set()
+        for script in MIGRATIONS_DIR.rglob("*.sql"):
+            created_tables.update(
+                re.findall(
+                    r"CREATE TABLE(?: IF NOT EXISTS)?\s+([A-Za-z0-9_]+)",
+                    script.read_text(encoding="utf-8"),
+                    flags=re.IGNORECASE,
+                )
+            )
+        for table in grant_tables:
+            self.assertIn(table, created_tables, table)
         self.assertNotRegex(role_text, r"(?i)PASSWORD\s+'")
         upgrade = self._upgrade_text()
         rollback = self._rollback_path().read_text(encoding="utf-8")
