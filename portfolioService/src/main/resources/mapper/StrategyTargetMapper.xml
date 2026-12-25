@@ -11,11 +11,17 @@
         <result property="symbol" column="symbol"/>
         <result property="symbolType" column="symbol_type"/>
         <result property="targetWeight" column="target_weight"/>
+        <result property="targetGroup" column="target_group"/>
         <result property="effectiveDate" column="effective_date"/>
         <result property="createdAt" column="created_at"/>
         <result property="updatedAt" column="updated_at"/>
         <result property="extJson" column="ext_json"/>
     </resultMap>
+
+    <sql id="strategyTargetColumns">
+        id, strategy_id, user_id, symbol, symbol_type, target_weight, target_group,
+        effective_date, created_at, updated_at, ext::text AS ext_json
+    </sql>
 
     <delete id="deleteByStrategyId">
         DELETE FROM alphafrog_strategy_target
@@ -25,28 +31,29 @@
 
     <insert id="insertBatch" parameterType="java.util.List">
         INSERT INTO alphafrog_strategy_target
-        (strategy_id, user_id, symbol, symbol_type, target_weight, effective_date, ext)
+        (strategy_id, user_id, symbol, symbol_type, target_weight, target_group, effective_date, ext)
         VALUES
         <foreach collection="list" item="item" separator=",">
             (#{item.strategyId}, #{item.userId}, #{item.symbol}, #{item.symbolType},
-             #{item.targetWeight}, #{item.effectiveDate}, CAST(#{item.extJson} AS jsonb))
+             #{item.targetWeight}, COALESCE(#{item.targetGroup}, 'DEFAULT'), #{item.effectiveDate},
+             CAST(#{item.extJson} AS jsonb))
         </foreach>
     </insert>
 
     <select id="listByStrategy" resultMap="StrategyTargetResultMap">
-        SELECT id,
-               strategy_id,
-               user_id,
-               symbol,
-               symbol_type,
-               target_weight,
-               effective_date,
-               created_at,
-               updated_at,
-               ext::text AS ext_json
+        SELECT <include refid="strategyTargetColumns"/>
         FROM alphafrog_strategy_target
         WHERE strategy_id = #{strategyId}
           AND user_id = #{userId}
         ORDER BY updated_at DESC, id DESC
+    </select>
+
+    <select id="listByStrategyAndGroup" resultMap="StrategyTargetResultMap">
+        SELECT <include refid="strategyTargetColumns"/>
+        FROM alphafrog_strategy_target
+        WHERE strategy_id = #{strategyId}
+          AND user_id = #{userId}
+          AND target_group = #{targetGroup}
+        ORDER BY symbol ASC, id ASC
     </select>
 </mapper>

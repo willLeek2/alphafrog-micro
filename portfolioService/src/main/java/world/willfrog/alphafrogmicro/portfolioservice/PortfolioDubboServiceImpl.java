@@ -13,6 +13,18 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioMetricsService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCheckResult;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCheckService;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleApiMapper;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService.RuleView;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService.SaveRequest;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService.TargetInput;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService.VersionView;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleTargetResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineRuleVersionResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineTriggerEventResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
@@ -20,8 +32,11 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
@@ -39,6 +54,8 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     private final PortfolioSiloService siloService;
     private final CashFlowService cashFlowService;
     private final TradeBatchImportService tradeBatchImportService;
+    private final DisciplineRuleService disciplineRuleService;
+    private final DisciplineCheckService disciplineCheckService;
 
     public PortfolioDubboServiceImpl(PortfolioService portfolioService,
                                      HoldingService holdingService,
@@ -48,7 +65,9 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                                      MarketQuotePort marketQuotePort,
                                      PortfolioSiloService siloService,
                                      CashFlowService cashFlowService,
-                                     TradeBatchImportService tradeBatchImportService) {
+                                     TradeBatchImportService tradeBatchImportService,
+                                     DisciplineRuleService disciplineRuleService,
+                                     DisciplineCheckService disciplineCheckService) {
         this.portfolioService = portfolioService;
         this.holdingService = holdingService;
         this.tradeService = tradeService;
@@ -58,6 +77,8 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
         this.siloService = siloService;
         this.cashFlowService = cashFlowService;
         this.tradeBatchImportService = tradeBatchImportService;
+        this.disciplineRuleService = disciplineRuleService;
+        this.disciplineCheckService = disciplineCheckService;
     }
 
     @Override
@@ -319,6 +340,217 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
             }
             return builder.build();
         });
+    }
+
+    @Override
+    public ListDisciplineRulesResponse listDisciplineRules(ListDisciplineRulesRequest request) {
+        return call(() -> {
+            ListDisciplineRulesResponse.Builder builder = ListDisciplineRulesResponse.newBuilder();
+            disciplineRuleService.list(request.getPortfolioId(), request.getUserId())
+                    .forEach(view -> builder.addItems(toRuleProto(view)));
+            return builder.build();
+        });
+    }
+
+    @Override
+    public DisciplineRuleMessage getDisciplineRule(GetDisciplineRuleRequest request) {
+        return call(() -> toRuleProto(requireRuleInPortfolio(
+                request.getPortfolioId(), disciplineRuleService.get(request.getRuleId(), request.getUserId()))));
+    }
+
+    @Override
+    public DisciplineRuleMessage createDisciplineRule(CreateDisciplineRuleRequest request) {
+        return call(() -> toRuleProto(disciplineRuleService.create(
+                request.getPortfolioId(), request.getUserId(), toSaveRequest(request))));
+    }
+
+    @Override
+    public DisciplineRuleMessage updateDisciplineRule(UpdateDisciplineRuleRequest request) {
+        return call(() -> {
+            requireRuleInPortfolio(
+                    request.getPortfolioId(), disciplineRuleService.get(request.getRuleId(), request.getUserId()));
+            return toRuleProto(disciplineRuleService.update(
+                    request.getRuleId(), request.getUserId(), toSaveRequest(request)));
+        });
+    }
+
+    @Override
+    public DisciplineRuleMessage setDisciplineRuleEnabled(SetDisciplineRuleEnabledRequest request) {
+        return call(() -> {
+            requireRuleInPortfolio(
+                    request.getPortfolioId(), disciplineRuleService.get(request.getRuleId(), request.getUserId()));
+            return toRuleProto(disciplineRuleService.setEnabled(
+                    request.getRuleId(), request.getUserId(), request.getEnabled()));
+        });
+    }
+
+    @Override
+    public ListDisciplineRulesResponse updateDisciplineRuleRanks(UpdateDisciplineRuleRanksRequest request) {
+        return call(() -> {
+            Map<Long, Integer> ranks = new LinkedHashMap<>();
+            for (DisciplineRuleRankItem item : request.getItemsList()) {
+                ranks.put(item.getId(), item.getRank());
+            }
+            ListDisciplineRulesResponse.Builder builder = ListDisciplineRulesResponse.newBuilder();
+            disciplineRuleService.updateRanks(request.getPortfolioId(), request.getUserId(), ranks)
+                    .forEach(view -> builder.addItems(toRuleProto(view)));
+            return builder.build();
+        });
+    }
+
+    @Override
+    public ListDisciplineRuleVersionsResponse listDisciplineRuleVersions(ListDisciplineRuleVersionsRequest request) {
+        return call(() -> {
+            requireRuleInPortfolio(
+                    request.getPortfolioId(), disciplineRuleService.get(request.getRuleId(), request.getUserId()));
+            ListDisciplineRuleVersionsResponse.Builder builder = ListDisciplineRuleVersionsResponse.newBuilder();
+            disciplineRuleService.listVersions(request.getRuleId(), request.getUserId())
+                    .forEach(view -> builder.addItems(toVersionProto(view)));
+            return builder.build();
+        });
+    }
+
+    @Override
+    public DisciplineRuleVersionMessage getDisciplineRuleVersion(GetDisciplineRuleVersionRequest request) {
+        return call(() -> {
+            requireRuleInPortfolio(
+                    request.getPortfolioId(), disciplineRuleService.get(request.getRuleId(), request.getUserId()));
+            return toVersionProto(disciplineRuleService.getVersion(
+                    request.getRuleId(), request.getUserId(), request.getVersionNo()));
+        });
+    }
+
+    @Override
+    public world.willfrog.alphafrogmicro.portfolio.idl.DisciplineCheckOnceResponse disciplineCheckOnce(
+            DisciplineCheckOnceRequest request) {
+        return call(() -> toCheckProto(disciplineCheckService.checkOnce(
+                request.getPortfolioId(), request.getUserId())));
+    }
+
+    private SaveRequest toSaveRequest(CreateDisciplineRuleRequest request) {
+        List<TargetInput> targets = new ArrayList<>();
+        for (DisciplineRuleTargetInput item : request.getTargetsList()) {
+            targets.add(new TargetInput(
+                    emptyToNull(item.getSymbol()),
+                    emptyToNull(item.getSymbolType()),
+                    toDecimal(item.getTargetWeight()),
+                    emptyToNull(item.getTargetGroup())));
+        }
+        return new SaveRequest(
+                emptyToNull(request.getName()),
+                emptyToNull(request.getDescription()),
+                emptyToNull(request.getRuleJson()),
+                request.hasRank() ? request.getRank() : null,
+                request.hasEnabled() ? request.getEnabled() : null,
+                targets);
+    }
+
+    private SaveRequest toSaveRequest(UpdateDisciplineRuleRequest request) {
+        List<TargetInput> targets = new ArrayList<>();
+        for (DisciplineRuleTargetInput item : request.getTargetsList()) {
+            targets.add(new TargetInput(
+                    emptyToNull(item.getSymbol()),
+                    emptyToNull(item.getSymbolType()),
+                    toDecimal(item.getTargetWeight()),
+                    emptyToNull(item.getTargetGroup())));
+        }
+        return new SaveRequest(
+                emptyToNull(request.getName()),
+                emptyToNull(request.getDescription()),
+                emptyToNull(request.getRuleJson()),
+                null,
+                request.hasEnabled() ? request.getEnabled() : null,
+                targets);
+    }
+
+    private RuleView requireRuleInPortfolio(long portfolioId, RuleView view) {
+        if (view == null || view.portfolioId() == null || view.portfolioId() != portfolioId) {
+            throw new BizException(ResponseCode.DATA_NOT_FOUND, "策略不存在");
+        }
+        return view;
+    }
+
+    private DisciplineRuleMessage toRuleProto(RuleView view) {
+        DisciplineRuleResponse dto = DisciplineRuleApiMapper.toResponse(view);
+        DisciplineRuleMessage.Builder builder = DisciplineRuleMessage.newBuilder()
+                .setId(nvl(dto.getId()))
+                .setPortfolioId(nvl(dto.getPortfolioId()))
+                .setSiloId(nvl(dto.getSiloId()))
+                .setUserId(nvl(dto.getUserId()))
+                .setName(nvl(dto.getName()))
+                .setDescription(nvl(dto.getDescription()))
+                .setRuleJson(nvl(dto.getRuleJson()))
+                .setRank(dto.getRank() == null ? 0 : dto.getRank())
+                .setEnabled(Boolean.TRUE.equals(dto.getEnabled()))
+                .setCurrentVersionId(nvl(dto.getCurrentVersionId()))
+                .setCreatedAt(dto.getCreatedAt() != null ? dto.getCreatedAt().toString() : "")
+                .setUpdatedAt(dto.getUpdatedAt() != null ? dto.getUpdatedAt().toString() : "");
+        if (dto.getTargets() != null) {
+            for (DisciplineRuleTargetResponse target : dto.getTargets()) {
+                builder.addTargets(DisciplineRuleTargetMessage.newBuilder()
+                        .setId(nvl(target.getId()))
+                        .setSymbol(nvl(target.getSymbol()))
+                        .setSymbolType(nvl(target.getSymbolType()))
+                        .setTargetWeight(toStr(target.getTargetWeight()))
+                        .setTargetGroup(nvl(target.getTargetGroup()))
+                        .build());
+            }
+        }
+        return builder.build();
+    }
+
+    private DisciplineRuleVersionMessage toVersionProto(VersionView view) {
+        DisciplineRuleVersionResponse dto = DisciplineRuleApiMapper.toVersion(view);
+        return DisciplineRuleVersionMessage.newBuilder()
+                .setId(nvl(dto.getId()))
+                .setStrategyId(nvl(dto.getStrategyId()))
+                .setVersionNo(dto.getVersionNo() == null ? 0 : dto.getVersionNo())
+                .setSnapshotJson(nvl(dto.getSnapshotJson()))
+                .setCreatedAt(dto.getCreatedAt() != null ? dto.getCreatedAt().toString() : "")
+                .build();
+    }
+
+    private world.willfrog.alphafrogmicro.portfolio.idl.DisciplineCheckOnceResponse toCheckProto(
+            DisciplineCheckResult result) {
+        world.willfrog.alphafrogmicro.portfolioservice.dto.DisciplineCheckOnceResponse dto =
+                DisciplineRuleApiMapper.toCheckResponse(result);
+        world.willfrog.alphafrogmicro.portfolio.idl.DisciplineCheckOnceResponse.Builder builder =
+                world.willfrog.alphafrogmicro.portfolio.idl.DisciplineCheckOnceResponse.newBuilder()
+                        .setCheckBatchId(nvl(dto.getCheckBatchId()));
+        if (dto.getEvents() != null) {
+            for (DisciplineTriggerEventResponse event : dto.getEvents()) {
+                builder.addEvents(DisciplineTriggerEventMessage.newBuilder()
+                        .setId(nvl(event.getId()))
+                        .setCheckBatchId(nvl(event.getCheckBatchId()))
+                        .setPortfolioId(nvl(event.getPortfolioId()))
+                        .setSiloId(nvl(event.getSiloId()))
+                        .setStrategyId(nvl(event.getStrategyId()))
+                        .setRuleVersionId(nvl(event.getRuleVersionId()))
+                        .setRank(event.getRank() == null ? 0 : event.getRank())
+                        .setCheckedAt(event.getCheckedAt() != null ? event.getCheckedAt().toString() : "")
+                        .setTriggerMode(nvl(event.getTriggerMode()))
+                        .setFired(Boolean.TRUE.equals(event.getFired()))
+                        .setTargetGroupUsed(nvl(event.getTargetGroupUsed()))
+                        .setReasonCode(nvl(event.getReasonCode()))
+                        .setReasonText(nvl(event.getReasonText()))
+                        .setPriceStatus(nvl(event.getPriceStatus()))
+                        .setTargetWeightsJson(nvl(event.getTargetWeightsJson()))
+                        .setOrderSummaryJson(nvl(event.getOrderSummaryJson()))
+                        .setRuleSnapshotJson(nvl(event.getRuleSnapshotJson()))
+                        .build());
+            }
+        }
+        if (dto.getAfter() != null) {
+            builder.setAfter(toSiloProto(dto.getAfter()));
+        }
+        return builder.build();
+    }
+
+    private String emptyToNull(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value;
     }
 
     private SiloMessage toSiloProto(SiloSnapshot snapshot) {

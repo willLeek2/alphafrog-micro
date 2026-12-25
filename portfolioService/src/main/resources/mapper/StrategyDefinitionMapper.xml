@@ -19,33 +19,31 @@
         <result property="createdAt" column="created_at"/>
         <result property="updatedAt" column="updated_at"/>
         <result property="extJson" column="ext_json"/>
+        <result property="siloId" column="silo_id"/>
+        <result property="rank" column="rank"/>
+        <result property="enabled" column="enabled"/>
+        <result property="currentVersionId" column="current_version_id"/>
     </resultMap>
+
+    <sql id="strategyDefinitionColumns">
+        id, portfolio_id, user_id, name, description, rule_json::text AS rule_json, rebalance_rule,
+        capital_base, start_date, end_date, status, created_at, updated_at, ext::text AS ext_json,
+        silo_id, rank, enabled, current_version_id
+    </sql>
 
     <insert id="insert" parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyDefinitionPo"
             useGeneratedKeys="true" keyProperty="id" keyColumn="id">
         INSERT INTO alphafrog_strategy_definition
         (portfolio_id, user_id, name, description, rule_json, rebalance_rule, capital_base,
-         start_date, end_date, status, ext)
+         start_date, end_date, status, ext, silo_id, rank, enabled, current_version_id)
         VALUES
         (#{portfolioId}, #{userId}, #{name}, #{description}, CAST(#{ruleJson} AS jsonb), #{rebalanceRule},
-         #{capitalBase}, #{startDate}, #{endDate}, #{status}, CAST(#{extJson} AS jsonb))
+         #{capitalBase}, #{startDate}, #{endDate}, #{status}, CAST(#{extJson} AS jsonb),
+         #{siloId}, #{rank}, COALESCE(#{enabled}, TRUE), #{currentVersionId})
     </insert>
 
     <select id="findByIdAndUser" resultMap="StrategyDefinitionResultMap">
-        SELECT id,
-               portfolio_id,
-               user_id,
-               name,
-               description,
-               rule_json::text AS rule_json,
-               rebalance_rule,
-               capital_base,
-               start_date,
-               end_date,
-               status,
-               created_at,
-               updated_at,
-               ext::text AS ext_json
+        SELECT <include refid="strategyDefinitionColumns"/>
         FROM alphafrog_strategy_definition
         WHERE id = #{id}
           AND user_id = #{userId}
@@ -54,20 +52,7 @@
     </select>
 
     <select id="list" resultMap="StrategyDefinitionResultMap">
-        SELECT id,
-               portfolio_id,
-               user_id,
-               name,
-               description,
-               rule_json::text AS rule_json,
-               rebalance_rule,
-               capital_base,
-               start_date,
-               end_date,
-               status,
-               created_at,
-               updated_at,
-               ext::text AS ext_json
+        SELECT <include refid="strategyDefinitionColumns"/>
         FROM alphafrog_strategy_definition
         WHERE user_id = #{userId}
         <if test="status != null and status != ''">
@@ -104,6 +89,10 @@
             end_date = #{endDate},
             status = #{status},
             ext = CAST(#{extJson} AS jsonb),
+            silo_id = #{siloId},
+            rank = #{rank},
+            enabled = #{enabled},
+            current_version_id = #{currentVersionId},
             updated_at = CURRENT_TIMESTAMP
         WHERE id = #{id}
           AND user_id = #{userId}
@@ -116,4 +105,69 @@
         WHERE id = #{id}
           AND user_id = #{userId}
     </update>
+
+    <select id="listBySiloId" resultMap="StrategyDefinitionResultMap">
+        SELECT <include refid="strategyDefinitionColumns"/>
+        FROM alphafrog_strategy_definition
+        WHERE silo_id = #{siloId}
+          AND status != 'archived'
+        ORDER BY rank ASC NULLS LAST, id ASC
+    </select>
+
+    <select id="listEnabledBySiloId" resultMap="StrategyDefinitionResultMap">
+        SELECT <include refid="strategyDefinitionColumns"/>
+        FROM alphafrog_strategy_definition
+        WHERE silo_id = #{siloId}
+          AND enabled = TRUE
+          AND status != 'archived'
+        ORDER BY rank ASC NULLS LAST, id ASC
+    </select>
+
+    <update id="updateRank">
+        UPDATE alphafrog_strategy_definition
+        SET rank = #{rank},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+    </update>
+
+    <update id="updateCurrentVersion">
+        UPDATE alphafrog_strategy_definition
+        SET current_version_id = #{currentVersionId},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+    </update>
+
+    <update id="updateDisciplineFields"
+            parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyDefinitionPo">
+        UPDATE alphafrog_strategy_definition
+        SET name = #{name},
+            description = #{description},
+            rule_json = CAST(#{ruleJson} AS jsonb),
+            rebalance_rule = #{rebalanceRule},
+            rank = #{rank},
+            enabled = #{enabled},
+            current_version_id = #{currentVersionId},
+            silo_id = #{siloId},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+    </update>
+
+    <select id="maxRankBySiloId" resultType="java.lang.Integer">
+        SELECT MAX(rank)
+        FROM alphafrog_strategy_definition
+        WHERE silo_id = #{siloId}
+    </select>
+
+    <select id="countBySiloIdAndRank" resultType="int">
+        SELECT COUNT(1)
+        FROM alphafrog_strategy_definition
+        WHERE silo_id = #{siloId}
+          AND rank = #{rank}
+        <if test="excludeId != null">
+            AND id != #{excludeId}
+        </if>
+    </select>
 </mapper>

@@ -31,4 +31,6 @@ public class StrategyBacktestRunPo {
     private String resultHash;
     private Integer attemptNo;
     private String frozenInputJson;
+    /** 发起回测时的规则快照。 */
+    private String ruleSnapshotJson;
 }

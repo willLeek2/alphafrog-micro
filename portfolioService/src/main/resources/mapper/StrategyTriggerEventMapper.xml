@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyTriggerEventMapper">
+
+    <resultMap id="StrategyTriggerEventResultMap"
+               type="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyTriggerEventPo">
+        <id property="id" column="id"/>
+        <result property="checkBatchId" column="check_batch_id"/>
+        <result property="portfolioId" column="portfolio_id"/>
+        <result property="siloId" column="silo_id"/>
+        <result property="strategyId" column="strategy_id"/>
+        <result property="ruleVersionId" column="rule_version_id"/>
+        <result property="rank" column="rank"/>
+        <result property="checkedAt" column="checked_at"/>
+        <result property="triggerMode" column="trigger_mode"/>
+        <result property="fired" column="fired"/>
+        <result property="targetGroupUsed" column="target_group_used"/>
+        <result property="reasonCode" column="reason_code"/>
+        <result property="reasonText" column="reason_text"/>
+        <result property="priceStatus" column="price_status"/>
+        <result property="targetWeightsJson" column="target_weights_json"/>
+        <result property="orderSummaryJson" column="order_summary_json"/>
+        <result property="ruleSnapshotJson" column="rule_snapshot_json"/>
+        <result property="userId" column="user_id"/>
+        <result property="createdAt" column="created_at"/>
+    </resultMap>
+
+    <sql id="triggerEventColumns">
+        id, check_batch_id, portfolio_id, silo_id, strategy_id, rule_version_id, rank, checked_at,
+        trigger_mode, fired, target_group_used, reason_code, reason_text, price_status,
+        target_weights_json::text AS target_weights_json,
+        order_summary_json::text AS order_summary_json,
+        rule_snapshot_json::text AS rule_snapshot_json,
+        user_id, created_at
+    </sql>
+
+    <insert id="insert" parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyTriggerEventPo"
+            useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_strategy_trigger_event
+        (check_batch_id, portfolio_id, silo_id, strategy_id, rule_version_id, rank, checked_at,
+         trigger_mode, fired, target_group_used, reason_code, reason_text, price_status,
+         target_weights_json, order_summary_json, rule_snapshot_json, user_id)
+        VALUES
+        (#{checkBatchId}, #{portfolioId}, #{siloId}, #{strategyId}, #{ruleVersionId}, #{rank}, #{checkedAt},
+         #{triggerMode}, COALESCE(#{fired}, FALSE), #{targetGroupUsed}, #{reasonCode}, #{reasonText},
+         #{priceStatus},
+         CAST(COALESCE(#{targetWeightsJson}, '{}') AS jsonb),
+         CAST(COALESCE(#{orderSummaryJson}, '[]') AS jsonb),
+         CAST(COALESCE(#{ruleSnapshotJson}, '{}') AS jsonb),
+         #{userId})
+    </insert>
+
+    <select id="listByPortfolio" resultMap="StrategyTriggerEventResultMap">
+        SELECT <include refid="triggerEventColumns"/>
+        FROM alphafrog_strategy_trigger_event
+        WHERE portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+        ORDER BY checked_at DESC, id DESC
+        OFFSET #{offset}
+        LIMIT #{limit}
+    </select>
+
+    <select id="countByPortfolio" resultType="long">
+        SELECT COUNT(1)
+        FROM alphafrog_strategy_trigger_event
+        WHERE portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+    </select>
+</mapper>

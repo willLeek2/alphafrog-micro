@@ -29,46 +29,33 @@
         <result property="resultHash" column="result_hash"/>
         <result property="attemptNo" column="attempt_no"/>
         <result property="frozenInputJson" column="frozen_input_json"/>
+        <result property="ruleSnapshotJson" column="rule_snapshot_json"/>
     </resultMap>
+
+    <sql id="backtestRunColumns">
+        id, strategy_id, user_id, run_time, start_date, end_date, params_json::text AS params_json,
+        status, queued_at, started_at, finished_at, error_message, created_at, updated_at,
+        ext::text AS ext_json, decision_at, decision_timezone, engine_version, data_snapshot_id,
+        data_cutoff_at, input_version, result_hash, attempt_no, frozen_input_json,
+        rule_snapshot_json::text AS rule_snapshot_json
+    </sql>
 
     <insert id="insert" parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyBacktestRunPo"
             useGeneratedKeys="true" keyProperty="id" keyColumn="id">
         INSERT INTO alphafrog_strategy_backtest_run
         (strategy_id, user_id, run_time, start_date, end_date, params_json, status, queued_at, ext,
          decision_at, decision_timezone, engine_version, data_snapshot_id, data_cutoff_at,
-         input_version, result_hash, attempt_no, frozen_input_json)
+         input_version, result_hash, attempt_no, frozen_input_json, rule_snapshot_json)
         VALUES
         (#{strategyId}, #{userId}, #{runTime}, #{startDate}, #{endDate},
          CAST(#{paramsJson} AS jsonb), #{status}, #{queuedAt}, CAST(#{extJson} AS jsonb),
          #{decisionAt}, #{decisionTimezone}, #{engineVersion}, #{dataSnapshotId}, #{dataCutoffAt},
-         #{inputVersion}, #{resultHash}, #{attemptNo}, #{frozenInputJson})
+         #{inputVersion}, #{resultHash}, #{attemptNo}, #{frozenInputJson},
+         CAST(#{ruleSnapshotJson} AS jsonb))
     </insert>
 
     <select id="findByIdAndUser" resultMap="StrategyBacktestRunResultMap">
-        SELECT id,
-               strategy_id,
-               user_id,
-               run_time,
-               start_date,
-               end_date,
-               params_json::text AS params_json,
-               status,
-               queued_at,
-               started_at,
-               finished_at,
-               error_message,
-               created_at,
-               updated_at,
-               ext::text AS ext_json,
-               decision_at,
-               decision_timezone,
-               engine_version,
-               data_snapshot_id,
-               data_cutoff_at,
-               input_version,
-               result_hash,
-               attempt_no,
-               frozen_input_json
+        SELECT <include refid="backtestRunColumns"/>
         FROM alphafrog_strategy_backtest_run
         WHERE id = #{id}
           AND user_id = #{userId}
@@ -76,30 +63,7 @@
     </select>
 
     <select id="listByStrategy" resultMap="StrategyBacktestRunResultMap">
-        SELECT id,
-               strategy_id,
-               user_id,
-               run_time,
-               start_date,
-               end_date,
-               params_json::text AS params_json,
-               status,
-               queued_at,
-               started_at,
-               finished_at,
-               error_message,
-               created_at,
-               updated_at,
-               ext::text AS ext_json,
-               decision_at,
-               decision_timezone,
-               engine_version,
-               data_snapshot_id,
-               data_cutoff_at,
-               input_version,
-               result_hash,
-               attempt_no,
-               frozen_input_json
+        SELECT <include refid="backtestRunColumns"/>
         FROM alphafrog_strategy_backtest_run
         WHERE strategy_id = #{strategyId}
           AND user_id = #{userId}

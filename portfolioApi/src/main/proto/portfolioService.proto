@@ -519,6 +519,148 @@ message AssetDayQuoteResponse {
   string message = 12;
 }
 
+message DisciplineRuleTargetMessage {
+  int64 id = 1;
+  string symbol = 2;
+  string symbol_type = 3;
+  string target_weight = 4;
+  string target_group = 5;
+}
+
+message DisciplineRuleMessage {
+  int64 id = 1;
+  int64 portfolio_id = 2;
+  int64 silo_id = 3;
+  string user_id = 4;
+  string name = 5;
+  string description = 6;
+  string rule_json = 7;
+  int32 rank = 8;
+  bool enabled = 9;
+  int64 current_version_id = 10;
+  repeated DisciplineRuleTargetMessage targets = 11;
+  string created_at = 12;
+  string updated_at = 13;
+}
+
+message DisciplineRuleTargetInput {
+  string symbol = 1;
+  string symbol_type = 2;
+  string target_weight = 3;
+  string target_group = 4;
+}
+
+message CreateDisciplineRuleRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  string name = 3;
+  string description = 4;
+  string rule_json = 5;
+  optional int32 rank = 6;
+  optional bool enabled = 7;
+  repeated DisciplineRuleTargetInput targets = 8;
+}
+
+message UpdateDisciplineRuleRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 rule_id = 3;
+  string name = 4;
+  string description = 5;
+  string rule_json = 6;
+  optional bool enabled = 7;
+  repeated DisciplineRuleTargetInput targets = 8;
+}
+
+message ListDisciplineRulesRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+}
+
+message ListDisciplineRulesResponse {
+  repeated DisciplineRuleMessage items = 1;
+}
+
+message GetDisciplineRuleRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 rule_id = 3;
+}
+
+message SetDisciplineRuleEnabledRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 rule_id = 3;
+  bool enabled = 4;
+}
+
+message DisciplineRuleRankItem {
+  int64 id = 1;
+  int32 rank = 2;
+}
+
+message UpdateDisciplineRuleRanksRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  repeated DisciplineRuleRankItem items = 3;
+}
+
+message DisciplineRuleVersionMessage {
+  int64 id = 1;
+  int64 strategy_id = 2;
+  int32 version_no = 3;
+  string snapshot_json = 4;
+  string created_at = 5;
+}
+
+message ListDisciplineRuleVersionsRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 rule_id = 3;
+}
+
+message ListDisciplineRuleVersionsResponse {
+  repeated DisciplineRuleVersionMessage items = 1;
+}
+
+message GetDisciplineRuleVersionRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 rule_id = 3;
+  int32 version_no = 4;
+}
+
+message DisciplineTriggerEventMessage {
+  int64 id = 1;
+  string check_batch_id = 2;
+  int64 portfolio_id = 3;
+  int64 silo_id = 4;
+  int64 strategy_id = 5;
+  int64 rule_version_id = 6;
+  int32 rank = 7;
+  string checked_at = 8;
+  string trigger_mode = 9;
+  bool fired = 10;
+  string target_group_used = 11;
+  string reason_code = 12;
+  string reason_text = 13;
+  string price_status = 14;
+  string target_weights_json = 15;
+  string order_summary_json = 16;
+  string rule_snapshot_json = 17;
+}
+
+message DisciplineCheckOnceRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+}
+
+message DisciplineCheckOnceResponse {
+  string check_batch_id = 1;
+  repeated DisciplineTriggerEventMessage events = 2;
+  SiloMessage after = 3;
+}
+
 service PortfolioDubboService {
   rpc CreatePortfolio(CreatePortfolioRequest) returns (PortfolioMessage);
   rpc UpdatePortfolio(UpdatePortfolioRequest) returns (PortfolioMessage);
@@ -539,6 +681,15 @@ service PortfolioDubboService {
   rpc ListPortfolioSilos(ListPortfolioSilosRequest) returns (ListPortfolioSilosResponse);
   rpc CreateCashFlow(CreateCashFlowRequest) returns (CashFlowMessage);
   rpc TradesBatchCreate(TradesBatchCreateRequest) returns (TradesBatchCreateResponse);
+  rpc ListDisciplineRules(ListDisciplineRulesRequest) returns (ListDisciplineRulesResponse);
+  rpc GetDisciplineRule(GetDisciplineRuleRequest) returns (DisciplineRuleMessage);
+  rpc CreateDisciplineRule(CreateDisciplineRuleRequest) returns (DisciplineRuleMessage);
+  rpc UpdateDisciplineRule(UpdateDisciplineRuleRequest) returns (DisciplineRuleMessage);
+  rpc SetDisciplineRuleEnabled(SetDisciplineRuleEnabledRequest) returns (DisciplineRuleMessage);
+  rpc UpdateDisciplineRuleRanks(UpdateDisciplineRuleRanksRequest) returns (ListDisciplineRulesResponse);
+  rpc ListDisciplineRuleVersions(ListDisciplineRuleVersionsRequest) returns (ListDisciplineRuleVersionsResponse);
+  rpc GetDisciplineRuleVersion(GetDisciplineRuleVersionRequest) returns (DisciplineRuleVersionMessage);
+  rpc DisciplineCheckOnce(DisciplineCheckOnceRequest) returns (DisciplineCheckOnceResponse);
 }
 
 service StrategyDubboService {
