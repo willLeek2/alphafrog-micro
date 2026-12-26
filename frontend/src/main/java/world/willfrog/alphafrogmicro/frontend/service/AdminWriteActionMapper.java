@@ -34,6 +34,14 @@ public final class AdminWriteActionMapper {
             Pattern.compile("^/admin/console/audit-exports/([^/]+):(approve|reject)$");
     private static final Pattern AUDIT_EXPORT_FILE =
             Pattern.compile("^/admin/console/audit-exports/([^/]+)/file$");
+    private static final Pattern CONSOLE_AGENT_RUN =
+            Pattern.compile("^/admin/console/agent-runs/([^/]+)$");
+    private static final Pattern CONSOLE_AGENT_RUN_EVENTS =
+            Pattern.compile("^/admin/console/agent-runs/([^/]+)/events$");
+    private static final Pattern CONSOLE_AGENT_RUN_TRACE_CALLS =
+            Pattern.compile("^/admin/console/agent-runs/([^/]+)/trace-calls$");
+    private static final Pattern CONSOLE_AGENT_RUN_TRACE_CALL =
+            Pattern.compile("^/admin/console/agent-runs/([^/]+)/trace-call$");
 
     private AdminWriteActionMapper() {
     }
@@ -137,6 +145,40 @@ public final class AdminWriteActionMapper {
                     "AUDIT_EXPORT_DOWNLOAD",
                     AdminOperationActions.TARGET_AUDIT_EXPORT,
                     exportFile.group(1));
+        }
+        if ("GET".equals(normalizedMethod) && "/admin/console/agent-runs".equals(path)) {
+            return new MappedAction(
+                    AdminOperationActions.RUN_TRACE_VIEW,
+                    AdminOperationActions.TARGET_AGENT_RUN,
+                    "");
+        }
+        Matcher consoleRun = CONSOLE_AGENT_RUN.matcher(path);
+        if ("GET".equals(normalizedMethod) && consoleRun.matches()) {
+            return new MappedAction(
+                    AdminOperationActions.RUN_TRACE_VIEW,
+                    AdminOperationActions.TARGET_AGENT_RUN,
+                    consoleRun.group(1));
+        }
+        Matcher consoleEvents = CONSOLE_AGENT_RUN_EVENTS.matcher(path);
+        if ("GET".equals(normalizedMethod) && consoleEvents.matches()) {
+            return new MappedAction(
+                    AdminOperationActions.RUN_TRACE_VIEW,
+                    AdminOperationActions.TARGET_AGENT_RUN,
+                    consoleEvents.group(1));
+        }
+        Matcher consoleCalls = CONSOLE_AGENT_RUN_TRACE_CALLS.matcher(path);
+        if ("GET".equals(normalizedMethod) && consoleCalls.matches()) {
+            return new MappedAction(
+                    AdminOperationActions.RUN_TRACE_VIEW,
+                    AdminOperationActions.TARGET_AGENT_RUN,
+                    consoleCalls.group(1));
+        }
+        Matcher consoleCall = CONSOLE_AGENT_RUN_TRACE_CALL.matcher(path);
+        if ("GET".equals(normalizedMethod) && consoleCall.matches()) {
+            return new MappedAction(
+                    AdminOperationActions.RUN_TRACE_CALL_VIEW,
+                    AdminOperationActions.TARGET_AGENT_RUN,
+                    consoleCall.group(1));
         }
         Matcher exportReview = AUDIT_EXPORT_REVIEW.matcher(path);
         if ("POST".equals(normalizedMethod) && exportReview.matches()) {

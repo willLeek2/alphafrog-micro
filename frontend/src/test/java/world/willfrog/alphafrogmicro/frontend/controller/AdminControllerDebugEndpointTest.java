@@ -14,6 +14,8 @@ import world.willfrog.alphafrogmicro.admin.idl.AdminAgentRun;
 import world.willfrog.alphafrogmicro.admin.idl.AdminService;
 import world.willfrog.alphafrogmicro.admin.idl.GetAdminAgentRunRequest;
 import world.willfrog.alphafrogmicro.admin.idl.GetAdminAgentRunResponse;
+import world.willfrog.alphafrogmicro.admin.idl.ListAdminAgentRunsRequest;
+import world.willfrog.alphafrogmicro.admin.idl.ListAdminAgentRunsResponse;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
@@ -247,6 +249,66 @@ class AdminControllerDebugEndpointTest {
         assertFalse(combined.contains("admin key with spaces"));
         assertFalse(combined.contains("admin-cookie-secret"));
         assertTrue(combined.contains("REDACTED"));
+        assertEquals(true, body.get("canViewTraceBodies"));
+        assertEquals(null, body.get("bodyUnavailableReason"));
+    }
+
+    @Test
+    void listAgentRuns_shouldHideMessagesForNonHighestAdmin() {
+        Authentication authentication = adminAuthentication("internal_admin_readonly");
+        when(adminService.listAgentRuns(any(ListAdminAgentRunsRequest.class))).thenReturn(
+                ListAdminAgentRunsResponse.newBuilder()
+                        .setSuccess(true)
+                        .setTotal(1)
+                        .setPage(1)
+                        .setPageSize(20)
+                        .addRuns(AdminAgentRun.newBuilder()
+                                .setRunId("run-1")
+                                .setMessage("user goal text")
+                                .build())
+                        .build());
+
+        ResponseEntity<?> response = controller.listAgentRuns(authentication, null, null, 1, 20, 30);
+
+        assertEquals(200, response.getStatusCode().value());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) response.getBody();
+        assertEquals(false, body.get("canViewTraceBodies"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> runs = (List<Map<String, Object>>) body.get("runs");
+        assertEquals(null, runs.get(0).get("message"));
+        assertEquals("REDACTED_BY_ROLE", runs.get(0).get("messageUnavailableReason"));
+    }
+
+    @Test
+    void getAgentRun_shouldHideBodiesForNonHighestAdmin() {
+        Authentication authentication = adminAuthentication("internal_admin_readonly");
+        when(adminService.getAgentRun(any(GetAdminAgentRunRequest.class))).thenReturn(
+                GetAdminAgentRunResponse.newBuilder()
+                        .setSuccess(true)
+                        .setRun(AdminAgentRun.newBuilder()
+                                .setRunId("run-1")
+                                .setMessage("user goal text")
+                                .build())
+                        .setPlanJson("{\"step\":1}")
+                        .setSnapshotJson("{\"ok\":true}")
+                        .setLastError("boom")
+                        .build());
+
+        ResponseEntity<?> response = controller.getAgentRun(authentication, "run-1");
+
+        assertEquals(200, response.getStatusCode().value());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) response.getBody();
+        assertEquals(false, body.get("canViewTraceBodies"));
+        assertEquals(null, body.get("planJson"));
+        assertEquals(null, body.get("snapshotJson"));
+        assertEquals(null, body.get("lastError"));
+        assertEquals("REDACTED_BY_ROLE", body.get("bodyUnavailableReason"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> run = (Map<String, Object>) body.get("run");
+        assertEquals(null, run.get("message"));
+        assertEquals("REDACTED_BY_ROLE", run.get("messageUnavailableReason"));
     }
 
     @Test
@@ -260,11 +322,16 @@ class AdminControllerDebugEndpointTest {
     }
 
     private Authentication adminAuthentication() {
+        return adminAuthentication("internal_admin");
+    }
+
+    private Authentication adminAuthentication(String roleKey) {
         Authentication authentication = mock(Authentication.class);
         when(authentication.isAuthenticated()).thenReturn(true);
         when(authentication.getName()).thenReturn("admin-user");
         User user = new User();
         user.setUserType(1127);
+        user.setRoleKey(roleKey);
         when(userDao.getUserByUsername("admin-user")).thenReturn(java.util.List.of(user));
         return authentication;
     }

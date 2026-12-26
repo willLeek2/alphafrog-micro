@@ -56,6 +56,25 @@ class AdminWriteActionMapperTest {
     }
 
     @Test
+    void mapsConsoleRunTraceGets() {
+        AdminWriteActionMapper.MappedAction list =
+                AdminWriteActionMapper.from("GET", "/admin/console/agent-runs");
+        assertEquals(AdminOperationActions.RUN_TRACE_VIEW, list.intendedAction());
+        assertEquals(AdminOperationActions.TARGET_AGENT_RUN, list.targetType());
+        assertEquals("", list.targetId());
+
+        AdminWriteActionMapper.MappedAction summary =
+                AdminWriteActionMapper.from("GET", "/admin/console/agent-runs/run-1");
+        assertEquals(AdminOperationActions.RUN_TRACE_VIEW, summary.intendedAction());
+        assertEquals("run-1", summary.targetId());
+
+        AdminWriteActionMapper.MappedAction call =
+                AdminWriteActionMapper.from("GET", "/admin/console/agent-runs/run-1/trace-call");
+        assertEquals(AdminOperationActions.RUN_TRACE_CALL_VIEW, call.intendedAction());
+        assertEquals("run-1", call.targetId());
+    }
+
+    @Test
     void mapsAuditExportDownload() {
         AdminWriteActionMapper.MappedAction mapped =
                 AdminWriteActionMapper.from("GET", "/admin/console/audit-exports/req-1/file");

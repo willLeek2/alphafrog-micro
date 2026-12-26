@@ -60,6 +60,11 @@ security:
     task-creation-window-minutes: 60
 
 alphafrog:
+  datasource:
+    agent-trace-read:
+      url: ${AF_AGENT_TRACE_DB_RO_URL:}
+      username: ${AF_AGENT_TRACE_DB_RO_USER:}
+      password: ${AF_AGENT_TRACE_DB_RO_PASSWORD:}
   auth:
     password-reset:
       enabled: ${AF_AUTH_PASSWORD_RESET_ENABLED:false}
