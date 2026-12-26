@@ -26,7 +26,7 @@ public class AgentRunTraceReadDataSourceHolder implements AutoCloseable {
         try {
             return pool.getConnection();
         } catch (SQLException e) {
-            throw AgentRunTraceSql.map(e);
+            throw AgentRunTraceQueryException.readUnavailable("运行轨迹只读连接获取失败");
         } catch (RuntimeException e) {
             throw AgentRunTraceQueryException.readUnavailable("运行轨迹只读连接获取失败");
         }
