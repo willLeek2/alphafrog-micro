@@ -152,7 +152,7 @@ class DisciplineLedgerServiceImplTest {
         assertSkipped(rows.get(2), "r3", "INVALID_SYMBOL_TYPE", PortfolioConstants.MESSAGE_INDEX_NOT_TRADABLE);
         assertSkipped(rows.get(3), "r4", "LOT_SIZE_INVALID",
                 "场内资产按手买卖，数量必须是 100 的整数倍且不低于 100（当前 150）");
-        assertSkipped(rows.get(4), "r5", "CASH_INSUFFICIENT", "现金不足：2024-01-02 还差 1000 CNY");
+        assertSkipped(rows.get(4), "r5", "CASH_INSUFFICIENT", "现金不足：2024-01-02 还差 1000.00 CNY");
         assertSkipped(rows.get(5), "r6", "HOLDING_INSUFFICIENT", "卖出数量超过当时持仓 0");
         assertSkipped(rows.get(6), "r7", "NAV_NOT_AVAILABLE", "该标的在所选日期暂无行情或净值数据（可能尚未发布），请更换日期后重试");
         assertSkipped(rows.get(7), "r8", "NOT_TRADABLE", "当天不可交易");
@@ -199,7 +199,7 @@ class DisciplineLedgerServiceImplTest {
 
         assertTrue(result.orders().get(0).executed());
         assertEquals(new BigDecimal("200.00"), result.orders().get(0).cashAfter());
-        assertSkipped(result.orders().get(1), "r2", "CASH_INSUFFICIENT", "现金不足：2024-01-03 还差 300 CNY");
+        assertSkipped(result.orders().get(1), "r2", "CASH_INSUFFICIENT", "现金不足：2024-01-03 还差 300.00 CNY");
         assertTrue(result.orders().get(2).executed());
         assertEquals(new BigDecimal("190.00"), result.orders().get(2).cashAfter());
         verify(tradeMapper, times(2)).insert(any());

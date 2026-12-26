@@ -39,7 +39,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -142,37 +141,51 @@ public class TradeBatchImportServiceImpl implements TradeBatchImportService {
             legs.add(legOf(trade, nextTradeId + i, true, i + 1));
             effects.add(cashFlowService.tradeEffect(trade, nextFlowId + i, i + 1));
         }
-        Set<Integer> failed = new HashSet<>();
-        Map<Integer, BigDecimal> quantityAfter = BatchSimulation.checkHoldings(legs, errors, failed);
-        BatchSimulation.checkCash(effects, errors, failed);
+        Map<Integer, BigDecimal> quantityAfter = BatchSimulation.checkHoldings(legs, errors, new HashSet<>());
         rejectIfAny(errors, items);
+        // 持仓全部通过后再看现金：哪一笔买入让现金变成负数，就为它自动补记一笔入金，不再因此拒绝整批。
+        Map<Integer, BigDecimal> autoDeposits = BatchSimulation.planAutoDeposits(effects);
 
-        // 第四步：全部通过，同一个事务里写入流水与现金流水，重算手动分仓持仓。
+        // 第四步：同一个事务里写入流水与现金流水，现金不够的行先写补记的入金再写成交自己的流水，重算手动分仓持仓。
         String batchId = UUID.randomUUID().toString();
-        List<CashTimeline.Effect> written = new ArrayList<>();
+        List<PortfolioCashFlowPo> autoDepositFlows = new ArrayList<>();
         List<PortfolioTradePo> writtenTrades = new ArrayList<>();
         for (int i = 0; i < built.size(); i++) {
             PortfolioTradePo trade = built.get(i);
             trade.setPayloadJson(payloadWithBatch(trade.getPayloadJson(), batchId, i + 1));
             trade.setId(null);
             tradeMapper.insert(trade);
+            BigDecimal topUp = autoDeposits.get(i + 1);
+            PortfolioCashFlowPo autoDeposit = topUp == null ? null : cashFlowService.recordAutoDeposit(trade, topUp);
             cashFlowService.recordTradeCashFlow(trade, CashFlowService.SOURCE_TRADE, trade.getPayloadJson());
-            written.add(cashFlowService.tradeEffect(trade, nextFlowId + i, i + 1));
+            autoDepositFlows.add(autoDeposit);
             writtenTrades.add(trade);
         }
         List<PortfolioTradePo> allTrades = new ArrayList<>(existing);
         allTrades.addAll(writtenTrades);
         holdingRewriter.rewrite(portfolioId, userId, silo, HoldingReplay.replayPortfolioTrades(allTrades));
 
-        // 第五步：按记账顺序返回每笔的结果和手动分仓记账后的快照。
+        // 第五步：按记账顺序返回每笔的结果和手动分仓记账后的快照。补记的入金在流水表里编号小于成交自己的流水，
+        // 同一天里先入金后扣款，这里用相邻的排序键按同样的先后顺序排：第 i 行的入金是 2i、成交是 2i+1。
         List<CashTimeline.Effect> allEffects = new ArrayList<>(cashFlowService.effectsOf(flows));
-        allEffects.addAll(written);
+        List<CashTimeline.Effect> tradeEffects = new ArrayList<>();
+        for (int i = 0; i < writtenTrades.size(); i++) {
+            PortfolioTradePo trade = writtenTrades.get(i);
+            PortfolioCashFlowPo autoDeposit = autoDepositFlows.get(i);
+            if (autoDeposit != null) {
+                allEffects.add(new CashTimeline.Effect(LocalDate.parse(trade.getTradeDate()), 2L * i, true,
+                        autoDeposit.getCurrency(), autoDeposit.getAmount(), null));
+            }
+            CashTimeline.Effect tradeEffect = cashFlowService.tradeEffect(trade, 2L * i + 1, i + 1);
+            allEffects.add(tradeEffect);
+            tradeEffects.add(tradeEffect);
+        }
         List<TradeBatchItemResult> results = new ArrayList<>();
         for (int i = 0; i < writtenTrades.size(); i++) {
             results.add(TradeBatchItemResult.builder()
                     .row(i + 1)
-                    .trade(PortfolioConverter.toTradeResponse(writtenTrades.get(i), silo.getSilo()))
-                    .cashAfter(CashTimeline.balanceAfter(allEffects, written.get(i)).setScale(2, java.math.RoundingMode.HALF_UP))
+                    .trade(PortfolioConverter.toTradeResponse(writtenTrades.get(i), silo.getSilo(), autoDepositFlows.get(i)))
+                    .cashAfter(CashTimeline.balanceAfter(allEffects, tradeEffects.get(i)).setScale(2, java.math.RoundingMode.HALF_UP))
                     .quantityAfter(quantityAfter.get(i + 1))
                     .build());
         }

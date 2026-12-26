@@ -120,15 +120,20 @@ public class CashFlowServiceImpl implements CashFlowService {
     public List<CashTimeline.Effect> effectsOf(List<PortfolioCashFlowPo> flows) {
         List<CashTimeline.Effect> effects = new ArrayList<>();
         for (PortfolioCashFlowPo flow : flows) {
-            effects.add(new CashTimeline.Effect(
-                    LocalDate.parse(flow.getBusinessDate()),
-                    flow.getId() == null ? 0L : flow.getId(),
-                    false,
-                    flow.getCurrency(),
-                    signedAmount(flow),
-                    null));
+            effects.add(effectOf(flow));
         }
         return effects;
+    }
+
+    @Override
+    public CashTimeline.Effect effectOf(PortfolioCashFlowPo flow) {
+        return new CashTimeline.Effect(
+                LocalDate.parse(flow.getBusinessDate()),
+                flow.getId() == null ? 0L : flow.getId(),
+                false,
+                flow.getCurrency(),
+                signedAmount(flow),
+                null);
     }
 
     @Override
@@ -156,6 +161,13 @@ public class CashFlowServiceImpl implements CashFlowService {
     }
 
     @Override
+    public CashTimeline.AutoDepositPlan planAutoDeposits(List<PortfolioCashFlowPo> existing, List<CashTimeline.Effect> proposed) {
+        List<CashTimeline.Effect> effects = new ArrayList<>(effectsOf(existing));
+        effects.addAll(proposed);
+        return CashTimeline.planAutoDeposits(effects);
+    }
+
+    @Override
     public PortfolioCashFlowPo recordTradeCashFlow(PortfolioTradePo trade, String source, String payloadJson) {
         PortfolioCashFlowPo po = new PortfolioCashFlowPo();
         po.setPortfolioId(trade.getPortfolioId());
@@ -169,6 +181,24 @@ public class CashFlowServiceImpl implements CashFlowService {
         po.setSource(source);
         po.setNote(trade.getNote());
         po.setPayloadJson(StringUtils.defaultIfBlank(payloadJson, "{}"));
+        cashFlowMapper.insert(po);
+        return po;
+    }
+
+    @Override
+    public PortfolioCashFlowPo recordAutoDeposit(PortfolioTradePo trade, BigDecimal amount) {
+        PortfolioCashFlowPo po = new PortfolioCashFlowPo();
+        po.setPortfolioId(trade.getPortfolioId());
+        po.setUserId(trade.getUserId());
+        po.setSiloId(trade.getSiloId());
+        po.setDirection(DIRECTION_IN);
+        po.setAmount(amount);
+        po.setCurrency(trade.getCurrency());
+        po.setBusinessDate(trade.getTradeDate());
+        po.setTradeId(trade.getId());
+        po.setSource(SOURCE_DEPOSIT);
+        po.setNote(NOTE_AUTO_SUPPLEMENT);
+        po.setPayloadJson(PAYLOAD_AUTO_SUPPLEMENT);
         cashFlowMapper.insert(po);
         return po;
     }
