@@ -695,7 +695,7 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     }
 
     private TradeMessage toTradeMessage(TradeResponse resp) {
-        return TradeMessage.newBuilder()
+        TradeMessage.Builder builder = TradeMessage.newBuilder()
                 .setSilo(nvl(resp.getSilo()))
                 .setId(nvl(resp.getId()))
                 .setPortfolioId(nvl(resp.getPortfolioId()))
@@ -710,8 +710,16 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                 .setTradeDate(nvl(resp.getTradeDate()))
                 .setTradeTime(resp.getTradeTime() != null ? resp.getTradeTime().toString() : "")
                 .setSettleDate(resp.getSettleDate() != null ? resp.getSettleDate().toString() : "")
-                .setNote(nvl(resp.getNote()))
-                .build();
+                .setNote(nvl(resp.getNote()));
+        // 自动补记的入金只随保存接口的返回带；没有补记时整段不设，网站网关据此返回空。
+        if (resp.getAutoDeposit() != null) {
+            builder.setAutoDeposit(AutoDepositMessage.newBuilder()
+                    .setAmount(toStr(resp.getAutoDeposit().getAmount()))
+                    .setCurrency(nvl(resp.getAutoDeposit().getCurrency()))
+                    .setFlowId(nvl(resp.getAutoDeposit().getFlowId()))
+                    .build());
+        }
+        return builder.build();
     }
 
     private String toStr(BigDecimal d) {

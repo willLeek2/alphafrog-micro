@@ -24,4 +24,6 @@ public class TradeResponse {
     private OffsetDateTime settleDate;
     private String note;
     private String silo;
+    /** 这次入账时账上现金不足、系统自动补记的入金；没有补记时为空。只有保存接口的返回里带。 */
+    private TradeAutoDeposit autoDeposit;
 }

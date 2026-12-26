@@ -173,7 +173,7 @@ class TradeBatchImportServiceImplTest {
     }
 
     @Test
-    void cashShortageOnALaterRowIsNamedAndTheWholeBatchIsRejected() {
+    void cashShortageOnALaterRowIsToppedUpInsteadOfRejectingTheBatch() {
         Mockito.when(cashFlowMapper.listBySilo(1L, "7", MANUAL_ID, null))
                 .thenReturn(List.of(flow(1L, "2024-01-01", "CASH_IN", "1000")));
         TradeBatchCreateRequest request = new TradeBatchCreateRequest();
@@ -183,13 +183,49 @@ class TradeBatchImportServiceImplTest {
                 item("A", "BUY", "100", "10", day1),
                 item("B", "BUY", "100", "10", day2)));
 
-        BizException error = assertThrows(BizException.class, () -> service.importBatch(1L, "7", request));
+        TradeBatchCreateResponse response = service.importBatch(1L, "7", request);
 
-        assertEquals("整批校验未通过，一笔都没有入账。第 2 笔（" + day2 + "）：买入后现金不足：" + day2 + " 还差 1000 CNY",
-                error.getMessage());
-        verify(tradeMapper, never()).insert(any());
-        verify(cashFlowMapper, never()).insert(any());
-        verify(holdingMapper, never()).deleteBySilo(anyLong(), anyString(), anyLong());
+        // 第 1 行花 1000 正好用完，第 2 行再花 1000 缺 1000：只给第 2 行补记入金，整批都入账。
+        assertNull(response.getItems().get(0).getTrade().getAutoDeposit());
+        assertEquals(0, new BigDecimal("1000.000000").compareTo(response.getItems().get(1).getTrade().getAutoDeposit().getAmount()));
+        assertEquals("CNY", response.getItems().get(1).getTrade().getAutoDeposit().getCurrency());
+        verify(tradeMapper, times(2)).insert(any());
+        ArgumentCaptor<PortfolioCashFlowPo> flows = ArgumentCaptor.forClass(PortfolioCashFlowPo.class);
+        verify(cashFlowMapper, times(3)).insert(flows.capture());
+        assertEquals(List.of("CASH_OUT", "CASH_IN", "CASH_OUT"),
+                flows.getAllValues().stream().map(PortfolioCashFlowPo::getDirection).toList());
+        assertEquals(List.of("TRADE", "DEPOSIT", "TRADE"),
+                flows.getAllValues().stream().map(PortfolioCashFlowPo::getSource).toList());
+        assertEquals(day2, flows.getAllValues().get(1).getBusinessDate());
+        assertEquals(CashFlowService.NOTE_AUTO_SUPPLEMENT, flows.getAllValues().get(1).getNote());
+        assertEquals(new BigDecimal("0.00"), response.getItems().get(0).getCashAfter());
+        assertEquals(new BigDecimal("0.00"), response.getItems().get(1).getCashAfter());
+    }
+
+    @Test
+    void sameDayRowsAreToppedUpInLedgerOrderAndCashAfterFollowsIt() {
+        String day = LocalDate.now(MarketCalendarPolicy.SHANGHAI).minusDays(10).toString();
+        Mockito.when(cashFlowMapper.listBySilo(1L, "7", MANUAL_ID, null)).thenReturn(List.of());
+        TradeBatchCreateRequest request = new TradeBatchCreateRequest();
+        request.setItems(List.of(
+                item("A", "BUY", "100", "10", day),
+                item("A", "SELL", "100", "12", day),
+                item("B", "BUY", "100", "20", day)));
+
+        TradeBatchCreateResponse response = service.importBatch(1L, "7", request);
+
+        // 同一天三行按行号顺序记账：第 1 行买入缺 1000 补 1000；第 2 行卖出后现金 1200；第 3 行买入 2000 缺 800 补 800。
+        assertEquals(new BigDecimal("0.00"), response.getItems().get(0).getCashAfter());
+        assertEquals(new BigDecimal("1200.00"), response.getItems().get(1).getCashAfter());
+        assertEquals(new BigDecimal("0.00"), response.getItems().get(2).getCashAfter());
+        assertEquals(0, new BigDecimal("1000.000000").compareTo(response.getItems().get(0).getTrade().getAutoDeposit().getAmount()));
+        assertNull(response.getItems().get(1).getTrade().getAutoDeposit());
+        assertEquals(0, new BigDecimal("800.000000").compareTo(response.getItems().get(2).getTrade().getAutoDeposit().getAmount()));
+        // 每一行先写补记的入金再写成交自己的流水：入金 1000、成交 1、卖出、入金 800、成交 3。
+        ArgumentCaptor<PortfolioCashFlowPo> flows = ArgumentCaptor.forClass(PortfolioCashFlowPo.class);
+        verify(cashFlowMapper, times(5)).insert(flows.capture());
+        assertEquals(List.of("CASH_IN", "CASH_OUT", "CASH_IN", "CASH_IN", "CASH_OUT"),
+                flows.getAllValues().stream().map(PortfolioCashFlowPo::getDirection).toList());
     }
 
     @Test

@@ -119,6 +119,15 @@ message TradeMessage {
   string currency = 14;
   string trade_date = 15;
   string silo = 16; // 所属分仓：MANUAL / DISCIPLINE
+  // 这次入账时账上现金不足、系统自动补记的入金；没有补记时整段为空。只有保存接口的返回里带。
+  AutoDepositMessage auto_deposit = 17;
+}
+
+// 成交入账时自动补记的入金（手动分仓买入现金不够，系统按缺口补记的那一笔）。
+message AutoDepositMessage {
+  string amount = 1;   // 补记金额，等于现金缺口，最多 6 位小数，十进制字符串
+  string currency = 2; // 币种代码，和成交同币种
+  int64 flow_id = 3;   // 这笔入金在现金流水里的编号
 }
 
 message TradesCreateRequest {

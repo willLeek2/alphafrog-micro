@@ -65,6 +65,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeBatchCreateRespon
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeBatchItemResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeCreateItem;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeCreateRequest;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeAutoDeposit;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
@@ -766,6 +767,12 @@ public class PortfolioController {
                 .settleDate(parseTime(msg.getSettleDate()))
                 .note(emptyToNull(msg.getNote()))
                 .silo(emptyToNull(msg.getSilo()))
+                // 自动补记的入金：组合服务只在保存接口的返回里带这一段，没有补记时整段为空。
+                .autoDeposit(msg.hasAutoDeposit() ? TradeAutoDeposit.builder()
+                        .amount(toDecimal(msg.getAutoDeposit().getAmount()))
+                        .currency(emptyToNull(msg.getAutoDeposit().getCurrency()))
+                        .flowId(msg.getAutoDeposit().getFlowId())
+                        .build() : null)
                 .build();
     }
 
