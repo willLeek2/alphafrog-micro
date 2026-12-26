@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.portfolioservice.controller;
 
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -29,11 +30,10 @@ public class ResultSnapshotController {
             @RequestHeader("X-User-Id") String userId,
             @PathVariable("id") Long portfolioId,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
-            @RequestBody(required = false) ResultSnapshotCreateRequest request) {
-        ResultSnapshotCreateRequest body = request == null ? new ResultSnapshotCreateRequest() : request;
+            @Valid @RequestBody ResultSnapshotCreateRequest request) {
         return ResponseWrapper.success(resultSnapshotService.create(new CreateResultSnapshotCommand(
-                portfolioId, userId, body.getDate(), body.getSilo(),
-                body.getExpectedContentSha256(), idempotencyKey)));
+                portfolioId, userId, request.getDate(), request.getSilo(),
+                request.getExpectedContentSha256(), idempotencyKey)));
     }
 
     @GetMapping("/{id}/result-snapshots")
