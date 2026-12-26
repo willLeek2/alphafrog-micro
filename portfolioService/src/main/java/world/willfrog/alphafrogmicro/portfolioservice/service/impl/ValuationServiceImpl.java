@@ -69,9 +69,26 @@ public class ValuationServiceImpl implements ValuationService {
         }
         List<ValuationMath.SiloLines> parts = new ArrayList<>();
         for (PortfolioSiloPo siloPo : silos) {
-            parts.add(linesOf(portfolio, userId, siloPo, valuationDate));
+            parts.add(ledgerOf(portfolio, userId, siloPo, valuationDate).lines());
         }
         return ValuationMath.assembleParts(valuationDate.toString(), baseCurrency, parts);
+    }
+
+    @Override
+    public ManualLedger valuateManual(Long portfolioId, String userId, String dateText) {
+        PortfolioPo portfolio = portfolioMapper.findByIdAndUser(portfolioId, userId);
+        if (portfolio == null) {
+            throw new BizException(ResponseCode.DATA_NOT_FOUND, PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND);
+        }
+        LocalDate valuationDate = resolveDate(dateText);
+        PortfolioSiloPo siloPo = siloMapper.findByPortfolioAndSilo(portfolioId, PortfolioConstants.SILO_MANUAL);
+        if (siloPo == null) {
+            throw new BizException(ResponseCode.DATA_NOT_FOUND, PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND);
+        }
+        SiloLedger ledger = ledgerOf(portfolio, userId, siloPo, valuationDate);
+        ValuationResponse response = ValuationMath.assembleParts(
+                valuationDate.toString(), baseCurrencyOf(portfolio), List.of(ledger.lines()));
+        return new ManualLedger(response, ledger.trades(), ledger.cash());
     }
 
     @Override
@@ -92,8 +109,8 @@ public class ValuationServiceImpl implements ValuationService {
     }
 
     private ValuationResponse responseOf(PortfolioPo portfolio, String userId, PortfolioSiloPo silo, LocalDate valuationDate) {
-        ValuationMath.SiloLines part = linesOf(portfolio, userId, silo, valuationDate);
-        return ValuationMath.assembleParts(valuationDate.toString(), baseCurrencyOf(portfolio), List.of(part));
+        return ValuationMath.assembleParts(
+                valuationDate.toString(), baseCurrencyOf(portfolio), List.of(ledgerOf(portfolio, userId, silo, valuationDate).lines()));
     }
 
     @Override
@@ -104,10 +121,17 @@ public class ValuationServiceImpl implements ValuationService {
         return TradeAssembler.parseDate(dateText);
     }
 
-    private ValuationMath.SiloLines linesOf(PortfolioPo portfolio,
-                                            String userId,
-                                            PortfolioSiloPo silo,
-                                            LocalDate valuationDate) {
+    private record SiloLedger(
+            ValuationMath.SiloLines lines,
+            List<PortfolioTradePo> trades,
+            List<ValuationMath.CashAmount> cash
+    ) {
+    }
+
+    private SiloLedger ledgerOf(PortfolioPo portfolio,
+                                String userId,
+                                PortfolioSiloPo silo,
+                                LocalDate valuationDate) {
         List<PortfolioTradePo> trades = new ArrayList<>();
         for (PortfolioTradePo trade : tradeMapper.listAll(portfolio.getId(), userId, silo.getId())) {
             if (trade.getTradeDate() != null
@@ -133,7 +157,7 @@ public class ValuationServiceImpl implements ValuationService {
             ));
         }
         List<ValuationMath.CashAmount> cash = cashFlowService.cashAmounts(portfolio.getId(), userId, silo.getId(), valuationDate);
-        return new ValuationMath.SiloLines(silo.getSilo(), lines, cash);
+        return new SiloLedger(new ValuationMath.SiloLines(silo.getSilo(), lines, cash), trades, cash);
     }
 
     private static String baseCurrencyOf(PortfolioPo portfolio) {

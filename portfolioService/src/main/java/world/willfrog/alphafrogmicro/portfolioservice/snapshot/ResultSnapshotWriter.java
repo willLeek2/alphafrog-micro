@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.portfolioservice.snapshot;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.QueryTimeoutException;
@@ -12,7 +13,6 @@ import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioInputVersi
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.ResultSnapshotPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.ResultSnapshotStatusLogPo;
-import world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.ResultSnapshotException;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioInputVersionMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioMapper;
@@ -39,6 +39,7 @@ public class ResultSnapshotWriter {
     private final ResultSnapshotFreezeSupport freezeSupport;
     private final Clock clock;
 
+    @Autowired
     public ResultSnapshotWriter(PortfolioMapper portfolioMapper,
                                 ValuationService valuationService,
                                 ResultSnapshotMapper snapshotMapper,
@@ -70,16 +71,19 @@ public class ResultSnapshotWriter {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public ResultSnapshotPo create(CreateResultSnapshotCommand command) {
-        snapshotMapper.applyLockTimeout();
-        Long locked;
         try {
-            locked = portfolioMapper.lockActive(command.portfolioId(), command.userId());
+            return createLocked(command);
         } catch (RuntimeException ex) {
             if (isLockTimeout(ex)) {
                 throw ResultSnapshotException.conflict(ResultSnapshotCodes.ERROR_PLEASE_RETRY, "请重试");
             }
             throw ex;
         }
+    }
+
+    private ResultSnapshotPo createLocked(CreateResultSnapshotCommand command) {
+        snapshotMapper.applyLockTimeout();
+        Long locked = portfolioMapper.lockActive(command.portfolioId(), command.userId());
         if (locked == null) {
             PortfolioPo existing = portfolioMapper.findAnyByIdAndUser(command.portfolioId(), command.userId());
             if (existing != null && "archived".equals(existing.getStatus())) {
@@ -94,10 +98,9 @@ public class ResultSnapshotWriter {
         }
 
         LocalDate valuationDate = valuationService.resolveDate(command.valuationDate());
-        ValuationResponse valuation = valuationService.valuate(
-                command.portfolioId(), command.userId(), valuationDate.toString(), PortfolioConstants.SILO_MANUAL);
-        ResultSnapshotAssembler.AssembledContent assembled = freezeSupport.freeze(
-                command.portfolioId(), command.userId(), valuation, PortfolioConstants.SILO_MANUAL);
+        ValuationService.ManualLedger ledger = valuationService.valuateManual(
+                command.portfolioId(), command.userId(), valuationDate.toString());
+        ResultSnapshotAssembler.AssembledContent assembled = freezeSupport.freeze(ledger);
         String viewSha256 = FrozenInputCanonicalizer.sha256Hex(assembled.contentCanonical());
         if (!viewSha256.equals(command.expectedContentSha256())) {
             throw ResultSnapshotException.conflict(ResultSnapshotCodes.ERROR_CONTENT_CHANGED, "估值已变化，请刷新后重新确认");
@@ -153,6 +156,7 @@ public class ResultSnapshotWriter {
         po.setContentCanonical(contentCanonical);
         po.setContentSha256(contentSha256);
         po.setIdempotencyKey(command.idempotencyKey());
+        po.setCreatedAt(now);
         snapshotMapper.insert(po);
 
         if (available != null) {

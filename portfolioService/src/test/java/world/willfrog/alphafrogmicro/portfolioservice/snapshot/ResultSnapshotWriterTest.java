@@ -10,7 +10,6 @@ import org.springframework.dao.CannotAcquireLockException;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInputCanonicalizer;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioInputVersionPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioPo;
-import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioSiloPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioTradePo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.ResultSnapshotPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.ResultSnapshotStatusLogPo;
@@ -19,11 +18,8 @@ import world.willfrog.alphafrogmicro.portfolioservice.exception.ResultSnapshotEx
 import world.willfrog.alphafrogmicro.portfolioservice.ledger.ValuationMath;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioInputVersionMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioMapper;
-import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioSiloMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.ResultSnapshotMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.ResultSnapshotStatusLogMapper;
-import world.willfrog.alphafrogmicro.portfolioservice.mapper.TradeMapper;
-import world.willfrog.alphafrogmicro.portfolioservice.service.CashFlowService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 
 import java.math.BigDecimal;
@@ -58,12 +54,6 @@ class ResultSnapshotWriterTest {
     @Mock
     private PortfolioMapper portfolioMapper;
     @Mock
-    private PortfolioSiloMapper siloMapper;
-    @Mock
-    private TradeMapper tradeMapper;
-    @Mock
-    private CashFlowService cashFlowService;
-    @Mock
     private ValuationService valuationService;
     @Mock
     private ResultSnapshotMapper snapshotMapper;
@@ -78,8 +68,7 @@ class ResultSnapshotWriterTest {
     @BeforeEach
     void setUp() {
         assembler = new ResultSnapshotAssembler();
-        ResultSnapshotFreezeSupport freezeSupport = new ResultSnapshotFreezeSupport(
-                siloMapper, tradeMapper, cashFlowService, assembler);
+        ResultSnapshotFreezeSupport freezeSupport = new ResultSnapshotFreezeSupport(assembler);
         writer = new ResultSnapshotWriter(
                 portfolioMapper, valuationService, snapshotMapper, statusLogMapper, inputVersionMapper,
                 assembler, freezeSupport, CLOCK);
@@ -111,6 +100,7 @@ class ResultSnapshotWriterTest {
         assertEquals(ResultSnapshotCodes.versionChainId(PORTFOLIO_ID), saved.getVersionChainId());
         assertEquals(ResultSnapshotCodes.CATEGORY_MANUAL_TRADE_VALUATION, saved.getResultCategory());
         assertEquals(ResultSnapshotCodes.KIND_POINT_IN_TIME, saved.getResultKind());
+        assertNotNull(saved.getCreatedAt());
         assertNotNull(saved.getContentCanonical());
         assertEquals(FrozenInputCanonicalizer.sha256Hex(saved.getContentCanonical()), saved.getContentSha256());
         assertTrue(saved.getContentCanonical().contains("\"valuationDate\":\"2026-12-26\""));
@@ -162,6 +152,23 @@ class ResultSnapshotWriterTest {
     }
 
     @Test
+    void insertLockTimeoutReturnsPleaseRetry() {
+        stubLockActive();
+        stubManualFreeze(List.of(), List.of());
+        when(snapshotMapper.countByUserId(USER_ID)).thenReturn(0L);
+        when(snapshotMapper.maxVersionSeq(anyString())).thenReturn(null);
+        when(snapshotMapper.findLatestByChain(anyString())).thenReturn(null);
+        when(snapshotMapper.findAvailableByChain(anyString())).thenReturn(null);
+        when(inputVersionMapper.findByPortfolioAndHash(eq(PORTFOLIO_ID), anyString())).thenReturn(null);
+        when(inputVersionMapper.maxVersionNo(PORTFOLIO_ID)).thenReturn(null);
+        when(snapshotMapper.insert(any())).thenThrow(new CannotAcquireLockException("lock_timeout"));
+
+        ResultSnapshotException ex = assertThrows(ResultSnapshotException.class,
+                () -> writer.create(command(expectedHash(List.of(), List.of()))));
+        assertEquals(ResultSnapshotCodes.ERROR_PLEASE_RETRY, ex.getErrorCode());
+    }
+
+    @Test
     void hashMismatchReturnsContentChanged() {
         stubLockActive();
         stubManualFreeze(List.of(), List.of());
@@ -206,11 +213,8 @@ class ResultSnapshotWriterTest {
 
     private void stubManualFreeze(List<PortfolioTradePo> trades, List<ValuationMath.CashAmount> cash) {
         when(valuationService.resolveDate(VALUATION_DATE)).thenReturn(LocalDate.parse(VALUATION_DATE));
-        when(valuationService.valuate(PORTFOLIO_ID, USER_ID, VALUATION_DATE, "MANUAL")).thenReturn(valuation());
-        when(siloMapper.findByPortfolioAndSilo(PORTFOLIO_ID, "MANUAL")).thenReturn(manualSilo());
-        when(tradeMapper.listAll(PORTFOLIO_ID, USER_ID, SILO_ID)).thenReturn(trades);
-        when(cashFlowService.cashAmounts(PORTFOLIO_ID, USER_ID, SILO_ID, LocalDate.parse(VALUATION_DATE)))
-                .thenReturn(cash);
+        when(valuationService.valuateManual(PORTFOLIO_ID, USER_ID, VALUATION_DATE))
+                .thenReturn(new ValuationService.ManualLedger(valuation(), trades, cash));
     }
 
     private CreateResultSnapshotCommand command(String expectedHash) {
@@ -225,15 +229,6 @@ class ResultSnapshotWriterTest {
 
     private static List<ResultSnapshotAssembler.SiloCash> cash(String amount) {
         return List.of(new ResultSnapshotAssembler.SiloCash("MANUAL", "CNY", new BigDecimal(amount)));
-    }
-
-    private static PortfolioSiloPo manualSilo() {
-        PortfolioSiloPo silo = new PortfolioSiloPo();
-        silo.setId(SILO_ID);
-        silo.setPortfolioId(PORTFOLIO_ID);
-        silo.setUserId(USER_ID);
-        silo.setSilo("MANUAL");
-        return silo;
     }
 
     private static PortfolioTradePo buyTrade() {

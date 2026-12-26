@@ -5,7 +5,7 @@ import lombok.Data;
 
 @Data
 public class ResultSnapshotCreateRequest {
-    /** 估值日期，格式 yyyy-MM-dd；省略时按估值服务默认日期。 */
+    /** 估值日期，必填，格式 yyyy-MM-dd。 */
     @Size(max = 10)
     private String date;
 

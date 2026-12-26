@@ -16,6 +16,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloServi
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
+import world.willfrog.alphafrogmicro.portfolioservice.constants.PortfolioConstants;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.ResultSnapshotException;
 import world.willfrog.alphafrogmicro.portfolioservice.snapshot.CreateResultSnapshotCommand;
 import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotFreezeSupport;
@@ -259,11 +260,15 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     @Override
     public world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse valuation(ValuationRequest request) {
         return call(() -> {
-            world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse dto = valuationService.valuate(
-                    request.getPortfolioId(), request.getUserId(), request.getDate(), request.getSilo());
-            freezeSupport.attachViewHashIfManual(
-                    request.getPortfolioId(), request.getUserId(), request.getSilo(), dto);
-            return toValuationProto(dto);
+            String silo = PortfolioSiloService.normalizeOptionalSilo(request.getSilo());
+            if (PortfolioConstants.SILO_MANUAL.equals(silo)) {
+                ValuationService.ManualLedger ledger = valuationService.valuateManual(
+                        request.getPortfolioId(), request.getUserId(), request.getDate());
+                freezeSupport.attachViewHash(ledger);
+                return toValuationProto(ledger.response());
+            }
+            return toValuationProto(valuationService.valuate(
+                    request.getPortfolioId(), request.getUserId(), request.getDate(), request.getSilo()));
         });
     }
 

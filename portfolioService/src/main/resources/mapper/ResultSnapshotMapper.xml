@@ -42,11 +42,11 @@
         INSERT INTO alphafrog_result_snapshot
         (user_id, portfolio_id, result_no, result_category, result_kind, version_chain_id,
          version_seq, status, status_changed_at, attempt_no, portfolio_version, portfolio_input_hash,
-         content_canonical, content_sha256, idempotency_key, superseded_by_snapshot_id)
+         content_canonical, content_sha256, idempotency_key, superseded_by_snapshot_id, created_at)
         VALUES
         (#{userId}, #{portfolioId}, #{resultNo}, #{resultCategory}, #{resultKind}, #{versionChainId},
          #{versionSeq}, #{status}, #{statusChangedAt}, #{attemptNo}, #{portfolioVersion}, #{portfolioInputHash},
-         #{contentCanonical}, #{contentSha256}, #{idempotencyKey}, #{supersededBySnapshotId})
+         #{contentCanonical}, #{contentSha256}, #{idempotencyKey}, #{supersededBySnapshotId}, #{createdAt})
     </insert>
 
     <select id="findByIdAndPortfolioAndUser" resultMap="ResultSnapshotResultMap">

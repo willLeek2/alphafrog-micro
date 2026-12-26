@@ -9,7 +9,9 @@ import world.willfrog.alphafrogmicro.portfolioservice.domain.ResultSnapshotPo;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.ResultSnapshotResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.ResultSnapshotException;
+import world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioMapper;
 import world.willfrog.alphafrogmicro.portfolioservice.mapper.ResultSnapshotMapper;
+import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -20,20 +22,35 @@ public class ResultSnapshotService {
 
     private final ResultSnapshotFacade facade;
     private final ResultSnapshotMapper snapshotMapper;
+    private final PortfolioMapper portfolioMapper;
+    private final ValuationService valuationService;
 
-    public ResultSnapshotService(ResultSnapshotFacade facade, ResultSnapshotMapper snapshotMapper) {
+    public ResultSnapshotService(ResultSnapshotFacade facade,
+                                 ResultSnapshotMapper snapshotMapper,
+                                 PortfolioMapper portfolioMapper,
+                                 ValuationService valuationService) {
         this.facade = facade;
         this.snapshotMapper = snapshotMapper;
+        this.portfolioMapper = portfolioMapper;
+        this.valuationService = valuationService;
     }
 
     public ResultSnapshotResponse create(CreateResultSnapshotCommand command) {
         validateCreate(command);
-        return toResponse(facade.create(command), true);
+        String date = valuationService.resolveDate(command.valuationDate()).toString();
+        CreateResultSnapshotCommand normalized = new CreateResultSnapshotCommand(
+                command.portfolioId(),
+                command.userId(),
+                date,
+                command.silo(),
+                command.expectedContentSha256(),
+                command.idempotencyKey());
+        return toResponse(facade.create(normalized), true);
     }
 
     private static void validateCreate(CreateResultSnapshotCommand command) {
         String key = command.idempotencyKey();
-        if (key == null || key.isBlank() || key.length() > 128) {
+        if (key == null || key.isBlank() || key.codePointCount(0, key.length()) > 128) {
             throw ResultSnapshotException.badRequest("参数格式错误");
         }
         if (!PortfolioConstants.SILO_MANUAL.equals(command.silo())) {
@@ -49,11 +66,25 @@ public class ResultSnapshotService {
     }
 
     public PageResult<ResultSnapshotResponse> list(Long portfolioId, String userId, int page, int size) {
-        int pageNum = Math.max(page, PortfolioConstants.DEFAULT_PAGE);
-        int pageSize = Math.min(Math.max(size, 1), PortfolioConstants.MAX_PAGE_SIZE);
-        int offset = (pageNum - 1) * pageSize;
-        List<ResultSnapshotPo> rows = snapshotMapper.listByPortfolio(portfolioId, userId, offset, pageSize);
+        if (portfolioMapper.findAnyByIdAndUser(portfolioId, userId) == null) {
+            throw ResultSnapshotException.notFound("组合不存在");
+        }
+        int pageNum = page <= 0 ? PortfolioConstants.DEFAULT_PAGE : page;
+        int pageSize = size <= 0
+                ? PortfolioConstants.DEFAULT_SIZE
+                : Math.min(size, PortfolioConstants.MAX_PAGE_SIZE);
+        long offsetLong = (long) (pageNum - 1) * pageSize;
         long total = snapshotMapper.countByPortfolio(portfolioId, userId);
+        if (offsetLong > Integer.MAX_VALUE) {
+            return PageResult.<ResultSnapshotResponse>builder()
+                    .items(List.of())
+                    .total(total)
+                    .page(pageNum)
+                    .size(pageSize)
+                    .build();
+        }
+        List<ResultSnapshotPo> rows = snapshotMapper.listByPortfolio(
+                portfolioId, userId, (int) offsetLong, pageSize);
         List<ResultSnapshotResponse> items = new ArrayList<>();
         for (ResultSnapshotPo row : rows) {
             items.add(toResponse(row, false));
