@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.alphafrogmicro.portfolioservice.mapper.ResultSnapshotMapper">
+
+    <resultMap id="ResultSnapshotResultMap"
+               type="world.willfrog.alphafrogmicro.portfolioservice.domain.ResultSnapshotPo">
+        <id property="id" column="id"/>
+        <result property="userId" column="user_id"/>
+        <result property="portfolioId" column="portfolio_id"/>
+        <result property="resultNo" column="result_no"/>
+        <result property="resultCategory" column="result_category"/>
+        <result property="resultKind" column="result_kind"/>
+        <result property="versionChainId" column="version_chain_id"/>
+        <result property="versionSeq" column="version_seq"/>
+        <result property="status" column="status"/>
+        <result property="statusChangedAt" column="status_changed_at"/>
+        <result property="attemptNo" column="attempt_no"/>
+        <result property="portfolioVersion" column="portfolio_version"/>
+        <result property="portfolioInputHash" column="portfolio_input_hash"/>
+        <result property="contentCanonical" column="content_canonical"/>
+        <result property="contentSha256" column="content_sha256"/>
+        <result property="idempotencyKey" column="idempotency_key"/>
+        <result property="supersededBySnapshotId" column="superseded_by_snapshot_id"/>
+        <result property="createdAt" column="created_at"/>
+        <result property="updatedAt" column="updated_at"/>
+    </resultMap>
+
+    <sql id="BaseColumns">
+        id, user_id, portfolio_id, result_no, result_category, result_kind, version_chain_id,
+        version_seq, status, status_changed_at, attempt_no, portfolio_version, portfolio_input_hash,
+        content_canonical, content_sha256, idempotency_key, superseded_by_snapshot_id,
+        created_at, updated_at
+    </sql>
+
+    <select id="applyLockTimeout" resultType="string">
+        SELECT set_config('lock_timeout', '5s', true)
+    </select>
+
+    <insert id="insert" parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.ResultSnapshotPo"
+            useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_result_snapshot
+        (user_id, portfolio_id, result_no, result_category, result_kind, version_chain_id,
+         version_seq, status, status_changed_at, attempt_no, portfolio_version, portfolio_input_hash,
+         content_canonical, content_sha256, idempotency_key, superseded_by_snapshot_id)
+        VALUES
+        (#{userId}, #{portfolioId}, #{resultNo}, #{resultCategory}, #{resultKind}, #{versionChainId},
+         #{versionSeq}, #{status}, #{statusChangedAt}, #{attemptNo}, #{portfolioVersion}, #{portfolioInputHash},
+         #{contentCanonical}, #{contentSha256}, #{idempotencyKey}, #{supersededBySnapshotId})
+    </insert>
+
+    <select id="findByIdAndPortfolioAndUser" resultMap="ResultSnapshotResultMap">
+        SELECT <include refid="BaseColumns"/>
+        FROM alphafrog_result_snapshot
+        WHERE id = #{id}
+          AND portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+        LIMIT 1
+    </select>
+
+    <select id="findByIdempotencyKey" resultMap="ResultSnapshotResultMap">
+        SELECT <include refid="BaseColumns"/>
+        FROM alphafrog_result_snapshot
+        WHERE user_id = #{userId}
+          AND portfolio_id = #{portfolioId}
+          AND idempotency_key = #{idempotencyKey}
+        LIMIT 1
+    </select>
+
+    <select id="countByUserId" resultType="long">
+        SELECT COUNT(1)
+        FROM alphafrog_result_snapshot
+        WHERE user_id = #{userId}
+    </select>
+
+    <select id="maxVersionSeq" resultType="java.lang.Integer">
+        SELECT MAX(version_seq)
+        FROM alphafrog_result_snapshot
+        WHERE version_chain_id = #{versionChainId}
+    </select>
+
+    <select id="countByChain" resultType="long">
+        SELECT COUNT(1)
+        FROM alphafrog_result_snapshot
+        WHERE version_chain_id = #{versionChainId}
+    </select>
+
+    <select id="findAvailableByChain" resultMap="ResultSnapshotResultMap">
+        SELECT <include refid="BaseColumns"/>
+        FROM alphafrog_result_snapshot
+        WHERE version_chain_id = #{versionChainId}
+          AND status = 'AVAILABLE'
+        LIMIT 1
+    </select>
+
+    <select id="findLatestByChain" resultMap="ResultSnapshotResultMap">
+        SELECT <include refid="BaseColumns"/>
+        FROM alphafrog_result_snapshot
+        WHERE version_chain_id = #{versionChainId}
+        ORDER BY version_seq DESC, id DESC
+        LIMIT 1
+    </select>
+
+    <select id="listByPortfolio" resultMap="ResultSnapshotResultMap">
+        SELECT <include refid="BaseColumns"/>
+        FROM alphafrog_result_snapshot
+        WHERE portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+        ORDER BY created_at DESC, id DESC
+        OFFSET #{offset}
+        LIMIT #{limit}
+    </select>
+
+    <select id="countByPortfolio" resultType="long">
+        SELECT COUNT(1)
+        FROM alphafrog_result_snapshot
+        WHERE portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+    </select>
+
+    <update id="demoteAvailable">
+        UPDATE alphafrog_result_snapshot
+        SET status = #{toStatus},
+            status_changed_at = #{statusChangedAt},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND status = 'AVAILABLE'
+    </update>
+
+    <update id="setSupersededBySnapshotId">
+        UPDATE alphafrog_result_snapshot
+        SET superseded_by_snapshot_id = #{supersededBySnapshotId},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+    </update>
+</mapper>

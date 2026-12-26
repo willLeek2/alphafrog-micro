@@ -23,6 +23,8 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportSe
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.impl.PortfolioMetricsServiceImpl;
+import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotFreezeSupport;
+import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotService;
 
 import java.time.LocalDate;
 import java.util.LinkedHashMap;
@@ -55,6 +57,10 @@ class PortfolioDubboMetricsTest {
     private CashFlowService cashFlowService;
     @Mock
     private TradeBatchImportService tradeBatchImportService;
+    @Mock
+    private ResultSnapshotService resultSnapshotService;
+    @Mock
+    private ResultSnapshotFreezeSupport freezeSupport;
 
     private PortfolioDubboServiceImpl dubboService;
 
@@ -69,7 +75,9 @@ class PortfolioDubboMetricsTest {
                 marketQuotePort,
                 siloService,
                 cashFlowService,
-                tradeBatchImportService);
+                tradeBatchImportService,
+                resultSnapshotService,
+                freezeSupport);
     }
 
     @Test

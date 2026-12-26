@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.alphafrogmicro.portfolioservice.mapper.ResultSnapshotStatusLogMapper">
+
+    <insert id="insert"
+            parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.ResultSnapshotStatusLogPo"
+            useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_result_snapshot_status_log
+        (snapshot_id, user_id, from_status, to_status, reason)
+        VALUES
+        (#{snapshotId}, #{userId}, #{fromStatus}, #{toStatus}, #{reason})
+    </insert>
+</mapper>

@@ -45,6 +45,11 @@ import world.willfrog.alphafrogmicro.portfolio.idl.TradesListRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesListResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.UpdatePortfolioRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.UpdateTradeRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.CreateResultSnapshotRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.GetResultSnapshotRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListResultSnapshotsRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListResultSnapshotsResponse;
+import world.willfrog.alphafrogmicro.portfolio.idl.ResultSnapshotMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.ValuationPositionMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.ValuationRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
@@ -66,8 +71,14 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeBatchItemResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeCreateItem;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeCreateRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.ResultSnapshotCreateRequest;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.ResultSnapshotResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse;
+import world.willfrog.alphafrogmicro.frontend.portfolio.ResultSnapshotIntegrity;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -80,6 +91,7 @@ import java.util.List;
 @RequiredArgsConstructor
 @Slf4j
 public class PortfolioController {
+    private static final ObjectMapper SNAPSHOT_MAPPER = new ObjectMapper();
 
     @DubboReference(timeout = 30000)
     private PortfolioDubboService portfolioDubboService;
@@ -569,7 +581,7 @@ public class PortfolioController {
                     .setSilo(nvl(silo))
                     .build();
             world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse response = portfolioDubboService.valuation(req);
-            return ResponseWrapper.success(toValuationResponse(response));
+            return ResponseWrapper.success(toValuationResponse(response, silo));
         } catch (RpcException e) {
             return handleRpcError(e, "估值");
         } catch (Exception e) {
@@ -601,6 +613,94 @@ public class PortfolioController {
             return handleMetricsRpcError(e);
         } catch (Exception e) {
             return handleError(e, "收益指标");
+        }
+    }
+
+    @PostMapping("/{id}/result-snapshots")
+    public ResponseWrapper<ResultSnapshotResponse> createResultSnapshot(
+            Authentication authentication,
+            @PathVariable("id") Long portfolioId,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @RequestBody(required = false) ResultSnapshotCreateRequest request) {
+        String userId = resolveUserId(authentication);
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        ResultSnapshotCreateRequest body = request == null ? new ResultSnapshotCreateRequest() : request;
+        try {
+            ResultSnapshotMessage response = portfolioDubboService.createResultSnapshot(
+                    CreateResultSnapshotRequest.newBuilder()
+                            .setUserId(userId)
+                            .setPortfolioId(portfolioId)
+                            .setDate(nvl(body.getDate()))
+                            .setSilo(nvl(body.getSilo()))
+                            .setExpectedContentSha256(nvl(body.getExpectedContentSha256()))
+                            .setIdempotencyKey(nvl(idempotencyKey))
+                            .build());
+            return toVerifiedSnapshot(response);
+        } catch (RpcException e) {
+            return handleRpcError(e, "保存结果");
+        } catch (Exception e) {
+            return handleError(e, "保存结果");
+        }
+    }
+
+    @GetMapping("/{id}/result-snapshots")
+    public ResponseWrapper<PageResult<ResultSnapshotResponse>> listResultSnapshots(
+            Authentication authentication,
+            @PathVariable("id") Long portfolioId,
+            @RequestParam(value = "page", defaultValue = "1") int page,
+            @RequestParam(value = "size", defaultValue = "20") int size) {
+        String userId = resolveUserId(authentication);
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            ListResultSnapshotsResponse response = portfolioDubboService.listResultSnapshots(
+                    ListResultSnapshotsRequest.newBuilder()
+                            .setUserId(userId)
+                            .setPortfolioId(portfolioId)
+                            .setPage(page)
+                            .setSize(size)
+                            .build());
+            List<ResultSnapshotResponse> items = new ArrayList<>();
+            for (ResultSnapshotMessage item : response.getItemsList()) {
+                items.add(toSnapshotListItem(item));
+            }
+            return ResponseWrapper.success(PageResult.<ResultSnapshotResponse>builder()
+                    .items(items)
+                    .total(response.getTotal())
+                    .page(response.getPage())
+                    .size(response.getSize())
+                    .build());
+        } catch (RpcException e) {
+            return handleRpcError(e, "查询已保存结果");
+        } catch (Exception e) {
+            return handleError(e, "查询已保存结果");
+        }
+    }
+
+    @GetMapping("/{id}/result-snapshots/{snapshotId}")
+    public ResponseWrapper<ResultSnapshotResponse> getResultSnapshot(
+            Authentication authentication,
+            @PathVariable("id") Long portfolioId,
+            @PathVariable("snapshotId") Long snapshotId) {
+        String userId = resolveUserId(authentication);
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            ResultSnapshotMessage response = portfolioDubboService.getResultSnapshot(
+                    GetResultSnapshotRequest.newBuilder()
+                            .setUserId(userId)
+                            .setPortfolioId(portfolioId)
+                            .setSnapshotId(snapshotId)
+                            .build());
+            return toVerifiedSnapshot(response);
+        } catch (RpcException e) {
+            return handleRpcError(e, "打开已保存结果");
+        } catch (Exception e) {
+            return handleError(e, "打开已保存结果");
         }
     }
 
@@ -769,7 +869,8 @@ public class PortfolioController {
                 .build();
     }
 
-    private ValuationResponse toValuationResponse(world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse response) {
+    private ValuationResponse toValuationResponse(world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse response,
+                                                  String requestedSilo) {
         boolean mixed = response.getMultiCurrencyMixed();
         List<ValuationResponse.CurrencyTotal> totals = new ArrayList<>();
         for (world.willfrog.alphafrogmicro.portfolio.idl.CurrencyValuationTotal total : response.getCurrencyTotalsList()) {
@@ -794,6 +895,7 @@ public class PortfolioController {
                 .cashBalance(mixed ? null : toDecimal(response.getCashBalance()))
                 .netValue(mixed ? null : toDecimal(response.getNetValue()))
                 .silo(emptyToNull(response.getSilo()))
+                .viewContentSha256("MANUAL".equals(requestedSilo) ? emptyToNull(response.getViewContentSha256()) : null)
                 .currencyTotals(totals)
                 .positions(toValuationPositions(response.getPositionsList()))
                 .build();
@@ -873,6 +975,44 @@ public class PortfolioController {
                 .build();
     }
 
+    private ResponseWrapper<ResultSnapshotResponse> toVerifiedSnapshot(ResultSnapshotMessage msg) {
+        try {
+            JsonNode node = ResultSnapshotIntegrity.parseAfterHashCheck(
+                    msg.getContentCanonical(), msg.getContentSha256());
+            return ResponseWrapper.success(toSnapshotResponse(msg, node, true));
+        } catch (IllegalStateException ex) {
+            ResponseWrapper<ResultSnapshotResponse> body = ResponseWrapper.error(
+                    ResponseCode.BUSINESS_ERROR, "结果内容校验失败，无法打开");
+            body.setErrorCode("CONTENT_HASH_MISMATCH");
+            return body;
+        }
+    }
+
+    private ResultSnapshotResponse toSnapshotListItem(ResultSnapshotMessage msg) {
+        return toSnapshotResponse(msg, null, false);
+    }
+
+    private ResultSnapshotResponse toSnapshotResponse(ResultSnapshotMessage msg,
+                                                      JsonNode content,
+                                                      boolean includeContent) {
+        return ResultSnapshotResponse.builder()
+                .id(msg.getId())
+                .portfolioId(msg.getPortfolioId())
+                .resultNo(emptyToNull(msg.getResultNo()))
+                .status(emptyToNull(msg.getStatus()))
+                .versionSeq(msg.getVersionSeq())
+                .portfolioVersion(msg.getPortfolioVersion())
+                .dataCutoffAt(emptyToNull(msg.getDataCutoffAt()))
+                .contentSha256(emptyToNull(msg.getContentSha256()))
+                .portfolioInputHash(emptyToNull(msg.getPortfolioInputHash()))
+                .silo(emptyToNull(msg.getSilo()))
+                .createdAt(parseTime(msg.getCreatedAt()))
+                .integrityOk(msg.getIntegrityOk())
+                .contentCanonical(includeContent ? emptyToNull(msg.getContentCanonical()) : null)
+                .content(includeContent && content != null ? SNAPSHOT_MAPPER.convertValue(content, Object.class) : null)
+                .build();
+    }
+
     private <T> ResponseWrapper<T> handleMetricsRpcError(RpcException e) {
         String message = e.getMessage() == null ? "" : e.getMessage();
         String[] payload = PortfolioRpcMarkers.parseBizPayload(message);
@@ -907,7 +1047,11 @@ public class PortfolioController {
         if (payload != null) {
             try {
                 int code = Integer.parseInt(payload[0]);
-                return ResponseWrapper.error(ResponseCode.getByCode(code), payload[1]);
+                ResponseWrapper<T> body = ResponseWrapper.error(ResponseCode.getByCode(code), payload[1]);
+                if (payload.length > 2 && payload[2] != null && !payload[2].isBlank()) {
+                    body.setErrorCode(payload[2]);
+                }
+                return body;
             } catch (NumberFormatException ignored) {
                 log.error("{}失败: {}", action, e.getMessage());
                 return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");

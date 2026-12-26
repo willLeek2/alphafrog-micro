@@ -17,18 +17,26 @@ public final class PortfolioRpcMarkers {
     // "java.util.concurrent.ExecutionException: org.apache.dubbo.rpc.StatusRpcException: UNKNOWN : PF400 ..."。
     // 因此用 find() 在整段消息里定位，而不是要求整串从 PF 开头。
     private static final Pattern BIZ_PAYLOAD = Pattern.compile(
-            "(?:^|[A-Z_]+\\s*:\\s*)" + Pattern.quote(BIZ_PREFIX) + "(\\d+)\\s+(.*)$",
+            "(?:^|[A-Z_]+\\s*:\\s*)" + Pattern.quote(BIZ_PREFIX) + "(\\d+)(?:\\|([A-Z0-9_]+))?\\s+(.*)$",
             Pattern.DOTALL);
 
     private PortfolioRpcMarkers() {
     }
 
     public static String formatBizPayload(int code, String userMessage) {
-        return BIZ_PREFIX + code + " " + encodeUserMessage(userMessage == null ? "" : userMessage);
+        return formatBizPayload(code, null, userMessage);
+    }
+
+    public static String formatBizPayload(int code, String errorCode, String userMessage) {
+        String head = BIZ_PREFIX + code;
+        if (errorCode != null && !errorCode.isBlank()) {
+            head = head + "|" + errorCode;
+        }
+        return head + " " + encodeUserMessage(userMessage == null ? "" : userMessage);
     }
 
     /**
-     * @return [错误码, 提示文案]，找不到业务前缀时返回 null
+     * @return [数字错误码, 提示文案, 业务错误码]，找不到业务前缀时返回 null；没有业务错误码时第三项为空字符串
      */
     public static String[] parseBizPayload(String message) {
         if (message == null || message.isBlank()) {
@@ -38,7 +46,8 @@ public final class PortfolioRpcMarkers {
         if (!matcher.find()) {
             return null;
         }
-        return new String[] { matcher.group(1), decodeUserMessage(matcher.group(2).trim()) };
+        String errorCode = matcher.group(2) == null ? "" : matcher.group(2);
+        return new String[] { matcher.group(1), decodeUserMessage(matcher.group(3).trim()), errorCode };
     }
 
     /**

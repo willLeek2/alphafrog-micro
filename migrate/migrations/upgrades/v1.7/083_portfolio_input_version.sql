@@ -20,4 +20,4 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_portfolio_input_version_no
     ON alphafrog_portfolio_input_version (portfolio_id, version_no);
 
 COMMENT ON TABLE alphafrog_portfolio_input_version IS
-    '组合回测输入版本。哈希相同则复用 version_no，不同则加一。';
+    '组合估值输入版本。哈希相同则复用 version_no，不同则加一。';

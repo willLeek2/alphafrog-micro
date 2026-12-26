@@ -16,10 +16,18 @@ import world.willfrog.alphafrogmicro.portfolioservice.calculation.InvalidCalcula
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.LotSizeRejectedException;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.UnsupportedCalculationObjectException;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
+import world.willfrog.alphafrogmicro.portfolioservice.exception.ResultSnapshotException;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    @ExceptionHandler(ResultSnapshotException.class)
+    public ResponseWrapper<Void> handleResultSnapshotException(ResultSnapshotException ex) {
+        ResponseWrapper<Void> body = ResponseWrapper.error(ex.getCode(), ex.getMessage());
+        body.setErrorCode(ex.getErrorCode());
+        return body;
+    }
 
     @ExceptionHandler(BizException.class)
     public ResponseWrapper<Void> handleBizException(BizException ex) {

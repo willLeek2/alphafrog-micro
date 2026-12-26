@@ -22,6 +22,8 @@ public class ValuationResponse {
     private BigDecimal netValue;
     /** 按单个分仓查询时的分仓取值；按组合合计查询时为空。 */
     private String silo;
+    /** 仅手动分仓估值返回：冻结原文在组合版本为 0 时的 SHA-256。 */
+    private String viewContentSha256;
     private List<CurrencyTotal> currencyTotals;
     private List<ValuationPosition> positions;
 

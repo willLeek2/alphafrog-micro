@@ -1,7 +1,7 @@
 """v1.7 组合计算结果快照迁移脚本的静态检查。
 
-本机不连数据库。校验 080–085 号段、升级脚本不写事务控制语句、回退脚本带 BEGIN/COMMIT、
-唯一索引写法，以及 version_manifest.json 不被改动。
+本机不连数据库。校验这一版升级序列 080、081、083、085，升级脚本不写事务控制语句、回退脚本带 BEGIN/COMMIT、
+唯一索引写法，以及 version_manifest.json 不被改动。082 与 084 不在这一版序列里。
 """
 
 from __future__ import annotations
@@ -23,10 +23,12 @@ VERSION_DIR = "v1.7"
 SNAPSHOT_SCRIPTS = (
     "080_result_snapshot_table.sql",
     "081_result_snapshot_status_log.sql",
-    "082_temporary_result.sql",
     "083_portfolio_input_version.sql",
-    "084_backtest_run_calculation_rules.sql",
     "085_result_snapshot_indexes.sql",
+)
+HELD_OUT_SCRIPTS = (
+    "082_temporary_result.sql",
+    "084_backtest_run_calculation_rules.sql",
 )
 FILENAME = re.compile(r"^(\d{3})_([a-z0-9_]+)\.sql$")
 FORBIDDEN = ("BEGIN;", "COMMIT;", "ROLLBACK;", "\\")
@@ -89,11 +91,16 @@ class V17ResultSnapshotMigrationTest(unittest.TestCase):
 
     def test_rollback_drops_in_reverse_dependency_order(self):
         self.assertIn("DROP INDEX IF EXISTS", self._rollback_path("085_result_snapshot_indexes.sql").read_text(encoding="utf-8"))
-        self.assertIn("DROP COLUMN IF EXISTS", self._rollback_path("084_backtest_run_calculation_rules.sql").read_text(encoding="utf-8"))
         self.assertIn("DROP TABLE IF EXISTS alphafrog_portfolio_input_version", self._rollback_path("083_portfolio_input_version.sql").read_text(encoding="utf-8"))
-        self.assertIn("DROP TABLE IF EXISTS alphafrog_temporary_result", self._rollback_path("082_temporary_result.sql").read_text(encoding="utf-8"))
         self.assertIn("DROP TABLE IF EXISTS alphafrog_result_snapshot_status_log", self._rollback_path("081_result_snapshot_status_log.sql").read_text(encoding="utf-8"))
         self.assertIn("DROP TABLE IF EXISTS alphafrog_result_snapshot", self._rollback_path("080_result_snapshot_table.sql").read_text(encoding="utf-8"))
+
+    def test_held_out_scripts_are_not_in_upgrade_dir(self):
+        for name in HELD_OUT_SCRIPTS:
+            self.assertFalse(
+                self._upgrade_path(name).is_file(),
+                f"{name} 不得留在这一版升级目录",
+            )
 
     def test_planner_includes_scripts_from_v16(self):
         planner = MigrationPlanner(MANIFEST_PATH, MIGRATIONS_DIR)
@@ -104,6 +111,8 @@ class V17ResultSnapshotMigrationTest(unittest.TestCase):
             script = next(migration for migration in migrations if migration.filename == name)
             self.assertEqual("v1.7", script.module)
             self.assertTrue(script.checksum)
+        for name in HELD_OUT_SCRIPTS:
+            self.assertNotIn(name, filenames, f"{name} 不得进入这一版升级计划")
 
     def test_manifest_does_not_contain_v17(self):
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -135,13 +144,9 @@ class V17ResultSnapshotMigrationTest(unittest.TestCase):
         self.assertIn("content_canonical TEXT NOT NULL", text)
         self.assertIn("content_sha256 VARCHAR(64) NOT NULL", text)
         self.assertNotIn("ON DELETE CASCADE", text)
-
-    def test_run_calculation_columns_allow_null(self):
-        text = self._upgrade_path("084_backtest_run_calculation_rules.sql").read_text(encoding="utf-8")
-        self.assertIn("ADD COLUMN IF NOT EXISTS calculation_rule_json TEXT", text)
-        self.assertIn("ADD COLUMN IF NOT EXISTS calculation_rebalance_rule TEXT", text)
-        self.assertIn("ADD COLUMN IF NOT EXISTS calculation_benchmark_symbol VARCHAR(64)", text)
-        self.assertNotIn("NOT NULL", text)
+        self.assertNotIn("source_run_id", text)
+        self.assertNotIn("temporary_result_id", text)
+        self.assertNotIn("source_result_hash", text)
 
 
 if __name__ == "__main__":

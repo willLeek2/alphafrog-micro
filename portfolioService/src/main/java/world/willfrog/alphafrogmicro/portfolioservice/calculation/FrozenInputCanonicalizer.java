@@ -18,7 +18,7 @@ import java.util.TreeMap;
 public final class FrozenInputCanonicalizer {
     public static final DateTimeFormatter DECISION_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssxxx");
 
-    private static final Comparator<String> CODE_POINT_ORDER = FrozenInputCanonicalizer::compareCodePoints;
+    public static final Comparator<String> CODE_POINT_ORDER = FrozenInputCanonicalizer::compareCodePoints;
     private static final Comparator<FrozenInput.FrozenRuleVersion> RANK_ORDER =
             Comparator.comparingInt(FrozenInput.FrozenRuleVersion::rank);
     private static final Comparator<FrozenInput.FrozenTarget> TARGET_ORDER =
@@ -166,6 +166,14 @@ public final class FrozenInputCanonicalizer {
         return writeObject(fields);
     }
 
+    public static String writeEncodedObject(Map<String, String> encodedFields) {
+        return writeObject(encodedFields);
+    }
+
+    public static String quoted(String raw) {
+        return quote(nullToEmpty(raw));
+    }
+
     private static String writeObject(Map<String, String> encodedFields) {
         StringBuilder sb = new StringBuilder();
         sb.append('{');
@@ -240,21 +248,21 @@ public final class FrozenInputCanonicalizer {
         return formatOffsetDateTime(input.decisionTime());
     }
 
-    static String formatWeight(BigDecimal weight) {
+    public static String formatWeight(BigDecimal weight) {
         if (weight == null) {
             return "0.00";
         }
         return weight.setScale(2, RoundingMode.HALF_UP).toPlainString();
     }
 
-    static String formatAmount(BigDecimal amount) {
+    public static String formatAmount(BigDecimal amount) {
         if (amount == null) {
             return "0";
         }
         return amount.setScale(2, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
     }
 
-    static String formatRate(BigDecimal rate) {
+    public static String formatRate(BigDecimal rate) {
         if (rate == null) {
             return "0";
         }
@@ -265,7 +273,7 @@ public final class FrozenInputCanonicalizer {
         return stripped.toPlainString();
     }
 
-    static String formatQuantity(BigDecimal quantity) {
+    public static String formatQuantity(BigDecimal quantity) {
         return quantity.stripTrailingZeros().toBigIntegerExact().toString();
     }
 

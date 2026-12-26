@@ -16,6 +16,10 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloServi
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
+import world.willfrog.alphafrogmicro.portfolioservice.exception.ResultSnapshotException;
+import world.willfrog.alphafrogmicro.portfolioservice.snapshot.CreateResultSnapshotCommand;
+import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotFreezeSupport;
+import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotService;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -39,6 +43,8 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     private final PortfolioSiloService siloService;
     private final CashFlowService cashFlowService;
     private final TradeBatchImportService tradeBatchImportService;
+    private final ResultSnapshotService resultSnapshotService;
+    private final ResultSnapshotFreezeSupport freezeSupport;
 
     public PortfolioDubboServiceImpl(PortfolioService portfolioService,
                                      HoldingService holdingService,
@@ -48,7 +54,9 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                                      MarketQuotePort marketQuotePort,
                                      PortfolioSiloService siloService,
                                      CashFlowService cashFlowService,
-                                     TradeBatchImportService tradeBatchImportService) {
+                                     TradeBatchImportService tradeBatchImportService,
+                                     ResultSnapshotService resultSnapshotService,
+                                     ResultSnapshotFreezeSupport freezeSupport) {
         this.portfolioService = portfolioService;
         this.holdingService = holdingService;
         this.tradeService = tradeService;
@@ -58,6 +66,8 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
         this.siloService = siloService;
         this.cashFlowService = cashFlowService;
         this.tradeBatchImportService = tradeBatchImportService;
+        this.resultSnapshotService = resultSnapshotService;
+        this.freezeSupport = freezeSupport;
     }
 
     @Override
@@ -248,8 +258,13 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
 
     @Override
     public world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse valuation(ValuationRequest request) {
-        return call(() -> toValuationProto(valuationService.valuate(
-                request.getPortfolioId(), request.getUserId(), request.getDate(), request.getSilo())));
+        return call(() -> {
+            world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse dto = valuationService.valuate(
+                    request.getPortfolioId(), request.getUserId(), request.getDate(), request.getSilo());
+            freezeSupport.attachViewHashIfManual(
+                    request.getPortfolioId(), request.getUserId(), request.getSilo(), dto);
+            return toValuationProto(dto);
+        });
     }
 
     @Override
@@ -319,6 +334,66 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
             }
             return builder.build();
         });
+    }
+
+    @Override
+    public ResultSnapshotMessage createResultSnapshot(CreateResultSnapshotRequest request) {
+        return call(() -> toSnapshotProto(resultSnapshotService.create(new CreateResultSnapshotCommand(
+                request.getPortfolioId(),
+                request.getUserId(),
+                blankToNull(request.getDate()),
+                blankToNull(request.getSilo()),
+                blankToNull(request.getExpectedContentSha256()),
+                blankToNull(request.getIdempotencyKey()))), true));
+    }
+
+    @Override
+    public ListResultSnapshotsResponse listResultSnapshots(ListResultSnapshotsRequest request) {
+        return call(() -> {
+            PageResult<ResultSnapshotResponse> page = resultSnapshotService.list(
+                    request.getPortfolioId(), request.getUserId(), request.getPage(), request.getSize());
+            ListResultSnapshotsResponse.Builder builder = ListResultSnapshotsResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            if (page.getItems() != null) {
+                page.getItems().forEach(item -> builder.addItems(toSnapshotProto(item, false)));
+            }
+            return builder.build();
+        });
+    }
+
+    @Override
+    public ResultSnapshotMessage getResultSnapshot(GetResultSnapshotRequest request) {
+        return call(() -> toSnapshotProto(resultSnapshotService.get(
+                request.getPortfolioId(), request.getUserId(), request.getSnapshotId()), true));
+    }
+
+    private ResultSnapshotMessage toSnapshotProto(ResultSnapshotResponse dto, boolean includeContent) {
+        ResultSnapshotMessage.Builder builder = ResultSnapshotMessage.newBuilder()
+                .setId(nvl(dto.getId()))
+                .setPortfolioId(nvl(dto.getPortfolioId()))
+                .setResultNo(nvl(dto.getResultNo()))
+                .setStatus(nvl(dto.getStatus()))
+                .setVersionSeq(dto.getVersionSeq() == null ? 0 : dto.getVersionSeq())
+                .setPortfolioVersion(dto.getPortfolioVersion() == null ? 0 : dto.getPortfolioVersion())
+                .setDataCutoffAt(nvl(dto.getDataCutoffAt()))
+                .setContentSha256(nvl(dto.getContentSha256()))
+                .setCreatedAt(dto.getCreatedAt() == null ? "" : dto.getCreatedAt().toString())
+                .setPortfolioInputHash(nvl(dto.getPortfolioInputHash()))
+                .setIntegrityOk(Boolean.TRUE.equals(dto.getIntegrityOk()))
+                .setSilo(nvl(dto.getSilo()));
+        if (includeContent) {
+            builder.setContentCanonical(nvl(dto.getContentCanonical()));
+        }
+        return builder.build();
+    }
+
+    private String blankToNull(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value;
     }
 
     private SiloMessage toSiloProto(SiloSnapshot snapshot) {
@@ -487,6 +562,9 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     private <T> T call(java.util.function.Supplier<T> action) {
         try {
             return action.get();
+        } catch (ResultSnapshotException ex) {
+            throw new RpcException(RpcException.BIZ_EXCEPTION,
+                    PortfolioRpcMarkers.formatBizPayload(ex.getCode().getCode(), ex.getErrorCode(), ex.getMessage()));
         } catch (BizException ex) {
             // 前缀定义在 PortfolioRpcMarkers.BIZ_PREFIX，网关 handleRpcError 按同一常量解析。
             throw new RpcException(RpcException.BIZ_EXCEPTION,
@@ -535,6 +613,9 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
         }
         if (dto.getPositions() != null) {
             dto.getPositions().forEach(position -> builder.addPositions(toValuationPosition(position)));
+        }
+        if (dto.getViewContentSha256() != null && !dto.getViewContentSha256().isBlank()) {
+            builder.setViewContentSha256(dto.getViewContentSha256());
         }
         return builder.build();
     }

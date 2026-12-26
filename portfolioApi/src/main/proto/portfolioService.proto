@@ -185,6 +185,8 @@ message ValuationResponse {
   string silo = 9;          // 按单个分仓查询时的分仓取值，合计时为空
   string cash_balance = 10; // 多币种或合计时为空字符串
   string net_value = 11;
+  // 仅 silo=MANUAL 时有值：页面哈希（组合版本固定为 0）
+  string view_content_sha256 = 12;
 }
 
 message ValuationRequest {
@@ -519,6 +521,51 @@ message AssetDayQuoteResponse {
   string message = 12;
 }
 
+message ResultSnapshotMessage {
+  int64 id = 1;
+  int64 portfolio_id = 2;
+  string result_no = 3;
+  string status = 4;
+  int32 version_seq = 5;
+  int32 portfolio_version = 6;
+  string data_cutoff_at = 7;
+  string content_sha256 = 8;
+  string created_at = 9;
+  string content_canonical = 10;
+  string portfolio_input_hash = 11;
+  bool integrity_ok = 12;
+  string silo = 13;
+}
+
+message CreateResultSnapshotRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  string date = 3;
+  string silo = 4;
+  string idempotency_key = 5;
+  string expected_content_sha256 = 6;
+}
+
+message ListResultSnapshotsRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int32 page = 3;
+  int32 size = 4;
+}
+
+message ListResultSnapshotsResponse {
+  repeated ResultSnapshotMessage items = 1;
+  int64 total = 2;
+  int32 page = 3;
+  int32 size = 4;
+}
+
+message GetResultSnapshotRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 snapshot_id = 3;
+}
+
 service PortfolioDubboService {
   rpc CreatePortfolio(CreatePortfolioRequest) returns (PortfolioMessage);
   rpc UpdatePortfolio(UpdatePortfolioRequest) returns (PortfolioMessage);
@@ -539,6 +586,9 @@ service PortfolioDubboService {
   rpc ListPortfolioSilos(ListPortfolioSilosRequest) returns (ListPortfolioSilosResponse);
   rpc CreateCashFlow(CreateCashFlowRequest) returns (CashFlowMessage);
   rpc TradesBatchCreate(TradesBatchCreateRequest) returns (TradesBatchCreateResponse);
+  rpc CreateResultSnapshot(CreateResultSnapshotRequest) returns (ResultSnapshotMessage);
+  rpc ListResultSnapshots(ListResultSnapshotsRequest) returns (ListResultSnapshotsResponse);
+  rpc GetResultSnapshot(GetResultSnapshotRequest) returns (ResultSnapshotMessage);
 }
 
 service StrategyDubboService {

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.alphafrogmicro.portfolioservice.mapper.PortfolioInputVersionMapper">
+
+    <resultMap id="PortfolioInputVersionResultMap"
+               type="world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioInputVersionPo">
+        <id property="id" column="id"/>
+        <result property="portfolioId" column="portfolio_id"/>
+        <result property="userId" column="user_id"/>
+        <result property="versionNo" column="version_no"/>
+        <result property="inputHash" column="input_hash"/>
+        <result property="createdAt" column="created_at"/>
+    </resultMap>
+
+    <insert id="insert"
+            parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioInputVersionPo"
+            useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_portfolio_input_version
+        (portfolio_id, user_id, version_no, input_hash)
+        VALUES
+        (#{portfolioId}, #{userId}, #{versionNo}, #{inputHash})
+    </insert>
+
+    <select id="findByPortfolioAndHash" resultMap="PortfolioInputVersionResultMap">
+        SELECT id, portfolio_id, user_id, version_no, input_hash, created_at
+        FROM alphafrog_portfolio_input_version
+        WHERE portfolio_id = #{portfolioId}
+          AND input_hash = #{inputHash}
+        LIMIT 1
+    </select>
+
+    <select id="maxVersionNo" resultType="java.lang.Integer">
+        SELECT MAX(version_no)
+        FROM alphafrog_portfolio_input_version
+        WHERE portfolio_id = #{portfolioId}
+    </select>
+</mapper>

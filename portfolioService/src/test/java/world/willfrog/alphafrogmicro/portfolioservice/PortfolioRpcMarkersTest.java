@@ -66,4 +66,14 @@ class PortfolioRpcMarkersTest {
         assertNotNull(payload);
         assertEquals("外汇与加密货币不能记入自建组合", payload[1]);
     }
+
+    @Test
+    void roundTripsBusinessErrorCode() {
+        String encoded = PortfolioRpcMarkers.formatBizPayload(409, "CONTENT_CHANGED", "估值已变化，请刷新后重新确认");
+        String[] payload = PortfolioRpcMarkers.parseBizPayload(encoded);
+        assertNotNull(payload);
+        assertEquals("409", payload[0]);
+        assertEquals("估值已变化，请刷新后重新确认", payload[1]);
+        assertEquals("CONTENT_CHANGED", payload[2]);
+    }
 }

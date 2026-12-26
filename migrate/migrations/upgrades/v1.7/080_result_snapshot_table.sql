@@ -1,5 +1,6 @@
--- 组合计算结果快照表。保存用户认可的回测结果原文，保存后内容不再改写。
+-- 组合计算结果快照表。保存用户当时看到的估值原文，保存后内容不再改写。
 -- portfolio_id 引用组合，不加级联删除：组合归档后快照行仍保留。
+-- 这一版只写入 AVAILABLE 和 SUPERSEDED。
 --
 -- 生产执行前只读核查：
 -- SELECT to_regclass('public.alphafrog_portfolio');
@@ -23,9 +24,6 @@ CREATE TABLE IF NOT EXISTS alphafrog_result_snapshot (
     portfolio_input_hash VARCHAR(64) NOT NULL,
     content_canonical TEXT NOT NULL,
     content_sha256 VARCHAR(64) NOT NULL,
-    source_result_hash VARCHAR(64),
-    source_run_id BIGINT,
-    temporary_result_id BIGINT,
     idempotency_key VARCHAR(128),
     superseded_by_snapshot_id BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
