@@ -76,6 +76,17 @@ class V17ResultSnapshotMigrationTest(unittest.TestCase):
             self.assertIn("BEGIN;", text)
             self.assertIn("COMMIT;", text)
 
+    def test_rollback_scripts_require_on_error_stop(self):
+        for name in SNAPSHOT_SCRIPTS:
+            down_name = name.replace(".sql", "_down.sql")
+            text = self._rollback_path(name).read_text(encoding="utf-8")
+            self.assertIn(
+                f"psql -v ON_ERROR_STOP=1 -f {down_name}",
+                text,
+                f"{down_name} 头部必须写明 psql -v ON_ERROR_STOP=1 执行方式",
+            )
+            self.assertIn("必须带 ON_ERROR_STOP=1", text)
+
     def test_rollback_drops_in_reverse_dependency_order(self):
         self.assertIn("DROP INDEX IF EXISTS", self._rollback_path("085_result_snapshot_indexes.sql").read_text(encoding="utf-8"))
         self.assertIn("DROP COLUMN IF EXISTS", self._rollback_path("084_backtest_run_calculation_rules.sql").read_text(encoding="utf-8"))
@@ -129,7 +140,7 @@ class V17ResultSnapshotMigrationTest(unittest.TestCase):
         text = self._upgrade_path("084_backtest_run_calculation_rules.sql").read_text(encoding="utf-8")
         self.assertIn("ADD COLUMN IF NOT EXISTS calculation_rule_json TEXT", text)
         self.assertIn("ADD COLUMN IF NOT EXISTS calculation_rebalance_rule TEXT", text)
-        self.assertIn("ADD COLUMN IF NOT EXISTS calculation_benchmark_symbol VARCHAR(32)", text)
+        self.assertIn("ADD COLUMN IF NOT EXISTS calculation_benchmark_symbol VARCHAR(64)", text)
         self.assertNotIn("NOT NULL", text)
 
 

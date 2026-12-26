@@ -8,7 +8,7 @@
 ALTER TABLE alphafrog_strategy_backtest_run
     ADD COLUMN IF NOT EXISTS calculation_rule_json TEXT,
     ADD COLUMN IF NOT EXISTS calculation_rebalance_rule TEXT,
-    ADD COLUMN IF NOT EXISTS calculation_benchmark_symbol VARCHAR(32);
+    ADD COLUMN IF NOT EXISTS calculation_benchmark_symbol VARCHAR(64);
 
 COMMENT ON COLUMN alphafrog_strategy_backtest_run.calculation_rule_json IS
     '创建运行当时策略 rule_json 的文本副本。空字符串表示当时为空；SQL NULL 表示迁移前旧行未冻结。';
