@@ -7,6 +7,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.dao.DuplicateKeyException;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInputCanonicalizer;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioInputVersionPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioPo;
@@ -166,6 +167,14 @@ class ResultSnapshotWriterTest {
         ResultSnapshotException ex = assertThrows(ResultSnapshotException.class,
                 () -> writer.create(command(expectedHash(List.of(), List.of()))));
         assertEquals(ResultSnapshotCodes.ERROR_PLEASE_RETRY, ex.getErrorCode());
+    }
+
+    @Test
+    void uniqueConflictMessageContainingLockTimeoutIsNotLockTimeout() {
+        DuplicateKeyException conflict = new DuplicateKeyException(
+                "ERROR: duplicate key value violates unique constraint\n"
+                        + "Detail: Key (user_id, portfolio_id, idempotency_key)=(user-1, 22, lock_timeout-e2e-1) already exists.");
+        assertFalse(ResultSnapshotWriter.isLockTimeout(conflict));
     }
 
     @Test

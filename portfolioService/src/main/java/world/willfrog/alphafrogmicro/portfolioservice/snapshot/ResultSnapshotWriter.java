@@ -2,7 +2,6 @@ package world.willfrog.alphafrogmicro.portfolioservice.snapshot;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.CannotAcquireLockException;
-import org.springframework.dao.DataAccessException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -202,10 +201,6 @@ public class ResultSnapshotWriter {
                 return true;
             }
             if (current instanceof SQLException sql && "55P03".equals(sql.getSQLState())) {
-                return true;
-            }
-            if (current instanceof DataAccessException && current.getMessage() != null
-                    && current.getMessage().contains("lock_timeout")) {
                 return true;
             }
             current = current.getCause();
