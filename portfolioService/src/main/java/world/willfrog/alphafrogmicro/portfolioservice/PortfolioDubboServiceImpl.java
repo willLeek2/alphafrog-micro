@@ -29,6 +29,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportSe
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 import world.willfrog.alphafrogmicro.portfolioservice.constants.PortfolioConstants;
+import world.willfrog.alphafrogmicro.portfolioservice.exception.ResultSnapshotException;
 import world.willfrog.alphafrogmicro.portfolioservice.snapshot.CreateResultSnapshotCommand;
 import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotFreezeSupport;
 import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotService;
@@ -803,6 +804,9 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     private <T> T call(java.util.function.Supplier<T> action) {
         try {
             return action.get();
+        } catch (ResultSnapshotException ex) {
+            throw new RpcException(RpcException.BIZ_EXCEPTION,
+                    PortfolioRpcMarkers.formatBizPayload(ex.getCode().getCode(), ex.getErrorCode(), ex.getMessage()));
         } catch (BizException ex) {
             // 前缀定义在 PortfolioRpcMarkers.BIZ_PREFIX，网关 handleRpcError 按同一常量解析。
             throw new RpcException(RpcException.BIZ_EXCEPTION,

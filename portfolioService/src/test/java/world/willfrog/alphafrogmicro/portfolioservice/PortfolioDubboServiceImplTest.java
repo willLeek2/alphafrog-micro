@@ -1,10 +1,12 @@
 package world.willfrog.alphafrogmicro.portfolioservice;
 
+import org.apache.dubbo.rpc.RpcException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListResultSnapshotsRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradeBatchItemMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradeMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesBatchCreateRequest;
@@ -27,6 +29,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloServi
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
+import world.willfrog.alphafrogmicro.portfolioservice.exception.ResultSnapshotException;
 import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotFreezeSupport;
 import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotService;
 
@@ -35,6 +38,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -145,6 +149,23 @@ class PortfolioDubboServiceImplTest {
         assertTrue(second.getTrade().hasAutoDeposit());
         assertEquals("1000.000000", second.getTrade().getAutoDeposit().getAmount());
         assertEquals(57L, second.getTrade().getAutoDeposit().getFlowId());
+    }
+
+    @Test
+    void snapshotExceptionKeepsErrorCodeInRpcPayload() {
+        when(resultSnapshotService.list(eq(42L), eq("u"), eq(0), eq(0)))
+                .thenThrow(ResultSnapshotException.notFound("组合不存在"));
+
+        RpcException ex = assertThrows(RpcException.class, () ->
+                dubboService.listResultSnapshots(ListResultSnapshotsRequest.newBuilder()
+                        .setUserId("u")
+                        .setPortfolioId(42L)
+                        .build()));
+
+        String[] payload = PortfolioRpcMarkers.parseBizPayload(ex.getMessage());
+        assertEquals("404", payload[0]);
+        assertEquals("组合不存在", payload[1]);
+        assertEquals("PORTFOLIO_NOT_FOUND", payload[2]);
     }
 
     private static TradeResponse saved(Long id, BigDecimal autoDepositAmount, Long flowId) {
