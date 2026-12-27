@@ -65,6 +65,9 @@ public final class AgentRunTraceCredentialMasker {
     public static final String CONTENT_TYPE_TOOL_OUTPUT = "TOOL_OUTPUT";
     public static final String CONTENT_TYPE_RAW_HTTP = "RAW_HTTP";
 
+    /** 归档事件正文：走自由文本规则，不解析或重新序列化 JSON。 */
+    public static final String CONTENT_TYPE_EVENT = "EVENT";
+
     /** 已知密钥值参与整段替换的最短长度，过短的值容易误伤普通文本。 */
     private static final int MIN_KNOWN_SECRET_LENGTH = 8;
 

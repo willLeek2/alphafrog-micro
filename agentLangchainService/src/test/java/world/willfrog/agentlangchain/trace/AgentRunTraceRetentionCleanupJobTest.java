@@ -100,13 +100,14 @@ class AgentRunTraceRetentionCleanupJobTest {
                 .as("单实例咨询锁键固定为正的 64 位 bigint，重启与多实例之间不能变化")
                 .isEqualTo(4703537382945934414L);
         assertThat(database.session.batchSizes).containsExactly(1000);
+        assertThat(database.session.archiveBatchSizes).containsExactly(1000);
         assertThat(database.session.batchLockTimeouts).containsExactly(5000L);
         assertThat(database.session.batchStatementTimeouts).containsExactly(30000L);
-        assertThat(pauses).containsExactly(100L);
+        assertThat(pauses).containsExactly(100L, 100L);
         assertThat(database.session.countCalls()).isZero();
         assertThat(database.session.closeCalls).isEqualTo(1);
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=0 batches=1 remainingDueRows=0 writeFailures=0 retries=0 "
+                SUMMARY_PREFIX + " deleted=0 batches=2 remainingDueRows=0 writeFailures=0 retries=0 "
                         + "retrySuccess=0 retryFailure=0 durationMs=\\d+");
         assertThat(metricsAt(Level.ERROR)).isEmpty();
     }
@@ -126,11 +127,11 @@ class AgentRunTraceRetentionCleanupJobTest {
         assertThat(database.session.batchSizes).containsExactly(3, 3, 3);
         assertThat(database.session.batchLockTimeouts).containsExactly(1234L, 1234L, 1234L);
         assertThat(database.session.batchStatementTimeouts).containsExactly(2345L, 2345L, 2345L);
-        assertThat(pauses).containsExactly(7L, 7L, 7L);
+        assertThat(pauses).containsExactly(7L, 7L, 7L, 7L);
         assertThat(database.session.countCalls()).as("少于批次大小说明已删完，不需要统计剩余行数").isZero();
         assertThat(database.session.closeCalls).isEqualTo(1);
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=8 batches=3 remainingDueRows=0 writeFailures=0 retries=0 "
+                SUMMARY_PREFIX + " deleted=8 batches=4 remainingDueRows=0 writeFailures=0 retries=0 "
                         + "retrySuccess=0 retryFailure=0 durationMs=\\d+");
         assertThat(metricsAt(Level.ERROR)).isEmpty();
     }
@@ -149,10 +150,10 @@ class AgentRunTraceRetentionCleanupJobTest {
         assertThat(database.session.countCalls()).isEqualTo(1);
         assertThat(database.session.countLockTimeouts).containsExactly(5000L);
         assertThat(database.session.countStatementTimeouts).containsExactly(30000L);
-        assertThat(pauses).containsExactly(5L, 5L, 5L);
+        assertThat(pauses).containsExactly(5L, 5L, 5L, 5L);
         assertThat(database.session.closeCalls).isEqualTo(1);
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=6 batches=3 remainingDueRows=17 writeFailures=0 retries=0 "
+                SUMMARY_PREFIX + " deleted=6 batches=4 remainingDueRows=17 writeFailures=0 retries=0 "
                         + "retrySuccess=0 retryFailure=0 durationMs=\\d+");
         assertThat(metricsAt(Level.ERROR)).isEmpty();
     }
@@ -170,7 +171,7 @@ class AgentRunTraceRetentionCleanupJobTest {
         assertThat(database.session.batchSizes).containsExactly(2, 2);
         assertThat(database.session.countCalls()).isZero();
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=3 batches=2 remainingDueRows=0 writeFailures=0 retries=0 "
+                SUMMARY_PREFIX + " deleted=3 batches=3 remainingDueRows=0 writeFailures=0 retries=0 "
                         + "retrySuccess=0 retryFailure=0 durationMs=\\d+");
         assertThat(metricsAt(Level.ERROR)).isEmpty();
     }
@@ -186,7 +187,7 @@ class AgentRunTraceRetentionCleanupJobTest {
         jobWith(Runnable::run).cleanupOnce();
 
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=2 batches=1 remainingDueRows=unknown writeFailures=0 retries=0 "
+                SUMMARY_PREFIX + " deleted=2 batches=2 remainingDueRows=unknown writeFailures=0 retries=0 "
                         + "retrySuccess=0 retryFailure=0 durationMs=\\d+");
         assertThat(metricsAt(Level.ERROR)).isEmpty();
         assertThat(metricsMessages()).noneMatch(message -> message.startsWith(FAILED_PREFIX));
@@ -215,9 +216,10 @@ class AgentRunTraceRetentionCleanupJobTest {
         jobWith(Runnable::run).cleanupOnce();
 
         assertThat(database.session.batchSizes).hasSize(2);
+        assertThat(database.session.archiveBatchSizes).containsExactly(2);
         assertThat(database.session.countCalls()).isZero();
         assertThat(database.session.closeCalls).isEqualTo(1);
-        assertThat(pauses).containsExactly(9L);
+        assertThat(pauses).containsExactly(9L, 9L);
 
         List<ILoggingEvent> failedEvents = metricsLogs.list.stream()
                 .filter(event -> event.getFormattedMessage().startsWith(FAILED_PREFIX))
@@ -225,12 +227,34 @@ class AgentRunTraceRetentionCleanupJobTest {
         assertThat(failedEvents).hasSize(1);
         assertThat(failedEvents.get(0).getLevel()).isEqualTo(Level.ERROR);
         assertThat(failedEvents.get(0).getFormattedMessage()).matches(
-                FAILED_PREFIX + " stage=delete_batch deleted=2 batches=1 remainingDueRows=unknown "
+                FAILED_PREFIX + " stage=delete_batch deleted=2 batches=2 remainingDueRows=unknown "
                         + "writeFailures=0 retries=0 retrySuccess=0 retryFailure=0 durationMs=\\d+ "
                         + "reason=IllegalStateException");
         assertThat(failedEvents.get(0).getThrowableProxy()).isNotNull();
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=2 batches=1 remainingDueRows=unknown writeFailures=0 retries=0 "
+                SUMMARY_PREFIX + " deleted=2 batches=2 remainingDueRows=unknown writeFailures=0 retries=0 "
+                        + "retrySuccess=0 retryFailure=0 durationMs=\\d+");
+    }
+
+    @Test
+    void archiveDeleteFailureDoesNotStopDetailCleanup() {
+        properties.getCleanup().setBatchSize(2);
+        properties.getCleanup().setMaxBatchesPerRun(10);
+        properties.getCleanup().setPauseMillis(0L);
+        database.session.deleteOutcomes(1L);
+        database.session.archiveDeleteOutcomes(new IllegalStateException("archive delete failed"));
+
+        jobWith(Runnable::run).cleanupOnce();
+
+        assertThat(database.session.batchSizes).containsExactly(2);
+        assertThat(database.session.archiveBatchSizes).containsExactly(2);
+        assertThat(database.session.closeCalls).isEqualTo(1);
+        List<ILoggingEvent> failedEvents = metricsLogs.list.stream()
+                .filter(event -> event.getFormattedMessage().startsWith(FAILED_PREFIX))
+                .toList();
+        assertThat(failedEvents).hasSize(1);
+        assertThat(onlySummaryMessage()).matches(
+                SUMMARY_PREFIX + " deleted=1 batches=1 remainingDueRows=unknown writeFailures=0 retries=0 "
                         + "retrySuccess=0 retryFailure=0 durationMs=\\d+");
     }
 
@@ -289,7 +313,7 @@ class AgentRunTraceRetentionCleanupJobTest {
 
         job.cleanupOnce();
         assertThat(database.openCalls).isEqualTo(1);
-        assertThat(onlySummaryMessage()).contains("deleted=0 batches=1 remainingDueRows=0");
+        assertThat(onlySummaryMessage()).contains("deleted=0 batches=2 remainingDueRows=0");
         verify(settings, times(2)).cleanupEnabled();
     }
 
@@ -302,7 +326,7 @@ class AgentRunTraceRetentionCleanupJobTest {
         jobWith(Runnable::run, metrics).cleanupOnce();
 
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=0 batches=1 remainingDueRows=0 writeFailures=2 retries=3 "
+                SUMMARY_PREFIX + " deleted=0 batches=2 remainingDueRows=0 writeFailures=2 retries=3 "
                         + "retrySuccess=4 retryFailure=5 durationMs=\\d+");
         assertThat(metricsAt(Level.ERROR)).isEmpty();
         verify(metrics, times(1)).snapshot();
@@ -323,11 +347,11 @@ class AgentRunTraceRetentionCleanupJobTest {
                 .toList();
         assertThat(failedEvents).hasSize(1);
         assertThat(failedEvents.get(0).getFormattedMessage()).matches(
-                FAILED_PREFIX + " stage=delete_batch deleted=2 batches=1 remainingDueRows=unknown "
+                FAILED_PREFIX + " stage=delete_batch deleted=2 batches=2 remainingDueRows=unknown "
                         + "writeFailures=7 retries=8 retrySuccess=9 retryFailure=10 durationMs=\\d+ "
                         + "reason=IllegalStateException");
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=2 batches=1 remainingDueRows=unknown writeFailures=7 retries=8 "
+                SUMMARY_PREFIX + " deleted=2 batches=2 remainingDueRows=unknown writeFailures=7 retries=8 "
                         + "retrySuccess=9 retryFailure=10 durationMs=\\d+");
         verify(metrics, times(1)).snapshot();
     }
@@ -341,7 +365,7 @@ class AgentRunTraceRetentionCleanupJobTest {
         jobWith(Runnable::run, metrics).cleanupOnce();
 
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=0 batches=1 remainingDueRows=0 writeFailures=unknown "
+                SUMMARY_PREFIX + " deleted=0 batches=2 remainingDueRows=0 writeFailures=unknown "
                         + "retries=unknown retrySuccess=unknown retryFailure=unknown durationMs=\\d+");
         assertThat(metricsAt(Level.ERROR)).isEmpty();
         assertThat(metricsMessages()).noneMatch(message -> message.startsWith(FAILED_PREFIX));
@@ -371,7 +395,7 @@ class AgentRunTraceRetentionCleanupJobTest {
         jobWith(Runnable::run, metrics).cleanupOnce();
 
         assertThat(onlySummaryMessage()).matches(
-                SUMMARY_PREFIX + " deleted=0 batches=1 remainingDueRows=0 writeFailures=2 retries=1 "
+                SUMMARY_PREFIX + " deleted=0 batches=2 remainingDueRows=0 writeFailures=2 retries=1 "
                         + "retrySuccess=2 retryFailure=1 durationMs=\\d+");
     }
 
@@ -441,7 +465,7 @@ class AgentRunTraceRetentionCleanupJobTest {
             }
             assertThat(job.isTaskInFlight()).isFalse();
             assertThat(onlySummaryMessage()).matches(
-                    SUMMARY_PREFIX + " deleted=0 batches=1 remainingDueRows=0 writeFailures=0 retries=0 "
+                    SUMMARY_PREFIX + " deleted=0 batches=2 remainingDueRows=0 writeFailures=0 retries=0 "
                             + "retrySuccess=0 retryFailure=0 durationMs=\\d+");
         } finally {
             blocking.release.countDown();
@@ -463,8 +487,8 @@ class AgentRunTraceRetentionCleanupJobTest {
         assertThat(database.session.batchSizes).containsExactly(1000);
         assertThat(database.session.batchLockTimeouts).containsExactly(5000L);
         assertThat(database.session.batchStatementTimeouts).containsExactly(30000L);
-        assertThat(pauses).containsExactly(100L);
-        assertThat(onlySummaryMessage()).contains("deleted=0 batches=1 remainingDueRows=0");
+        assertThat(pauses).containsExactly(100L, 100L);
+        assertThat(onlySummaryMessage()).contains("deleted=0 batches=2 remainingDueRows=0");
     }
 
     @Test
@@ -590,11 +614,15 @@ class AgentRunTraceRetentionCleanupJobTest {
     private static final class FakeSession implements AgentRunTraceCleanupDatabase.Session {
         private final Deque<Object> deleteOutcomes = new ArrayDeque<>();
         private final Deque<Object> countOutcomes = new ArrayDeque<>();
+        private final Deque<Object> archiveDeleteOutcomes = new ArrayDeque<>();
+        private final Deque<Object> archiveCountOutcomes = new ArrayDeque<>();
         private final List<Integer> batchSizes = new ArrayList<>();
+        private final List<Integer> archiveBatchSizes = new ArrayList<>();
         private final List<Long> batchLockTimeouts = new ArrayList<>();
         private final List<Long> batchStatementTimeouts = new ArrayList<>();
         private final List<Long> countLockTimeouts = new ArrayList<>();
         private final List<Long> countStatementTimeouts = new ArrayList<>();
+        private int archiveCountCalls;
         private int closeCalls;
 
         FakeSession deleteOutcomes(Object... outcomes) {
@@ -604,6 +632,11 @@ class AgentRunTraceRetentionCleanupJobTest {
 
         FakeSession countOutcomes(Object... outcomes) {
             countOutcomes.addAll(Arrays.asList(outcomes));
+            return this;
+        }
+
+        FakeSession archiveDeleteOutcomes(Object... outcomes) {
+            archiveDeleteOutcomes.addAll(Arrays.asList(outcomes));
             return this;
         }
 
@@ -624,6 +657,18 @@ class AgentRunTraceRetentionCleanupJobTest {
             countLockTimeouts.add(lockTimeoutMs);
             countStatementTimeouts.add(statementTimeoutMs);
             return nextLong(countOutcomes, "countDue");
+        }
+
+        @Override
+        public long deleteArchiveEventDueBatch(int batchSize, long lockTimeoutMs, long statementTimeoutMs) {
+            archiveBatchSizes.add(batchSize);
+            return nextLong(archiveDeleteOutcomes, "deleteArchiveEventDueBatch");
+        }
+
+        @Override
+        public long countArchiveEventDue(long lockTimeoutMs, long statementTimeoutMs) {
+            archiveCountCalls++;
+            return nextLong(archiveCountOutcomes, "countArchiveEventDue");
         }
 
         @Override
@@ -673,6 +718,16 @@ class AgentRunTraceRetentionCleanupJobTest {
 
                 @Override
                 public long countDue(long lockTimeoutMs, long statementTimeoutMs) {
+                    return 0L;
+                }
+
+                @Override
+                public long deleteArchiveEventDueBatch(int batchSize, long lockTimeoutMs, long statementTimeoutMs) {
+                    return 0L;
+                }
+
+                @Override
+                public long countArchiveEventDue(long lockTimeoutMs, long statementTimeoutMs) {
                     return 0L;
                 }
 

@@ -35,6 +35,14 @@ class JdbcAgentRunTraceCleanupDatabaseTest {
     private static final String EXPECTED_COUNT_SQL =
             "SELECT COUNT(*) FROM alphafrog_agent_run_trace_detail "
                     + "WHERE expires_at < CURRENT_TIMESTAMP";
+    private static final String EXPECTED_ARCHIVE_DELETE_SQL =
+            "DELETE FROM alphafrog_agent_run_trace_event WHERE id IN ("
+                    + "SELECT id FROM alphafrog_agent_run_trace_event "
+                    + "WHERE expires_at < CURRENT_TIMESTAMP "
+                    + "ORDER BY expires_at ASC, id ASC LIMIT ?)";
+    private static final String EXPECTED_ARCHIVE_COUNT_SQL =
+            "SELECT COUNT(*) FROM alphafrog_agent_run_trace_event "
+                    + "WHERE expires_at < CURRENT_TIMESTAMP";
 
     private final DataSource dataSource = mock(DataSource.class);
     private final Connection connection = mock(Connection.class);
@@ -65,6 +73,12 @@ class JdbcAgentRunTraceCleanupDatabaseTest {
                 return deleteStatement;
             }
             if (JdbcAgentRunTraceCleanupDatabase.SQL_COUNT_DUE.equals(sql)) {
+                return countStatement;
+            }
+            if (JdbcAgentRunTraceCleanupDatabase.SQL_DELETE_ARCHIVE_EVENT_DUE_BATCH.equals(sql)) {
+                return deleteStatement;
+            }
+            if (JdbcAgentRunTraceCleanupDatabase.SQL_COUNT_ARCHIVE_EVENT_DUE.equals(sql)) {
                 return countStatement;
             }
             throw new IllegalArgumentException("未预期的 SQL: " + sql);
@@ -99,6 +113,15 @@ class JdbcAgentRunTraceCleanupDatabaseTest {
                     .doesNotContain("alphafrog_agent_run ")
                     .doesNotContain("alphafrog_agent_run\n");
         }
+        assertThat(JdbcAgentRunTraceCleanupDatabase.SQL_DELETE_ARCHIVE_EVENT_DUE_BATCH)
+                .isEqualTo(EXPECTED_ARCHIVE_DELETE_SQL)
+                .contains("WHERE expires_at < CURRENT_TIMESTAMP")
+                .contains("ORDER BY expires_at ASC, id ASC LIMIT ?");
+        assertThat(JdbcAgentRunTraceCleanupDatabase.SQL_COUNT_ARCHIVE_EVENT_DUE)
+                .isEqualTo(EXPECTED_ARCHIVE_COUNT_SQL)
+                .contains("WHERE expires_at < CURRENT_TIMESTAMP");
+        assertThat(JdbcAgentRunTraceCleanupDatabase.SQL_DELETE_DUE_BATCH)
+                .isEqualTo(EXPECTED_DELETE_SQL);
     }
 
     @Test

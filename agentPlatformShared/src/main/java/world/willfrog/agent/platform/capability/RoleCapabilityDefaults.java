@@ -21,6 +21,9 @@ public final class RoleCapabilityDefaults {
     public static final String SECTION_OPS_OVERVIEW = "ops_overview";
     public static final List<String> ALL_ADMIN_CONSOLE_SECTIONS = List.of(
             SECTION_RUN_TRACE, SECTION_FETCH_TASK, SECTION_COST_AUDIT, SECTION_OPS_OVERVIEW);
+    /** 内置只读管理员默认可打开运行轨迹和抓取任务，不能写入。 */
+    public static final List<String> READONLY_ADMIN_CONSOLE_SECTIONS = List.of(
+            SECTION_RUN_TRACE, SECTION_FETCH_TASK);
 
     public static final List<String> PLATFORM_TOOLS = List.of(
             "getStockInfo",
@@ -151,7 +154,7 @@ public final class RoleCapabilityDefaults {
                 Map.of("queryMarketDb", 100),
                 List.of("standard", "advanced"),
                 true,
-                List.of(SECTION_FETCH_TASK),
+                READONLY_ADMIN_CONSOLE_SECTIONS,
                 false));
         return roles;
     }

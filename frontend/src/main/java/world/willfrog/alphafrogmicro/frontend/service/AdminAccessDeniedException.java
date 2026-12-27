@@ -35,6 +35,13 @@ public class AdminAccessDeniedException extends RuntimeException {
                 "该账号没有统一入口访问权限");
     }
 
+    public static AdminAccessDeniedException thinkingNotAllowed() {
+        return new AdminAccessDeniedException(
+                HttpStatus.FORBIDDEN.value(),
+                "THINKING_NOT_ALLOWED",
+                "当前角色不能查看推理文本");
+    }
+
     public int status() {
         return httpStatus;
     }

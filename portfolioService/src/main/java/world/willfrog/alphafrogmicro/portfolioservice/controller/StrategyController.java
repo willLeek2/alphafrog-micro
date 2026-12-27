@@ -3,6 +3,7 @@ package world.willfrog.alphafrogmicro.portfolioservice.controller;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.CandidateIndicatorCatalog;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
 import world.willfrog.alphafrogmicro.portfolioservice.service.StrategyService;
 
@@ -14,9 +15,11 @@ import java.util.List;
 public class StrategyController {
 
     private final StrategyService strategyService;
+    private final CandidateIndicatorCatalog indicatorCatalog;
 
-    public StrategyController(StrategyService strategyService) {
+    public StrategyController(StrategyService strategyService, CandidateIndicatorCatalog indicatorCatalog) {
         this.strategyService = strategyService;
+        this.indicatorCatalog = indicatorCatalog;
     }
 
     @PostMapping
@@ -34,6 +37,18 @@ public class StrategyController {
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "20") int size) {
         return ResponseWrapper.success(strategyService.list(userId, status, keyword, page, size));
+    }
+
+    @GetMapping("/indicators")
+    public ResponseWrapper<List<StrategyIndicatorResponse>> listIndicators(
+            @RequestHeader("X-User-Id") String userId) {
+        return ResponseWrapper.success(indicatorCatalog.list().stream()
+                .map(item -> StrategyIndicatorResponse.builder()
+                        .name(item.name())
+                        .field(item.field())
+                        .defaultWindow(item.defaultWindow())
+                        .build())
+                .toList());
     }
 
     @GetMapping("/{id}")

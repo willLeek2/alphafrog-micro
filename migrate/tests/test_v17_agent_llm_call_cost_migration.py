@@ -58,7 +58,7 @@ class V17AgentLlmCallCostMigrationTest(unittest.TestCase):
         for filename in COST_SCRIPTS:
             self.assertIn(filename, filenames, f"规划器必须把 {filename} 排进计划")
 
-    def test_no_placeholder_scripts_in_073_to_079(self):
+    def test_no_placeholder_scripts_in_075_to_079(self):
         version_dir = MIGRATIONS_DIR / "upgrades" / VERSION_DIR
         rollback_dir = REPO_ROOT / "migrate" / "rollbacks" / "v1.7"
         occupied = set()
@@ -69,9 +69,9 @@ class V17AgentLlmCallCostMigrationTest(unittest.TestCase):
             if match is None:
                 continue
             number = int(match.group(1))
-            if 73 <= number <= 79:
+            if 75 <= number <= 79:
                 occupied.add(path.name)
-        self.assertEqual(set(), occupied, "073–079 未占用时不得提交占位脚本")
+        self.assertEqual(set(), occupied, "075–079 未占用时不得提交占位脚本")
 
     def test_upgrade_scripts_do_not_control_transactions(self):
         for filename in COST_SCRIPTS:

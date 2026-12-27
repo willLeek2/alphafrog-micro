@@ -85,7 +85,7 @@ class UserCapabilityResolverTest {
         assertEquals("internal_admin_readonly", caps.roleKey());
         assertEquals(ObservabilityTier.ADMIN, caps.observabilityTier());
         assertFalse(caps.allowAdminWrite());
-        assertEquals(List.of(RoleCapabilityDefaults.SECTION_FETCH_TASK), caps.adminConsoleSections());
+        assertEquals(RoleCapabilityDefaults.READONLY_ADMIN_CONSOLE_SECTIONS, caps.adminConsoleSections());
     }
 
     @Test
@@ -98,7 +98,7 @@ class UserCapabilityResolverTest {
                 "{\"allowAdminWrite\":true,\"adminConsoleSections\":[\"ops_overview\"]}");
         UserCapabilities caps = resolver.resolve(user);
         assertFalse(caps.allowAdminWrite());
-        assertEquals(List.of(RoleCapabilityDefaults.SECTION_FETCH_TASK), caps.adminConsoleSections());
+        assertEquals(RoleCapabilityDefaults.READONLY_ADMIN_CONSOLE_SECTIONS, caps.adminConsoleSections());
     }
 
     @Test

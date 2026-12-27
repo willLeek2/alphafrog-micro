@@ -6,7 +6,6 @@ import world.willfrog.agent.platform.config.AgentLlmProperties;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -31,7 +30,7 @@ public class AgentLlmResolver {
     /** 调用方已冻结热配置时使用，模型路由不能在本次调用中再读另一版配置。 */
     public ResolvedLlm resolveFromSnapshot(String endpointName, String modelName,
                                            AgentLlmProperties local) {
-        Map<String, AgentLlmProperties.Endpoint> endpoints = mergeEndpoints(properties, local);
+        Map<String, AgentLlmProperties.Endpoint> endpoints = AgentLlmEndpointMerger.mergeEndpoints(properties, local);
         List<String> models = chooseModels(properties, local, endpoints);
 
         String endpointKey = normalize(endpointName);
@@ -147,67 +146,6 @@ public class AgentLlmResolver {
         return mt != null && mt > 0 ? mt : null;
     }
 
-    private Map<String, AgentLlmProperties.Endpoint> mergeEndpoints(AgentLlmProperties base, AgentLlmProperties local) {
-        Map<String, AgentLlmProperties.Endpoint> merged = new LinkedHashMap<>();
-        if (base != null && base.getEndpoints() != null) {
-            for (Map.Entry<String, AgentLlmProperties.Endpoint> entry : base.getEndpoints().entrySet()) {
-                merged.put(entry.getKey(), copyEndpoint(entry.getValue()));
-            }
-        }
-        if (local != null && local.getEndpoints() != null) {
-            for (Map.Entry<String, AgentLlmProperties.Endpoint> entry : local.getEndpoints().entrySet()) {
-                AgentLlmProperties.Endpoint localEp = entry.getValue();
-                AgentLlmProperties.Endpoint target = merged.get(entry.getKey());
-                if (target == null) {
-                    target = new AgentLlmProperties.Endpoint();
-                    merged.put(entry.getKey(), target);
-                }
-                if (localEp != null && !isBlank(localEp.getBaseUrl())) {
-                    target.setBaseUrl(localEp.getBaseUrl());
-                }
-                if (localEp != null && !isBlank(localEp.getApiKey())) {
-                    target.setApiKey(localEp.getApiKey());
-                }
-                if (localEp != null && !isBlank(localEp.getRegion())) {
-                    target.setRegion(localEp.getRegion());
-                }
-                if (localEp != null && localEp.getModels() != null && !localEp.getModels().isEmpty()) {
-                    Map<String, AgentLlmProperties.ModelMetadata> mergedModels = target.getModels();
-                    for (Map.Entry<String, AgentLlmProperties.ModelMetadata> modelEntry : localEp.getModels().entrySet()) {
-                        String modelId = normalize(modelEntry.getKey());
-                        if (modelId == null) {
-                            continue;
-                        }
-                        mergedModels.put(modelId, copyMetadata(modelEntry.getValue()));
-                    }
-                    target.setModels(mergedModels);
-                }
-            }
-        }
-        return merged;
-    }
-
-    private AgentLlmProperties.Endpoint copyEndpoint(AgentLlmProperties.Endpoint source) {
-        AgentLlmProperties.Endpoint target = new AgentLlmProperties.Endpoint();
-        if (source != null) {
-            target.setBaseUrl(source.getBaseUrl());
-            target.setApiKey(source.getApiKey());
-            target.setRegion(source.getRegion());
-            if (source.getModels() != null && !source.getModels().isEmpty()) {
-                Map<String, AgentLlmProperties.ModelMetadata> copied = new LinkedHashMap<>();
-                for (Map.Entry<String, AgentLlmProperties.ModelMetadata> entry : source.getModels().entrySet()) {
-                    String modelId = normalize(entry.getKey());
-                    if (modelId == null) {
-                        continue;
-                    }
-                    copied.put(modelId, copyMetadata(entry.getValue()));
-                }
-                target.setModels(copied);
-            }
-        }
-        return target;
-    }
-
     private List<String> chooseModels(AgentLlmProperties base,
                                       AgentLlmProperties local,
                                       Map<String, AgentLlmProperties.Endpoint> endpoints) {
@@ -246,27 +184,11 @@ public class AgentLlmResolver {
     }
 
     private String normalize(String value) {
-        if (value == null) {
-            return null;
-        }
-        String v = value.trim();
-        return v.isEmpty() ? null : v;
+        return AgentLlmEndpointMerger.normalize(value);
     }
 
     private boolean isBlank(String value) {
-        return value == null || value.trim().isEmpty();
-    }
-
-    private AgentLlmProperties.ModelMetadata copyMetadata(AgentLlmProperties.ModelMetadata source) {
-        AgentLlmProperties.ModelMetadata target = new AgentLlmProperties.ModelMetadata();
-        if (source != null) {
-            target.setDisplayName(source.getDisplayName());
-            target.setBaseRate(source.getBaseRate());
-            target.setFeatures(source.getFeatures());
-            target.setValidProviders(source.getValidProviders());
-            target.setMaxTokens(source.getMaxTokens());
-        }
-        return target;
+        return AgentLlmEndpointMerger.isBlank(value);
     }
 
     public record ResolvedLlm(String endpointName, String baseUrl, String modelName, String apiKey, String region,

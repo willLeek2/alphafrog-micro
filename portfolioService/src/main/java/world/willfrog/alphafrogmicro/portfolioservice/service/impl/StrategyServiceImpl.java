@@ -17,6 +17,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.calculation.DefaultBacktes
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInput;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInputCanonicalizer;
 import world.willfrog.alphafrogmicro.portfolioservice.constants.PortfolioConstants;
+import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleJson;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.*;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
@@ -25,11 +26,14 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloServi
 import world.willfrog.alphafrogmicro.portfolioservice.service.StrategyService;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 @Service
@@ -37,7 +41,7 @@ public class StrategyServiceImpl implements StrategyService {
 
     private static final Set<String> STRATEGY_STATUS_SET = Set.of("active", "archived");
     private static final Set<String> SYMBOL_TYPES = Set.of("stock", "etf", "index", "fund");
-    private static final BigDecimal WEIGHT_SUM_TOLERANCE = new BigDecimal("0.000001");
+    private static final BigDecimal PERCENT_TO_FRACTION = new BigDecimal("100");
 
     private final StrategyDefinitionMapper strategyDefinitionMapper;
     private final StrategyTargetMapper strategyTargetMapper;
@@ -241,18 +245,26 @@ public class StrategyServiceImpl implements StrategyService {
         }
 
         List<StrategyTargetPo> list = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        List<BigDecimal> percents = new ArrayList<>();
         for (StrategyTargetUpsertItem item : request.getItems()) {
             validateTarget(item);
+            String symbol = item.getSymbol() == null ? "" : item.getSymbol().trim();
+            if (!seen.add(symbol)) {
+                throw new BizException(ResponseCode.PARAM_ERROR, DisciplineRuleJson.MESSAGE_FORMAT);
+            }
+            percents.add(item.getTargetWeight());
             StrategyTargetPo target = new StrategyTargetPo();
             target.setStrategyId(strategyId);
             target.setUserId(userId);
-            target.setSymbol(item.getSymbol());
+            target.setSymbol(symbol);
             target.setSymbolType(item.getSymbolType());
             target.setTargetWeight(item.getTargetWeight());
             target.setEffectiveDate(item.getEffectiveDate());
             target.setExtJson("{}");
             list.add(target);
         }
+        DisciplineRuleJson.validateTargetPercents(percents);
 
         strategyTargetMapper.deleteByStrategyId(strategyId, userId);
         if (!list.isEmpty()) {
@@ -302,6 +314,7 @@ public class StrategyServiceImpl implements StrategyService {
         }
 
         List<StrategyTargetPo> targets = strategyTargetMapper.listByStrategy(strategyId, userId);
+        rejectIfRequiresNewBacktest(strategy, targets);
         validateCreateTargets(targets);
 
         FrozenInput frozenInput = new FrozenInput(
@@ -436,7 +449,7 @@ public class StrategyServiceImpl implements StrategyService {
     }
 
     private void validateTarget(StrategyTargetUpsertItem item) {
-        if (!SYMBOL_TYPES.contains(item.getSymbolType())) {
+        if (item.getSymbolType() == null || !SYMBOL_TYPES.contains(item.getSymbolType())) {
             throw new BizException(ResponseCode.PARAM_ERROR, "symbolType 仅支持 stock/etf/index/fund");
         }
         if (item.getTargetWeight().scale() > 6) {
@@ -539,29 +552,44 @@ public class StrategyServiceImpl implements StrategyService {
             }
         }
         Set<String> seen = new HashSet<>();
+        Map<String, List<BigDecimal>> percentsByGroup = new LinkedHashMap<>();
         for (StrategyTargetPo target : targets) {
             String key = String.valueOf(target.getSymbol()) + '\0' + target.getSymbolType();
             if (!seen.add(key)) {
                 throw new BizException(ResponseCode.PARAM_ERROR, "目标或规则名次重复");
             }
+            String group = StringUtils.defaultIfBlank(target.getTargetGroup(), "DEFAULT");
+            percentsByGroup.computeIfAbsent(group, ignored -> new ArrayList<>())
+                    .add(target.getTargetWeight() == null ? BigDecimal.ZERO : target.getTargetWeight());
         }
-        BigDecimal sum = BigDecimal.ZERO;
+        for (List<BigDecimal> percents : percentsByGroup.values()) {
+            DisciplineRuleJson.validateTargetPercents(percents);
+        }
+    }
+
+    private void rejectIfRequiresNewBacktest(StrategyDefinitionPo strategy, List<StrategyTargetPo> targets) {
+        if (strategy.getRank() != null || DisciplineRuleJson.isStructured(strategy.getRuleJson())) {
+            throw new BizException(ResponseCode.PARAM_ERROR, DisciplineRuleJson.MESSAGE_REQUIRE_NEW_BACKTEST);
+        }
+        if (targets == null) {
+            return;
+        }
         for (StrategyTargetPo target : targets) {
-            BigDecimal weight = target.getTargetWeight() == null ? BigDecimal.ZERO : target.getTargetWeight();
-            sum = sum.add(weight);
-        }
-        if (sum.subtract(BigDecimal.ONE).abs().compareTo(WEIGHT_SUM_TOLERANCE) > 0) {
-            throw new BizException(ResponseCode.PARAM_ERROR, "目标比例之和必须为 1");
+            String group = target.getTargetGroup();
+            if ("ON_TRUE".equals(group) || "ON_FALSE".equals(group)) {
+                throw new BizException(ResponseCode.PARAM_ERROR, DisciplineRuleJson.MESSAGE_REQUIRE_NEW_BACKTEST);
+            }
         }
     }
 
     private static List<FrozenInput.FrozenTarget> toFrozenTargets(List<StrategyTargetPo> targets) {
         List<FrozenInput.FrozenTarget> frozen = new ArrayList<>(targets.size());
         for (StrategyTargetPo target : targets) {
+            BigDecimal percent = target.getTargetWeight() == null ? BigDecimal.ZERO : target.getTargetWeight();
             frozen.add(new FrozenInput.FrozenTarget(
                     target.getSymbol(),
                     target.getSymbolType(),
-                    target.getTargetWeight()
+                    percent.divide(PERCENT_TO_FRACTION, 8, RoundingMode.HALF_UP)
             ));
         }
         return frozen;

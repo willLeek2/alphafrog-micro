@@ -26,6 +26,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloServi
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.util.PortfolioConverter;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -34,8 +35,9 @@ import java.util.Set;
 
 /**
  * 手工买卖。每一步都只动请求所在分仓的流水、持仓和现金：
- * 新增只进手动分仓并先做现金检查；修改不能跨分仓，改完同步改对应的现金流水；
- * 删除按原流水所在分仓重算持仓与现金；重放永远只喂一个分仓的流水。
+ * 新增只进手动分仓，现金不够时按缺口自动补记一笔入金；修改不能跨分仓，改完同步改对应的现金流水，
+ * 手动分仓的成交现金不够时同样自动补记，纪律分仓的成交照旧拒绝；
+ * 删除按原流水所在分仓重算持仓与现金，成交自动补记的入金随之删除；重放永远只喂一个分仓的流水。
  */
 @Service
 public class TradeServiceImpl implements TradeService {
@@ -78,23 +80,31 @@ public class TradeServiceImpl implements TradeService {
         long nextFlowId = maxFlowId(flows) + 1;
         List<CashTimeline.Effect> effects = new ArrayList<>();
         if (request.getItems() != null) {
+            int row = 1;
             for (TradeCreateItem item : request.getItems()) {
                 PortfolioTradePo trade = tradeAssembler.build(portfolioId, userId, silo.getId(), item);
                 trade.setId(nextId++);
                 created.add(trade);
                 proposed.add(trade);
-                effects.add(cashFlowService.tradeEffect(trade, nextFlowId++, null));
+                effects.add(cashFlowService.tradeEffect(trade, nextFlowId++, row++));
             }
         }
         List<ReplayPosition> positions = HoldingReplay.replayPortfolioTrades(proposed);
-        cashFlowService.ensureCashNeverNegative(flows, effects);
+        CashTimeline.AutoDepositPlan plan = cashFlowService.planAutoDeposits(flows, effects);
+        plan.unfixable().ifPresent(problem -> {
+            throw new BizException(ResponseCode.PARAM_ERROR, "现金不足：" + problem.describe());
+        });
         holdingRewriter.rewrite(portfolioId, userId, silo, positions);
-        for (PortfolioTradePo trade : created) {
+        List<TradeResponse> responses = new ArrayList<>();
+        for (int i = 0; i < created.size(); i++) {
+            PortfolioTradePo trade = created.get(i);
             trade.setId(null);
             tradeMapper.insert(trade);
+            PortfolioCashFlowPo autoDeposit = recordAutoDeposit(trade, plan.amounts().get(i + 1));
             cashFlowService.recordTradeCashFlow(trade, CashFlowService.SOURCE_TRADE, trade.getPayloadJson());
+            responses.add(PortfolioConverter.toTradeResponse(trade, silo.getSilo(), autoDeposit));
         }
-        return created.stream().map(trade -> PortfolioConverter.toTradeResponse(trade, silo.getSilo())).toList();
+        return responses;
     }
 
     @Override
@@ -126,13 +136,24 @@ public class TradeServiceImpl implements TradeService {
         }
         List<ReplayPosition> positions = HoldingReplay.replayPortfolioTrades(proposed);
         List<PortfolioCashFlowPo> flows = cashFlowService.timeline(portfolioId, userId, silo.getId(), tradeId);
-        cashFlowService.ensureCashNeverNegative(flows,
-                List.of(cashFlowService.tradeEffect(updated, maxFlowId(flows) + 1, null)));
+        CashTimeline.Effect effect = cashFlowService.tradeEffect(updated, maxFlowId(flows) + 1, 1);
+        BigDecimal autoDepositAmount = null;
+        if (PortfolioConstants.SILO_MANUAL.equals(silo.getSilo())) {
+            CashTimeline.AutoDepositPlan plan = cashFlowService.planAutoDeposits(flows, List.of(effect));
+            plan.unfixable().ifPresent(problem -> {
+                throw new BizException(ResponseCode.PARAM_ERROR, "现金不足：" + problem.describe());
+            });
+            autoDepositAmount = plan.amounts().get(1);
+        } else {
+            cashFlowService.ensureCashNeverNegative(flows, List.of(effect));
+        }
         holdingRewriter.rewrite(portfolioId, userId, silo, positions);
         tradeMapper.update(updated);
+        // 成交原来的现金流水和它自动补记的入金都按 trade_id 删除，再按改后的成交重新记一遍。
         cashFlowService.deleteTradeCashFlow(portfolioId, tradeId);
+        PortfolioCashFlowPo autoDeposit = recordAutoDeposit(updated, autoDepositAmount);
         cashFlowService.recordTradeCashFlow(updated, CashFlowService.SOURCE_TRADE, updated.getPayloadJson());
-        return PortfolioConverter.toTradeResponse(updated, silo.getSilo());
+        return PortfolioConverter.toTradeResponse(updated, silo.getSilo(), autoDeposit);
     }
 
     @Override
@@ -190,6 +211,11 @@ public class TradeServiceImpl implements TradeService {
         if (locked == null) {
             throw new BizException(ResponseCode.DATA_NOT_FOUND, PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND);
         }
+    }
+
+    /** 金额为空表示这笔成交不需要补记；先于成交自己的流水写入，同一天里入金的编号更小，按编号累计时先入金后扣款。 */
+    private PortfolioCashFlowPo recordAutoDeposit(PortfolioTradePo trade, BigDecimal amount) {
+        return amount == null ? null : cashFlowService.recordAutoDeposit(trade, amount);
     }
 
     private PortfolioTradePo requireTrade(Long portfolioId, String userId, Long tradeId) {

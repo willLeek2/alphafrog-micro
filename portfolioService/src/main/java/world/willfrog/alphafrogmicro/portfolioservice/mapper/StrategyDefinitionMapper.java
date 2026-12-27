@@ -26,4 +26,24 @@ public interface StrategyDefinitionMapper {
     int update(StrategyDefinitionPo po);
 
     int archive(@Param("id") Long id, @Param("userId") String userId);
+
+    /** 同一纪律分仓内全部未归档规则，按名次升序。 */
+    List<StrategyDefinitionPo> listBySiloId(@Param("siloId") Long siloId);
+
+    /** 同一纪律分仓内启用且未归档的规则，按名次升序；含尚未保存结构化版本的旧规则。 */
+    List<StrategyDefinitionPo> listEnabledBySiloId(@Param("siloId") Long siloId);
+
+    int updateRank(@Param("id") Long id, @Param("userId") String userId, @Param("rank") Integer rank);
+
+    int updateCurrentVersion(@Param("id") Long id,
+                             @Param("userId") String userId,
+                             @Param("currentVersionId") Long currentVersionId);
+
+    int updateDisciplineFields(StrategyDefinitionPo po);
+
+    Integer maxRankBySiloId(@Param("siloId") Long siloId);
+
+    int countBySiloIdAndRank(@Param("siloId") Long siloId,
+                             @Param("rank") Integer rank,
+                             @Param("excludeId") Long excludeId);
 }

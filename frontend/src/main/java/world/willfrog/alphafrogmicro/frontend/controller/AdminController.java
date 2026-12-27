@@ -22,6 +22,7 @@ import world.willfrog.alphafrogmicro.admin.idl.*;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
+import world.willfrog.alphafrogmicro.frontend.service.AdminConsoleAccess;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
@@ -746,10 +747,12 @@ public class AdminController {
                                            @RequestParam(required = false, defaultValue = "1") Integer page,
                                            @RequestParam(required = false, defaultValue = "20") Integer pageSize,
                                            @RequestParam(required = false, defaultValue = "30") Integer days) {
-        ResponseEntity<Map<String, Object>> denied = denyReadMap(
-                authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
-        if (denied != null) {
-            return denied;
+        AdminConsoleAccess access;
+        try {
+            access = adminUserAccessService.requireConsoleRead(
+                    authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         ListAdminAgentRunsResponse response = adminService.listAgentRuns(
                 ListAdminAgentRunsRequest.newBuilder()
@@ -763,24 +766,28 @@ public class AdminController {
         if (!response.getSuccess()) {
             return buildError(response.getErrorCode(), response.getMessage());
         }
+        boolean canViewTraceBodies = canViewTraceBodies(access);
         List<Map<String, Object>> runs = response.getRunsList().stream()
-                .map(this::convertAdminAgentRunToMap)
+                .map(run -> convertAdminAgentRunToMap(run, canViewTraceBodies))
                 .collect(Collectors.toList());
         Map<String, Object> payload = new HashMap<>();
         payload.put("runs", runs);
         payload.put("total", response.getTotal());
         payload.put("page", response.getPage());
         payload.put("pageSize", response.getPageSize());
+        payload.put("canViewTraceBodies", canViewTraceBodies);
         return ResponseEntity.ok(payload);
     }
 
     @GetMapping("/agent-runs/{runId}")
     public ResponseEntity<?> getAgentRun(Authentication authentication,
                                          @PathVariable String runId) {
-        ResponseEntity<Map<String, Object>> denied = denyReadMap(
-                authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
-        if (denied != null) {
-            return denied;
+        AdminConsoleAccess access;
+        try {
+            access = adminUserAccessService.requireConsoleRead(
+                    authentication, RoleCapabilityDefaults.SECTION_RUN_TRACE);
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         GetAdminAgentRunResponse response = adminService.getAgentRun(
                 GetAdminAgentRunRequest.newBuilder()
@@ -790,13 +797,23 @@ public class AdminController {
         if (!response.getSuccess()) {
             return buildError(response.getErrorCode(), response.getMessage());
         }
+        boolean canViewTraceBodies = canViewTraceBodies(access);
         Map<String, Object> payload = new HashMap<>();
-        payload.put("run", convertAdminAgentRunToMap(response.getRun()));
-        payload.put("planJson", AgentExternalObservabilityMapper.parseToJson(
-                OUTBOUND_JSON, response.getPlanJson(), AgentExternalObservabilityMapper.View.ADMIN));
-        payload.put("snapshotJson", AgentExternalObservabilityMapper.parseToJson(
-                OUTBOUND_JSON, response.getSnapshotJson(), AgentExternalObservabilityMapper.View.ADMIN));
-        payload.put("lastError", AgentExternalObservabilityMapper.safePreview(response.getLastError(), 10_000));
+        payload.put("run", convertAdminAgentRunToMap(response.getRun(), canViewTraceBodies));
+        payload.put("canViewTraceBodies", canViewTraceBodies);
+        if (canViewTraceBodies) {
+            payload.put("planJson", AgentExternalObservabilityMapper.parseToJson(
+                    OUTBOUND_JSON, response.getPlanJson(), AgentExternalObservabilityMapper.View.ADMIN));
+            payload.put("snapshotJson", AgentExternalObservabilityMapper.parseToJson(
+                    OUTBOUND_JSON, response.getSnapshotJson(), AgentExternalObservabilityMapper.View.ADMIN));
+            payload.put("lastError", AgentExternalObservabilityMapper.safePreview(response.getLastError(), 10_000));
+            payload.put("bodyUnavailableReason", null);
+        } else {
+            payload.put("planJson", null);
+            payload.put("snapshotJson", null);
+            payload.put("lastError", null);
+            payload.put("bodyUnavailableReason", "REDACTED_BY_ROLE");
+        }
         return ResponseEntity.ok(payload);
     }
 
@@ -1065,13 +1082,19 @@ public class AdminController {
         return ResponseEntity.ok(payload);
     }
 
-    private Map<String, Object> convertAdminAgentRunToMap(AdminAgentRun run) {
+    private Map<String, Object> convertAdminAgentRunToMap(AdminAgentRun run, boolean canViewTraceBodies) {
         Map<String, Object> map = new HashMap<>();
         map.put("runId", run.getRunId());
         map.put("userId", run.getUserId());
         map.put("username", run.getUsername());
         map.put("status", run.getStatus());
-        map.put("message", run.getMessage());
+        if (canViewTraceBodies) {
+            map.put("message", run.getMessage());
+            map.put("messageUnavailableReason", null);
+        } else {
+            map.put("message", null);
+            map.put("messageUnavailableReason", "REDACTED_BY_ROLE");
+        }
         map.put("currentStep", run.getCurrentStep());
         map.put("maxSteps", run.getMaxSteps());
         map.put("startedAt", run.getStartedAt());
@@ -1082,6 +1105,15 @@ public class AdminController {
         map.put("toolCalls", run.getToolCalls());
         map.put("hasArtifacts", run.getHasArtifacts());
         return map;
+    }
+
+    /**
+     * 能否查看运行标题和正文，只比较数据库里未经修改的原始角色值。
+     */
+    private static boolean canViewTraceBodies(AdminConsoleAccess access) {
+        return access != null
+                && access.user() != null
+                && UserCapabilities.INTERNAL_ADMIN_ROLE_KEY.equals(access.user().getRoleKey());
     }
 
     private Map<String, Object> convertSystemConfigItemToMap(SystemConfigItem config) {

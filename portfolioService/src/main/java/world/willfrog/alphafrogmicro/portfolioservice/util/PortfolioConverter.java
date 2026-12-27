@@ -6,11 +6,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.experimental.UtilityClass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioCashFlowPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioHoldingPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioTradePo;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.HoldingResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.PortfolioResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeAutoDeposit;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeResponse;
 
 import java.util.Collections;
@@ -53,6 +55,11 @@ public class PortfolioConverter {
 
     /** 交易流水转对外响应；silo 是所属分仓的取值（MANUAL / DISCIPLINE），由调用方按分仓主键换算。 */
     public static TradeResponse toTradeResponse(PortfolioTradePo po, String silo) {
+        return toTradeResponse(po, silo, null);
+    }
+
+    /** 同上，并带上这次入账自动补记的入金；没有补记时 autoDeposit 传 null。 */
+    public static TradeResponse toTradeResponse(PortfolioTradePo po, String silo, PortfolioCashFlowPo autoDeposit) {
         return TradeResponse.builder()
                 .id(po.getId())
                 .portfolioId(po.getPortfolioId())
@@ -69,6 +76,11 @@ public class PortfolioConverter {
                 .settleDate(po.getSettleDate())
                 .note(po.getNote())
                 .silo(silo)
+                .autoDeposit(autoDeposit == null ? null : TradeAutoDeposit.builder()
+                        .amount(autoDeposit.getAmount())
+                        .currency(autoDeposit.getCurrency())
+                        .flowId(autoDeposit.getId())
+                        .build())
                 .build();
     }
 

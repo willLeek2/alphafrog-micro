@@ -24,7 +24,7 @@ public interface AgentRunTraceCleanupDatabase {
     interface Session extends AutoCloseable {
 
         /**
-         * 在一个独立短事务里设置本地超时并删除一批已到期行。
+         * 在一个独立短事务里设置本地超时并删除一批长期明细到期行。
          *
          * @param batchSize         本批最多删除行数
          * @param lockTimeoutMs     {@code lock_timeout}，毫秒
@@ -34,12 +34,22 @@ public interface AgentRunTraceCleanupDatabase {
         long deleteDueBatch(int batchSize, long lockTimeoutMs, long statementTimeoutMs);
 
         /**
-         * 统计当前剩余已到期行数，供达到单次批次上限时写 {@code remainingDueRows}。
+         * 统计长期明细表当前剩余已到期行数，供达到单次批次上限时写 {@code remainingDueRows}。
          *
          * @param lockTimeoutMs     {@code lock_timeout}，毫秒
          * @param statementTimeoutMs {@code statement_timeout}，毫秒
          */
         long countDue(long lockTimeoutMs, long statementTimeoutMs);
+
+        /**
+         * 在一个独立短事务里设置本地超时并删除一批归档事件到期行。
+         */
+        long deleteArchiveEventDueBatch(int batchSize, long lockTimeoutMs, long statementTimeoutMs);
+
+        /**
+         * 统计归档事件表当前剩余已到期行数。
+         */
+        long countArchiveEventDue(long lockTimeoutMs, long statementTimeoutMs);
 
         /**
          * 释放咨询锁并关闭专用连接；实现不得向外抛出异常掩盖本轮结果。

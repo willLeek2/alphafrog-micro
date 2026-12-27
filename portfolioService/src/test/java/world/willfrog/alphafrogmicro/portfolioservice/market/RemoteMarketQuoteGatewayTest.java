@@ -15,6 +15,7 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.AssetDailyItem;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.AssetInfoItem;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.CalendarTradingDayStatusRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.CalendarTradingDayStatusResponse;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.CalendarTradingDaysCountResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetDailyRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetDailyResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetInfoResponse;
@@ -254,6 +255,35 @@ class RemoteMarketQuoteGatewayTest {
         when(core.getAssetInfo(any())).thenThrow(new IllegalStateException("boom"));
         assertThrows(IllegalStateException.class, () -> gateway.mark(
                 "600000.SH", "stock", LocalDate.of(2024, 6, 1), new BigDecimal("10")));
+    }
+
+    @Test
+    void tradingDayStatusMapsRpcExceptionToQueryFailed() {
+        when(calendars.isTradingDay(any())).thenThrow(new RpcException("calendar down"));
+
+        assertEquals(MarketQuotePort.TradingDayStatus.QUERY_FAILED,
+                gateway.tradingDayStatus("stock", LocalDate.of(2024, 1, 1)));
+    }
+
+    @Test
+    void tradingDayStatusMapsMissingRecordAndEmptyNearest() {
+        when(calendars.isTradingDay(any())).thenReturn(CalendarTradingDayStatusResponse.newBuilder()
+                .setExchange("SSE")
+                .setCalendarRecordFound(false)
+                .setTradingDay(false)
+                .build());
+        assertEquals(MarketQuotePort.TradingDayStatus.RECORD_MISSING,
+                gateway.tradingDayStatus("stock", LocalDate.of(2009, 1, 1)));
+
+        when(calendars.isTradingDay(any())).thenReturn(CalendarTradingDayStatusResponse.newBuilder()
+                .setExchange("SSE")
+                .setCalendarRecordFound(true)
+                .setTradingDay(false)
+                .build());
+        when(calendars.getTradingDaysCountByDateRange(any())).thenReturn(
+                CalendarTradingDaysCountResponse.newBuilder().setLastTradingDate(0).build());
+        assertEquals(MarketQuotePort.TradingDayStatus.NEAREST_MISSING,
+                gateway.tradingDayStatus("stock", LocalDate.of(2024, 1, 1)));
     }
 
     @Test

@@ -18,7 +18,9 @@ import world.willfrog.alphafrogmicro.portfolio.idl.StrategyBacktestRunListReques
 import world.willfrog.alphafrogmicro.portfolio.idl.StrategyBacktestRunListResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.StrategyBacktestRunMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.StrategyDubboService;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListStrategyIndicatorsRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.StrategyGetRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.StrategyIndicatorMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.StrategyListRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.StrategyListResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.StrategyMessage;
@@ -33,6 +35,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyBacktestRunCreateRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyBacktestRunResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyCreateRequest;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyIndicatorResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyNavResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetResponse;
@@ -116,6 +119,32 @@ public class StrategyController {
             return handleRpcError(e, "查询策略列表");
         } catch (Exception e) {
             return handleError(e, "查询策略列表");
+        }
+    }
+
+    @GetMapping("/indicators")
+    public ResponseWrapper<List<StrategyIndicatorResponse>> listIndicators(Authentication authentication) {
+        String userId = resolveUserId(authentication);
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            ListStrategyIndicatorsRequest req = ListStrategyIndicatorsRequest.newBuilder()
+                    .setUserId(userId)
+                    .build();
+            List<StrategyIndicatorResponse> items = new ArrayList<>();
+            for (StrategyIndicatorMessage item : strategyDubboService.listStrategyIndicators(req).getItemsList()) {
+                items.add(StrategyIndicatorResponse.builder()
+                        .name(emptyToNull(item.getName()))
+                        .field(emptyToNull(item.getField()))
+                        .defaultWindow(item.hasDefaultWindow() ? item.getDefaultWindow() : null)
+                        .build());
+            }
+            return ResponseWrapper.success(items);
+        } catch (RpcException e) {
+            return handleRpcError(e, "读取候选指标");
+        } catch (Exception e) {
+            return handleError(e, "读取候选指标");
         }
     }
 

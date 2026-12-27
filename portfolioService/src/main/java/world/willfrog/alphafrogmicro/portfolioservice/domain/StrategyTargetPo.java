@@ -14,6 +14,8 @@ public class StrategyTargetPo {
     private String symbol;
     private String symbolType;
     private BigDecimal targetWeight;
+    /** 目标组：DEFAULT、ON_TRUE、ON_FALSE。 */
+    private String targetGroup;
     private LocalDate effectiveDate;
     private OffsetDateTime createdAt;
     private OffsetDateTime updatedAt;

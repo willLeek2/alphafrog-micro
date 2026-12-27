@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyRuleVersionMapper">
+
+    <resultMap id="StrategyRuleVersionResultMap"
+               type="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyRuleVersionPo">
+        <id property="id" column="id"/>
+        <result property="strategyId" column="strategy_id"/>
+        <result property="versionNo" column="version_no"/>
+        <result property="snapshotJson" column="snapshot_json"/>
+        <result property="userId" column="user_id"/>
+        <result property="createdAt" column="created_at"/>
+    </resultMap>
+
+    <sql id="ruleVersionColumns">
+        id, strategy_id, version_no, snapshot_json::text AS snapshot_json, user_id, created_at
+    </sql>
+
+    <insert id="insert" parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyRuleVersionPo"
+            useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_strategy_rule_version
+        (strategy_id, version_no, snapshot_json, user_id)
+        VALUES
+        (#{strategyId}, #{versionNo}, CAST(#{snapshotJson} AS jsonb), #{userId})
+    </insert>
+
+    <select id="findByStrategyAndVersion" resultMap="StrategyRuleVersionResultMap">
+        SELECT <include refid="ruleVersionColumns"/>
+        FROM alphafrog_strategy_rule_version
+        WHERE strategy_id = #{strategyId}
+          AND version_no = #{versionNo}
+          AND user_id = #{userId}
+        LIMIT 1
+    </select>
+
+    <select id="listByStrategy" resultMap="StrategyRuleVersionResultMap">
+        SELECT <include refid="ruleVersionColumns"/>
+        FROM alphafrog_strategy_rule_version
+        WHERE strategy_id = #{strategyId}
+          AND user_id = #{userId}
+        ORDER BY version_no DESC
+    </select>
+
+    <select id="maxVersionNo" resultType="java.lang.Integer">
+        SELECT MAX(version_no)
+        FROM alphafrog_strategy_rule_version
+        WHERE strategy_id = #{strategyId}
+    </select>
+
+    <select id="findById" resultMap="StrategyRuleVersionResultMap">
+        SELECT <include refid="ruleVersionColumns"/>
+        FROM alphafrog_strategy_rule_version
+        WHERE id = #{id}
+        LIMIT 1
+    </select>
+</mapper>

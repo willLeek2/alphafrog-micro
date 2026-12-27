@@ -12,6 +12,8 @@ public final class AdminOperationActions {
     public static final String RUN_START = "RUN_START";
     public static final String EXPORT_DATA = "EXPORT_DATA";
     public static final String VIEW_RUN_DETAIL = "VIEW_RUN_DETAIL";
+    public static final String RUN_TRACE_VIEW = "RUN_TRACE_VIEW";
+    public static final String RUN_TRACE_CALL_VIEW = "RUN_TRACE_CALL_VIEW";
     public static final String FETCH_JOB_CREATE = "FETCH_JOB_CREATE";
     public static final String FETCH_JOB_CANCEL = "FETCH_JOB_CANCEL";
     public static final String FETCH_JOB_DELETE = "FETCH_JOB_DELETE";

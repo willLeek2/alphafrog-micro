@@ -13,9 +13,9 @@ import java.sql.Statement;
 /**
  * 运行轨迹到期清理的 JDBC 实现：在一条专用连接上持有会话级咨询锁，每批一个独立短事务。
  *
- * <p>清理 SQL 只在本实现里：只按 {@code (expires_at, id)} 索引定位到期行、只操作
- * {@code alphafrog_agent_run_trace_detail} 一张表，不触碰运行表或事件表；写入侧 Mapper 不再保留
- * 未使用的清理语句。专用连接由本实现自行获取和关闭，不参与 Spring 事务也不复用 MyBatis 会话，
+ * <p>清理 SQL 只在本实现里：只按 {@code (expires_at, id)} 索引定位到期行，分别操作
+ * {@code alphafrog_agent_run_trace_detail} 与 {@code alphafrog_agent_run_trace_event}，
+ * 不触碰运行表、不清除轨迹不完整标记。专用连接由本实现自行获取和关闭，不参与 Spring 事务也不复用 MyBatis 会话，
  * 这样会话级咨询锁与每批独立提交都落在同一条物理连接上。</p>
  */
 @Component
@@ -41,6 +41,21 @@ public class JdbcAgentRunTraceCleanupDatabase implements AgentRunTraceCleanupDat
     /** 统计剩余到期行数，条件与删除批次一致。 */
     static final String SQL_COUNT_DUE =
             "SELECT COUNT(*) FROM alphafrog_agent_run_trace_detail "
+                    + "WHERE expires_at < CURRENT_TIMESTAMP";
+
+    /**
+     * 按 {@code (expires_at, id)} 索引定位并删除一批归档事件到期行。
+     * 形状与长期明细删除语句相同，只换表名。
+     */
+    static final String SQL_DELETE_ARCHIVE_EVENT_DUE_BATCH =
+            "DELETE FROM alphafrog_agent_run_trace_event WHERE id IN ("
+                    + "SELECT id FROM alphafrog_agent_run_trace_event "
+                    + "WHERE expires_at < CURRENT_TIMESTAMP "
+                    + "ORDER BY expires_at ASC, id ASC LIMIT ?)";
+
+    /** 统计归档事件剩余到期行数，条件与删除批次一致。 */
+    static final String SQL_COUNT_ARCHIVE_EVENT_DUE =
+            "SELECT COUNT(*) FROM alphafrog_agent_run_trace_event "
                     + "WHERE expires_at < CURRENT_TIMESTAMP";
 
     private final DataSource dataSource;
@@ -126,13 +141,37 @@ public class JdbcAgentRunTraceCleanupDatabase implements AgentRunTraceCleanupDat
 
         @Override
         public long deleteDueBatch(int batchSize, long lockTimeoutMs, long statementTimeoutMs) {
+            return deleteDueBatch(SQL_DELETE_DUE_BATCH, "删除到期运行轨迹明细批次失败",
+                    batchSize, lockTimeoutMs, statementTimeoutMs);
+        }
+
+        @Override
+        public long countDue(long lockTimeoutMs, long statementTimeoutMs) {
+            return countDue(SQL_COUNT_DUE, "统计剩余到期运行轨迹明细行数失败",
+                    "countDue", lockTimeoutMs, statementTimeoutMs);
+        }
+
+        @Override
+        public long deleteArchiveEventDueBatch(int batchSize, long lockTimeoutMs, long statementTimeoutMs) {
+            return deleteDueBatch(SQL_DELETE_ARCHIVE_EVENT_DUE_BATCH, "删除到期运行事件归档批次失败",
+                    batchSize, lockTimeoutMs, statementTimeoutMs);
+        }
+
+        @Override
+        public long countArchiveEventDue(long lockTimeoutMs, long statementTimeoutMs) {
+            return countDue(SQL_COUNT_ARCHIVE_EVENT_DUE, "统计剩余到期运行事件归档行数失败",
+                    "countArchiveEventDue", lockTimeoutMs, statementTimeoutMs);
+        }
+
+        private long deleteDueBatch(String sql, String failureMessage,
+                                    int batchSize, long lockTimeoutMs, long statementTimeoutMs) {
             if (batchSize <= 0) {
                 throw new IllegalArgumentException("batchSize 必须大于 0");
             }
             try {
                 beginBatchTransaction(lockTimeoutMs, statementTimeoutMs);
                 int deleted;
-                try (PreparedStatement statement = connection.prepareStatement(SQL_DELETE_DUE_BATCH)) {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
                     statement.setInt(1, batchSize);
                     deleted = statement.executeUpdate();
                 }
@@ -140,22 +179,22 @@ public class JdbcAgentRunTraceCleanupDatabase implements AgentRunTraceCleanupDat
                 return deleted;
             } catch (SQLException failure) {
                 rollbackQuietly();
-                throw new IllegalStateException("删除到期运行轨迹明细批次失败", failure);
+                throw new IllegalStateException(failureMessage, failure);
             } catch (RuntimeException failure) {
                 rollbackQuietly();
                 throw failure;
             }
         }
 
-        @Override
-        public long countDue(long lockTimeoutMs, long statementTimeoutMs) {
+        private long countDue(String sql, String failureMessage, String operation,
+                              long lockTimeoutMs, long statementTimeoutMs) {
             try {
                 beginBatchTransaction(lockTimeoutMs, statementTimeoutMs);
                 long due;
-                try (PreparedStatement statement = connection.prepareStatement(SQL_COUNT_DUE);
+                try (PreparedStatement statement = connection.prepareStatement(sql);
                      ResultSet result = statement.executeQuery()) {
                     if (!result.next()) {
-                        throw new SQLException("countDue 未返回结果");
+                        throw new SQLException(operation + " 未返回结果");
                     }
                     due = result.getLong(1);
                 }
@@ -163,7 +202,7 @@ public class JdbcAgentRunTraceCleanupDatabase implements AgentRunTraceCleanupDat
                 return due;
             } catch (SQLException failure) {
                 rollbackQuietly();
-                throw new IllegalStateException("统计剩余到期运行轨迹明细行数失败", failure);
+                throw new IllegalStateException(failureMessage, failure);
             } catch (RuntimeException failure) {
                 rollbackQuietly();
                 throw failure;

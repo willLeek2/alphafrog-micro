@@ -27,6 +27,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.CashFlowService;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -252,14 +253,53 @@ class CashFlowServiceImplTest {
         BizException error = assertThrows(BizException.class, () -> service.ensureCashNeverNegative(flows, List.of(
                 service.tradeEffect(first, 10L, 1), service.tradeEffect(second, 11L, 2))));
 
-        assertEquals("第 2 笔买入后现金不足：2024-01-03 还差 100 CNY", error.getMessage());
+        assertEquals("第 2 笔买入后现金不足：2024-01-03 还差 100.00 CNY", error.getMessage());
 
         PortfolioTradePo big = trade(3L, "2024-01-03", "BUY", "300", "5");
         BizException single = assertThrows(BizException.class, () -> service.ensureCashNeverNegative(flows, List.of(
                 service.tradeEffect(big, 11L, 2))));
-        assertEquals("现金不足：2024-01-03 还差 500 CNY", single.getMessage());
+        assertEquals("现金不足：2024-01-03 还差 500.00 CNY", single.getMessage());
 
         service.ensureCashNeverNegative(flows, List.of(service.tradeEffect(first, 10L, 1)));
+    }
+
+    @Test
+    void autoDepositPlanTopsUpOnlyTheBuyThatOverdraws() {
+        PortfolioTradePo first = trade(1L, "2024-01-02", "BUY", "100", "6");
+        PortfolioTradePo second = trade(2L, "2024-01-03", "BUY", "100", "5");
+        List<PortfolioCashFlowPo> flows = List.of(flow(1L, "2024-01-01", "CASH_IN", "1000", "CNY", CashFlowService.SOURCE_DEPOSIT));
+
+        CashTimeline.AutoDepositPlan plan = service.planAutoDeposits(flows, List.of(
+                service.tradeEffect(first, 10L, 1), service.tradeEffect(second, 11L, 2)));
+
+        assertTrue(plan.unfixable().isEmpty());
+        assertEquals(Map.of(2, new BigDecimal("100.000000")), plan.amounts());
+
+        // 已有流水本身已经为负时没有可以归责的本次买入，方案里带着这一处。
+        CashTimeline.AutoDepositPlan unfixable = service.planAutoDeposits(
+                List.of(flow(1L, "2024-01-01", "CASH_OUT", "100", "CNY", CashFlowService.SOURCE_TRADE)),
+                List.of(service.tradeEffect(second, 11L, 2)));
+        assertTrue(unfixable.unfixable().isPresent());
+        assertTrue(unfixable.amounts().isEmpty());
+    }
+
+    @Test
+    void autoDepositIsRecordedAsADepositLinkedToTheTrade() {
+        PortfolioTradePo buy = trade(77L, "2024-01-03", "BUY", "100", "10");
+
+        service.recordAutoDeposit(buy, new BigDecimal("1000"));
+
+        ArgumentCaptor<PortfolioCashFlowPo> row = ArgumentCaptor.forClass(PortfolioCashFlowPo.class);
+        verify(cashFlowMapper).insert(row.capture());
+        assertEquals("CASH_IN", row.getValue().getDirection());
+        assertEquals(CashFlowService.SOURCE_DEPOSIT, row.getValue().getSource());
+        assertEquals(0, new BigDecimal("1000").compareTo(row.getValue().getAmount()));
+        assertEquals("CNY", row.getValue().getCurrency());
+        assertEquals("2024-01-03", row.getValue().getBusinessDate());
+        assertEquals(10L, row.getValue().getSiloId());
+        assertEquals(77L, row.getValue().getTradeId());
+        assertEquals(CashFlowService.NOTE_AUTO_SUPPLEMENT, row.getValue().getNote());
+        assertEquals("{\"autoSupplement\":true}", row.getValue().getPayloadJson());
     }
 
     private static String message(CashFlowCreateRequest request) {

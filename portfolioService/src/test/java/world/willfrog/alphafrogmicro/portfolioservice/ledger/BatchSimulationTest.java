@@ -12,7 +12,6 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -52,12 +51,12 @@ class BatchSimulationTest {
         effects.add(cash("2024-01-05", 203, true, 3, "-1500"));
         effects.add(cash("2024-01-07", 205, true, 5, "-100"));
 
-        BatchSimulation.checkCash(effects, errors, failed);
-
-        assertEquals(2, errors.size());
-        assertEquals("买入后现金不足：2024-01-05 还差 1300 CNY", errors.get(3));
+        // 现金：1000 + 1200 - 2000 = 200，第 3 行买入 1500 缺 1300；补到 0 后第 5 行买入 100 又缺 100。现金不够不再报错。
+        assertEquals(Map.of(3, new BigDecimal("1300.000000"), 5, new BigDecimal("100.000000")),
+                BatchSimulation.planAutoDeposits(effects));
+        assertEquals(1, errors.size());
         assertEquals("卖出数量超过当时持仓 0", errors.get(4));
-        assertEquals(Set.of(3, 4), failed);
+        assertEquals(Set.of(4), failed);
     }
 
     @Test
@@ -76,35 +75,25 @@ class BatchSimulationTest {
     }
 
     @Test
-    void cashDeficitIsBlamedOnTheNearestProposedBuyAndOnlyOnce() {
-        // 入金 100；第 1 行买入花 50，第 2 行买入花 300：第 2 行不够，拿掉它以后第 1 行仍然成立，所以只报第 2 行。
+    void onlyTheRowWhoseBuyOverdrawsIsToppedUp() {
+        // 入金 100；第 1 行买入花 50 够用，第 2 行买入花 300 缺 250：只给第 2 行补 250。
         List<CashTimeline.Effect> effects = List.of(
                 cash("2024-01-01", 1, false, null, "100"),
                 cash("2024-01-02", 101, true, 1, "-50"),
                 cash("2024-01-03", 102, true, 2, "-300"));
-        Map<Integer, String> errors = new HashMap<>();
-        Set<Integer> failed = new HashSet<>();
 
-        BatchSimulation.checkCash(effects, errors, failed);
-
-        assertEquals(Map.of(2, "买入后现金不足：2024-01-03 还差 250 CNY"), errors);
-        assertEquals(Set.of(2), failed);
+        assertEquals(Map.of(2, new BigDecimal("250.000000")), BatchSimulation.planAutoDeposits(effects));
     }
 
     @Test
-    void negativeBalanceAlreadyInExistingFlowsIsNotBlamedOnAnyRow() {
+    void negativeBalanceAlreadyInExistingFlowsProducesNoPlan() {
         List<CashTimeline.Effect> effects = List.of(
                 cash("2024-01-01", 1, false, null, "10"),
                 cash("2024-01-02", 2, false, null, "-30"),
-                cash("2024-01-03", 102, true, 1, "5"));
-        Map<Integer, String> errors = new HashMap<>();
-        Set<Integer> failed = new HashSet<>();
+                cash("2024-01-03", 102, true, 1, "-5"));
 
-        BatchSimulation.checkCash(effects, errors, failed);
-
-        // 已有流水本身就为负，没有本次买入可归责，这里不报错（迁移前的历史数据由迁移与估值处理）。
-        assertTrue(errors.isEmpty());
-        assertFalse(failed.contains(1));
+        // 已有流水本身就为负，没有本次买入可归责，不补记也不报错（迁移前的历史数据由迁移与估值处理）。
+        assertTrue(BatchSimulation.planAutoDeposits(effects).isEmpty());
     }
 
     private static BatchSimulation.Leg leg(String date, long orderKey, boolean proposed, Integer row, String symbol,

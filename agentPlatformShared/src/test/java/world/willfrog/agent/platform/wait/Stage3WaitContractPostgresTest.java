@@ -2597,8 +2597,6 @@ class Stage3WaitContractPostgresTest {
         // 这些值平时由配置注入，直接 new 出来是 0/空；显式给上，免得量的是个退化配置。
         ReflectionTestUtils.setField(service, "ttlMinutes", 60);
         ReflectionTestUtils.setField(service, "checkpointVersion", "v2");
-        ReflectionTestUtils.setField(service, "payloadMaxChars", 10000);
-        ReflectionTestUtils.setField(service, "payloadPreviewChars", 4096);
         ReflectionTestUtils.setField(service, "serviceLeaseTtlSeconds", 120L);
         return service;
     }
