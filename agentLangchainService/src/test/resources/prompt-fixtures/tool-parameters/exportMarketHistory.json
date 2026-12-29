@@ -1,0 +1,12 @@
+{
+  "fragment": "tool.parameters.exportMarketHistory",
+  "purpose": "TOOL_PARAMETER_DESCRIPTIONS",
+  "bodyType": "FIXED",
+  "body": "{\"/properties/start_year/description\":\"Inclusive start year. Integer, minimum 2017.\",\"/properties/end_year/description\":\"Inclusive end year. Span at most 10 years, not after the current Shanghai year.\",\"/properties/kinds/description\":\"Optional comma-separated kinds. Omit to export every registered kind.\",\"/properties/include_delisted/description\":\"Whether stock_list keeps delisted names. Default true.\"}",
+  "variables": [],
+  "source": {
+    "toolName": "exportMarketHistory",
+    "repository": "alphafrog-micro",
+    "kind": "JAVA_SCHEMA_DESCRIPTIONS"
+  }
+}
