@@ -9,6 +9,7 @@ import base64
 import errno
 import hashlib
 import os
+import stat
 import uuid
 from unittest import mock
 
@@ -847,7 +848,15 @@ class FileOpsHttpFailurePathsTest(FileOpsHttpTestBase):
         root = self.ws_dir(wid)
         (root / "a.txt").write_text("hello", encoding="utf-8")
         self.wake_calls.clear()
-        with mock.patch("os.fchown", side_effect=OSError(errno.EPERM, "denied")):
+        real_fchown = os.fchown
+
+        def fail_fchown_for_files_only(fd: int, uid: int, gid: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                real_fchown(fd, uid, gid)
+                return
+            raise OSError(errno.EPERM, "denied")
+
+        with mock.patch("os.fchown", side_effect=fail_fchown_for_files_only):
             body = self.post(
                 "replace",
                 {
