@@ -19,13 +19,19 @@ import java.util.Map;
 @Slf4j
 public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImplBase {
 
+    static final int DIVIDEND_PAGE_LIMIT = 2000;
+    static final int STK_LIMIT_PAGE_LIMIT = 5800;
+
     private final TuShareRequestUtils tuShareRequestUtils;
     private final DomesticStockStoreUtils domesticStockStoreUtils;
+    private final CorporateActionStore corporateActionStore;
 
     public DomesticStockFetchServiceImpl(TuShareRequestUtils tuShareRequestUtils,
-                                         DomesticStockStoreUtils domesticStockStoreUtils) {
+                                         DomesticStockStoreUtils domesticStockStoreUtils,
+                                         CorporateActionStore corporateActionStore) {
         this.tuShareRequestUtils = tuShareRequestUtils;
         this.domesticStockStoreUtils = domesticStockStoreUtils;
+        this.corporateActionStore = corporateActionStore;
     }
 
     @Override
@@ -827,5 +833,103 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
         }
         return DomesticFinaIndicatorFetchByPeriodResponse.newBuilder().setStatus("success")
                 .setFetchedItemsCount(result).build();
+    }
+
+    public int fetchStockDividendByTsCode(String tsCode, int offset, int limit) {
+        return fetchPaged("dividend", Map.of("ts_code", tsCode),
+                offset, positiveOr(limit, DIVIDEND_PAGE_LIMIT), DIVIDEND_PAGE_LIMIT,
+                corporateActionStore::storeDividend);
+    }
+
+    public int fetchStockDividendByAnnDate(String annDate, int offset, int limit) {
+        return fetchPaged("dividend", Map.of("ann_date", annDate),
+                offset, positiveOr(limit, DIVIDEND_PAGE_LIMIT), DIVIDEND_PAGE_LIMIT,
+                corporateActionStore::storeDividend);
+    }
+
+    public int fetchStockDividendByImpAnnDate(String impAnnDate, int offset, int limit) {
+        return fetchPaged("dividend", Map.of("imp_ann_date", impAnnDate),
+                offset, positiveOr(limit, DIVIDEND_PAGE_LIMIT), DIVIDEND_PAGE_LIMIT,
+                corporateActionStore::storeDividend);
+    }
+
+    public int fetchStkLimitByTradeDate(String tradeDate, int offset, int limit) {
+        return fetchPaged("stk_limit", Map.of("trade_date", tradeDate),
+                offset, positiveOr(limit, STK_LIMIT_PAGE_LIMIT), STK_LIMIT_PAGE_LIMIT,
+                corporateActionStore::storeStkLimit);
+    }
+
+    public int fetchStkLimitByTsCode(String tsCode, String startDate, String endDate, int offset, int limit) {
+        Map<String, Object> query = new HashMap<>();
+        query.put("ts_code", tsCode);
+        if (startDate != null && !startDate.isBlank()) {
+            query.put("start_date", startDate);
+        } else {
+            query.put("start_date", "20170101");
+        }
+        if (endDate != null && !endDate.isBlank()) {
+            query.put("end_date", endDate);
+        }
+        return fetchPaged("stk_limit", query,
+                offset, positiveOr(limit, STK_LIMIT_PAGE_LIMIT), STK_LIMIT_PAGE_LIMIT,
+                corporateActionStore::storeStkLimit);
+    }
+
+    public int fetchStockNamechangeByTsCode(String tsCode, int offset, int limit) {
+        return fetchPaged("namechange", Map.of("ts_code", tsCode),
+                offset, positiveOr(limit, 5000), 5000,
+                corporateActionStore::storeNamechange);
+    }
+
+    public int fetchStockNamechangeByDateWindow(String startDate, String endDate, int offset, int limit) {
+        Map<String, Object> query = new HashMap<>();
+        query.put("start_date", startDate);
+        query.put("end_date", endDate);
+        return fetchPaged("namechange", query,
+                offset, positiveOr(limit, 5000), 5000,
+                corporateActionStore::storeNamechange);
+    }
+
+    private int fetchPaged(String apiName, Map<String, Object> queryParams,
+                           int offset, int pageLimit, int truncationSize,
+                           StoreFn storeFn) {
+        int total = 0;
+        int currentOffset = Math.max(offset, 0);
+        while (true) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("api_name", apiName);
+            Map<String, Object> pageQuery = new HashMap<>(queryParams);
+            pageQuery.put("limit", pageLimit);
+            pageQuery.put("offset", currentOffset);
+            params.put("params", pageQuery);
+            JSONObject response = tuShareRequestUtils.createTusharePostRequest(params);
+            if (response == null || response.getJSONObject("data") == null) {
+                return total == 0 ? -1 : total;
+            }
+            JSONArray data = response.getJSONObject("data").getJSONArray("items");
+            JSONArray fields = response.getJSONObject("data").getJSONArray("fields");
+            int pageSize = data == null ? 0 : data.size();
+            if (pageSize == truncationSize) {
+                log.warn("TuShare {} 本页正好 {} 行，按截断继续翻页 offset={}", apiName, truncationSize, currentOffset);
+            }
+            int stored = storeFn.store(data, fields);
+            if (stored < 0) {
+                return total == 0 ? -1 : total;
+            }
+            total += stored;
+            if (pageSize < pageLimit) {
+                return total;
+            }
+            currentOffset += pageLimit;
+        }
+    }
+
+    private static int positiveOr(int value, int fallback) {
+        return value > 0 ? value : fallback;
+    }
+
+    @FunctionalInterface
+    private interface StoreFn {
+        int store(JSONArray data, JSONArray fields);
     }
 }

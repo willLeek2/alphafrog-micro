@@ -149,6 +149,8 @@ final class MarketDataFinancialTools {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("ts_code", item.getTsCode());
             row.put("end_date", item.getEndDate());
+            row.put("ann_date", item.getAnnDate());
+            row.put("f_ann_date", item.getFAnnDate());
             row.put("report_type", item.getReportType());
             row.put("total_revenue", item.getTotalRevenue());
             row.put("revenue", item.getRevenue());
@@ -167,6 +169,8 @@ final class MarketDataFinancialTools {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("ts_code", item.getTsCode());
             row.put("end_date", item.getEndDate());
+            row.put("ann_date", item.getAnnDate());
+            row.put("f_ann_date", item.getFAnnDate());
             row.put("report_type", item.getReportType());
             row.put("total_assets", item.getTotalAssets());
             row.put("total_liab", item.getTotalLiab());
@@ -186,6 +190,8 @@ final class MarketDataFinancialTools {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("ts_code", item.getTsCode());
             row.put("end_date", item.getEndDate());
+            row.put("ann_date", item.getAnnDate());
+            row.put("f_ann_date", item.getFAnnDate());
             row.put("report_type", item.getReportType());
             row.put("n_cashflow_act", item.getNCashflowAct());
             row.put("n_cashflow_inv_act", item.getNCashflowInvAct());
@@ -238,13 +244,13 @@ final class MarketDataFinancialTools {
 
     private List<String> headers(String type) {
         return switch (type) {
-            case "income" -> Arrays.asList("ts_code", "end_date", "report_type", "total_revenue", "revenue",
-                    "n_income", "n_income_attr_p", "basic_eps", "ebit", "ebitda", "rd_exp");
-            case "balancesheet" -> Arrays.asList("ts_code", "end_date", "report_type", "total_assets", "total_liab",
-                    "total_cur_assets", "total_cur_liab", "total_hldr_eqy_exc_min_int", "money_cap", "inventories",
-                    "lt_borr", "st_borr");
-            case "cashflow" -> Arrays.asList("ts_code", "end_date", "report_type", "n_cashflow_act",
-                    "n_cashflow_inv_act", "n_cash_flows_fnc_act", "free_cashflow", "c_fr_sale_sg");
+            case "income" -> Arrays.asList("ts_code", "end_date", "ann_date", "f_ann_date", "report_type",
+                    "total_revenue", "revenue", "n_income", "n_income_attr_p", "basic_eps", "ebit", "ebitda", "rd_exp");
+            case "balancesheet" -> Arrays.asList("ts_code", "end_date", "ann_date", "f_ann_date", "report_type",
+                    "total_assets", "total_liab", "total_cur_assets", "total_cur_liab", "total_hldr_eqy_exc_min_int",
+                    "money_cap", "inventories", "lt_borr", "st_borr");
+            case "cashflow" -> Arrays.asList("ts_code", "end_date", "ann_date", "f_ann_date", "report_type",
+                    "n_cashflow_act", "n_cashflow_inv_act", "n_cash_flows_fnc_act", "free_cashflow", "c_fr_sale_sg");
             case "express" -> Arrays.asList("ts_code", "end_date", "ann_date", "revenue", "operate_profit", "n_income",
                     "total_assets", "total_hldr_eqy_exc_min_int", "diluted_eps", "diluted_roe", "yoy_net_profit",
                     "yoy_sales", "perf_summary");

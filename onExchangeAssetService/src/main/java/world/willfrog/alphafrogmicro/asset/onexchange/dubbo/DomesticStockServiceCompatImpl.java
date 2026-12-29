@@ -340,7 +340,9 @@ public class DomesticStockServiceCompatImpl
             StockIncomeItem.Builder itemBuilder = StockIncomeItem.newBuilder()
                     .setTsCode(nvl(row.getTsCode()))
                     .setEndDate(formatDate(row.getEndDate()))
-                    .setReportType(nvl(row.getReportType()));
+                    .setReportType(nvl(row.getReportType()))
+                    .setAnnDate(formatDate(row.getAnnDate()))
+                    .setFAnnDate(formatDate(row.getFAnnDate()));
             if (row.getTotalRevenue() != null) {
                 itemBuilder.setTotalRevenue(row.getTotalRevenue());
             }
@@ -382,7 +384,9 @@ public class DomesticStockServiceCompatImpl
             StockBalancesheetItem.Builder itemBuilder = StockBalancesheetItem.newBuilder()
                     .setTsCode(nvl(row.getTsCode()))
                     .setEndDate(formatDate(row.getEndDate()))
-                    .setReportType(nvl(row.getReportType()));
+                    .setReportType(nvl(row.getReportType()))
+                    .setAnnDate(formatDate(row.getAnnDate()))
+                    .setFAnnDate(formatDate(row.getFAnnDate()));
             if (row.getTotalAssets() != null) {
                 itemBuilder.setTotalAssets(row.getTotalAssets());
             }
@@ -426,7 +430,9 @@ public class DomesticStockServiceCompatImpl
             StockCashflowItem.Builder itemBuilder = StockCashflowItem.newBuilder()
                     .setTsCode(nvl(row.getTsCode()))
                     .setEndDate(formatDate(row.getEndDate()))
-                    .setReportType(nvl(row.getReportType()));
+                    .setReportType(nvl(row.getReportType()))
+                    .setAnnDate(formatDate(row.getAnnDate()))
+                    .setFAnnDate(formatDate(row.getFAnnDate()));
             if (row.getNCashflowAct() != null) {
                 itemBuilder.setNCashflowAct(row.getNCashflowAct());
             }

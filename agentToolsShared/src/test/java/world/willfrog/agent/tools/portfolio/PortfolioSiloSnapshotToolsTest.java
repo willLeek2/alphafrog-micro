@@ -1,0 +1,100 @@
+package world.willfrog.agent.tools.portfolio;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.alphafrogmicro.portfolio.idl.GetPortfolioRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosResponse;
+import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
+import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioMessage;
+import world.willfrog.alphafrogmicro.portfolio.idl.SiloMessage;
+import world.willfrog.alphafrogmicro.portfolio.idl.ValuationPositionMessage;
+
+import java.lang.reflect.Field;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class PortfolioSiloSnapshotToolsTest {
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @AfterEach
+    void clear() {
+        AgentContext.clear();
+    }
+
+    @Test
+    void returnsCashAndPositionsFromSiloList() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any(GetPortfolioRequest.class)))
+                .thenReturn(PortfolioMessage.newBuilder().setId(9).setUserId("user-1").build());
+        when(dubbo.listPortfolioSilos(any(ListPortfolioSilosRequest.class)))
+                .thenReturn(ListPortfolioSilosResponse.newBuilder()
+                        .addItems(SiloMessage.newBuilder()
+                                .setPortfolioId(9)
+                                .setSilo("MANUAL")
+                                .setCurrency("CNY")
+                                .setCashBalance("1000.00")
+                                .setMarketValue("2500.00")
+                                .setNetValue("3500.00")
+                                .setValuationDate("2024-01-02")
+                                .addPositions(ValuationPositionMessage.newBuilder()
+                                        .setSymbol("600519.SH")
+                                        .setSymbolType("STOCK")
+                                        .setQuantity("10")
+                                        .setLastPrice("250.00")
+                                        .setMarketValue("2500.00")
+                                        .build())
+                                .build())
+                        .build());
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "20240102"));
+        assertTrue(root.path("ok").asBoolean());
+        assertEquals("1000.00", root.path("data").path("cash_balance").asText());
+        assertEquals("600519.SH", root.path("data").path("positions").get(0).path("symbol").asText());
+        assertEquals("STOCK", root.path("data").path("positions").get(0).path("symbol_type").asText());
+        verify(dubbo).listPortfolioSilos(any(ListPortfolioSilosRequest.class));
+    }
+
+    @Test
+    void missingSiloReturnsSiloNotFound() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenReturn(PortfolioMessage.newBuilder().setId(9).build());
+        when(dubbo.listPortfolioSilos(any())).thenReturn(ListPortfolioSilosResponse.newBuilder()
+                .addItems(SiloMessage.newBuilder().setSilo("MANUAL").setValuationDate("2024-01-02").build())
+                .build());
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "DISCIPLINE", "2024-01-02"));
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SILO_NOT_FOUND", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void invalidDateReturnsDateInvalid() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, mock(PortfolioDubboService.class));
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024/01/02"));
+        assertEquals("DATE_INVALID", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void classDoesNotDependOnTradeOrCashFlowServices() {
+        for (Field field : PortfolioSiloSnapshotTools.class.getDeclaredFields()) {
+            String typeName = field.getType().getName();
+            assertFalse(typeName.contains("TradeService"), field.getName());
+            assertFalse(typeName.contains("CashFlowService"), field.getName());
+        }
+    }
+}

@@ -1269,6 +1269,47 @@ public class FetchTopicConsumer {
                     }
                     break;
 
+                case "stock_dividend":
+                    if (taskSubType == 1) {
+                        result = domesticStockFetchService.fetchStockDividendByTsCode(
+                                str(p, "ts_code"), num(p, "offset"), num(p, "limit"));
+                    } else if (taskSubType == 2) {
+                        result = domesticStockFetchService.fetchStockDividendByAnnDate(
+                                str(p, "ann_date"), num(p, "offset"), num(p, "limit"));
+                    } else if (taskSubType == 3) {
+                        result = domesticStockFetchService.fetchStockDividendByImpAnnDate(
+                                str(p, "imp_ann_date"), num(p, "offset"), num(p, "limit"));
+                    } else {
+                        result = -1;
+                    }
+                    break;
+
+                case "stk_limit":
+                    if (taskSubType == 1) {
+                        result = domesticStockFetchService.fetchStkLimitByTradeDate(
+                                str(p, "trade_date"), num(p, "offset"), num(p, "limit"));
+                    } else if (taskSubType == 2) {
+                        result = domesticStockFetchService.fetchStkLimitByTsCode(
+                                str(p, "ts_code"), str(p, "start_date"), str(p, "end_date"),
+                                num(p, "offset"), num(p, "limit"));
+                    } else {
+                        result = -1;
+                    }
+                    break;
+
+                case "stock_namechange":
+                    if (taskSubType == 1) {
+                        result = domesticStockFetchService.fetchStockNamechangeByTsCode(
+                                str(p, "ts_code"), num(p, "offset"), num(p, "limit"));
+                    } else if (taskSubType == 2) {
+                        result = domesticStockFetchService.fetchStockNamechangeByDateWindow(
+                                str(p, "start_date"), str(p, "end_date"),
+                                num(p, "offset"), num(p, "limit"));
+                    } else {
+                        result = -1;
+                    }
+                    break;
+
                 default:
                     result = -2;
                     break;

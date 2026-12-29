@@ -1,6 +1,6 @@
 {
   "baselineCommit" : "c241f5c0f2f04ab021faac354af274368543c039",
-  "memberCount" : 117,
+  "memberCount" : 121,
   "items" : [
     {
       "operation" : "CreatePrompt",
@@ -1292,6 +1292,40 @@
     },
     {
       "operation" : "CreatePrompt",
+      "key" : "tool.capability.exportMarketHistory",
+      "request" : {
+        "name" : "tool.capability.exportMarketHistory",
+        "initialVersion" : {
+          "body" : "批量导出行情历史 Parquet 分片，供策略回测读取；不含北交所。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "5245b98891e570de16bffe853cb1d28053f21186047bdd49d6f47461fc28e692"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.capability.getPortfolioSiloSnapshot",
+      "request" : {
+        "name" : "tool.capability.getPortfolioSiloSnapshot",
+        "initialVersion" : {
+          "body" : "读取投资组合某一分仓的现金与持仓估值快照。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "0cef89dbb6a3e08d1946a30647d6d50a07abcecea08ab5bffdac58b720b18f0b"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
       "key" : "toolSummarySystemPrompt",
       "request" : {
         "name" : "toolSummarySystemPrompt",
@@ -1388,6 +1422,23 @@
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
             "sourceSha256" : "9cb8675cdb84f54f71363e39bcf0f5efc5b73578bdb58476ebae4f2e197470b8"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.exportMarketHistory",
+      "request" : {
+        "name" : "tool.description.exportMarketHistory",
+        "initialVersion" : {
+          "body" : "按种类批量导出 A 股行情历史为 Parquet 分片，供回测或分析读取。不含北交所。\n\n参数：kinds 为逗号分隔的种类名，可取 stock_daily / etf_daily / etf_adj / fund_nav / trade_calendar / index_weight / sw_member / stock_list / stock_dividend / stk_limit / stock_namechange；startDate 与 endDate 必须是 YYYYMMDD，开始不晚于结束。\n\n成功时 data.dataset_ids 是平台数据集编号列表，data.dataset_id 在有清单时等于清单编号。沙箱读取不要使用这些编号当路径：先看 /sandbox/paths_dataset.csv 的文件名对应本次运行编号，再用 load_datasets(编号) 读取。\n中途失败不会登记任何分片，也不返回 manifest_dataset_id。单片上限 32 MiB，超过会按年→交易所 SSE/SZSE→季→月切开。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "8c95adb03d9c50c88fa48b9f2409e330cae5636b41c27c13282b4f50f3166477"
           }
         }
       }
@@ -1507,6 +1558,23 @@
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
             "sourceSha256" : "2a16d15b9a044993b7c2259d476a710bce30aa04e1c6d7eff964f2ac9e7fe569"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.getPortfolioSiloSnapshot",
+      "request" : {
+        "name" : "tool.description.getPortfolioSiloSnapshot",
+        "initialVersion" : {
+          "body" : "读取当前用户某个投资组合指定分仓在某一估值日的现金余额与持仓快照。\n\n参数：portfolioId 为正整数；silo 为 MANUAL 或 DISCIPLINE；date 可选，YYYYMMDD 或 YYYY-MM-DD，省略为当天。\n返回 cash_balance、positions（symbol、symbol_type、quantity、last_price、market_value）。现金不在持仓里，只在 cash_balance。\n组合不存在返回 SNAPSHOT_PORTFOLIO_NOT_FOUND；分仓不存在返回 SILO_NOT_FOUND；日期格式错误返回 DATE_INVALID；该日无估值返回 DATE_NO_VALUATION。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "79f08aea9e853b7fc38d9ba975812c9ad348fa4906d3365c29b493a0d3b78d93"
           }
         }
       }

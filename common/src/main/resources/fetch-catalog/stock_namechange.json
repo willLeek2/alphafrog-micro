@@ -1,0 +1,114 @@
+{
+  "dataType": "stock_namechange",
+  "label": "股票曾用名",
+  "description": "通过 TuShare namechange 接口抓取股票曾用名。回填按股票代码逐只拉上市以来全部记录。",
+  "serviceModule": "domesticStockFetchService",
+  "taskVariants": [
+    {
+      "subType": 1,
+      "label": "按股票代码回填",
+      "description": "按 ts_code 一次拉取该股票上市以来全部曾用名。",
+      "requiredParams": ["ts_code"],
+      "optionalParams": ["offset", "limit"],
+      "paramDefs": {
+        "ts_code": {
+          "label": "股票代码",
+          "description": "TuShare 股票代码，如 600519.SH",
+          "type": "string",
+          "default": null
+        },
+        "offset": {
+          "label": "偏移量",
+          "description": "TuShare 分页偏移量",
+          "type": "number",
+          "default": 0
+        },
+        "limit": {
+          "label": "每页条数",
+          "description": "TuShare 分页每页条数",
+          "type": "number",
+          "default": 5000
+        }
+      },
+      "specialFlags": []
+    },
+    {
+      "subType": 2,
+      "label": "按公告日窗口增量",
+      "description": "按 start_date 与 end_date 拉取近期曾用名变更，并核对返回行数。",
+      "requiredParams": ["start_date", "end_date"],
+      "optionalParams": ["offset", "limit"],
+      "paramDefs": {
+        "start_date": {
+          "label": "开始日期",
+          "description": "公告日窗口开始，格式 yyyyMMdd",
+          "type": "string",
+          "format": "yyyyMMdd",
+          "default": null
+        },
+        "end_date": {
+          "label": "结束日期",
+          "description": "公告日窗口结束，格式 yyyyMMdd",
+          "type": "string",
+          "format": "yyyyMMdd",
+          "default": null
+        },
+        "offset": {
+          "label": "偏移量",
+          "description": "TuShare 分页偏移量",
+          "type": "number",
+          "default": 0
+        },
+        "limit": {
+          "label": "每页条数",
+          "description": "TuShare 分页每页条数",
+          "type": "number",
+          "default": 5000
+        }
+      },
+      "specialFlags": []
+    }
+  ],
+  "taskSetVariants": [
+    {
+      "subType": 1,
+      "label": "按交易日展开增量窗口",
+      "description": "将日期范围内每个交易日生成一条公告日窗口叶子任务",
+      "expandParam": "trade_dates",
+      "expandDescription": "将 trade_dates.start_date 到 trade_dates.end_date 之间的每个交易日生成一条叶子任务",
+      "expandStrategy": "trade_dates",
+      "requiredParams": ["trade_dates"],
+      "optionalParams": ["offset", "limit"],
+      "paramDefs": {
+        "trade_dates.start_date": {
+          "label": "开始日期",
+          "description": "交易日范围的开始日期，格式 yyyyMMdd",
+          "type": "string",
+          "format": "yyyyMMdd",
+          "default": null
+        },
+        "trade_dates.end_date": {
+          "label": "结束日期",
+          "description": "交易日范围的结束日期，格式 yyyyMMdd",
+          "type": "string",
+          "format": "yyyyMMdd",
+          "default": null
+        },
+        "offset": {
+          "label": "偏移量",
+          "description": "TuShare 分页偏移量",
+          "type": "number",
+          "default": 0
+        },
+        "limit": {
+          "label": "每页条数",
+          "description": "TuShare 分页每页条数",
+          "type": "number",
+          "default": 5000
+        }
+      },
+      "specialFlags": [],
+      "outputTaskVariantSubType": 2
+    }
+  ]
+}

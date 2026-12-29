@@ -66,7 +66,9 @@ public class OnExchangeStockExtraServiceImpl
             StockIncomeItem.Builder item = StockIncomeItem.newBuilder()
                     .setTsCode(nvl(row.getTsCode()))
                     .setEndDate(formatDate(row.getEndDate()))
-                    .setReportType(nvl(row.getReportType()));
+                    .setReportType(nvl(row.getReportType()))
+                    .setAnnDate(formatDate(row.getAnnDate()))
+                    .setFAnnDate(formatDate(row.getFAnnDate()));
             if (row.getTotalRevenue() != null) {
                 item.setTotalRevenue(row.getTotalRevenue());
             }
@@ -107,7 +109,9 @@ public class OnExchangeStockExtraServiceImpl
             StockBalancesheetItem.Builder item = StockBalancesheetItem.newBuilder()
                     .setTsCode(nvl(row.getTsCode()))
                     .setEndDate(formatDate(row.getEndDate()))
-                    .setReportType(nvl(row.getReportType()));
+                    .setReportType(nvl(row.getReportType()))
+                    .setAnnDate(formatDate(row.getAnnDate()))
+                    .setFAnnDate(formatDate(row.getFAnnDate()));
             if (row.getTotalAssets() != null) {
                 item.setTotalAssets(row.getTotalAssets());
             }
@@ -151,7 +155,9 @@ public class OnExchangeStockExtraServiceImpl
             StockCashflowItem.Builder item = StockCashflowItem.newBuilder()
                     .setTsCode(nvl(row.getTsCode()))
                     .setEndDate(formatDate(row.getEndDate()))
-                    .setReportType(nvl(row.getReportType()));
+                    .setReportType(nvl(row.getReportType()))
+                    .setAnnDate(formatDate(row.getAnnDate()))
+                    .setFAnnDate(formatDate(row.getFAnnDate()));
             if (row.getNCashflowAct() != null) {
                 item.setNCashflowAct(row.getNCashflowAct());
             }

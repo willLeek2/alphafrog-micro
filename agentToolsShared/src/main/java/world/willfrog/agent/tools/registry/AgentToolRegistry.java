@@ -134,7 +134,7 @@ public final class AgentToolRegistry {
      * 其余取值必须为 null，防止「静默缺席」与「理由泛滥」两种漂移。
      *
      * <p>{@code displayName} 是给用户看的中文短名，可为 null（扩展工具未配置时）；
-         * 内置 31 个工具全部非空，契约测试逐一冻结。</p>
+         * 内置 33 个工具全部非空，契约测试逐一冻结。</p>
      */
     public record ToolDeclaration(
             String name,
@@ -453,6 +453,14 @@ public final class AgentToolRegistry {
                             Compression.EXEMPT, "登记成功应答很小；登记失败的报文要原样留给模型，不进压缩（与 listMyData 同档）",
                             CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool",
                             Set.of(), ExecutionMode.INLINE, "数据集转存平台"),
+            guardedReadOnly(new ToolDeclaration("exportMarketHistory", Domain.MARKET_DATA, CapabilityGate.NONE,
+                    Compression.EXCLUDED, null, CacheFamily.DATASET,
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketHistoryExportTools", Set.of(),
+                    "批量导出行情历史")),
+            guardedReadOnly(new ToolDeclaration("getPortfolioSiloSnapshot", Domain.MARKET_DATA, CapabilityGate.NONE,
+                    Compression.EXEMPT, "分仓快照应答很小，不进压缩白名单",
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PortfolioSiloSnapshotTools",
+                    Set.of(), "读取分仓估值快照")),
             // 子运行内联改造：子运行在父节点的模型回合事务里直接创建，当场返回 ACCEPTED，不再挂等待成员，
             // 所以登记为内联工具。等待子运行仍然要等外部结果，保持异步作业。
             // spawnSubAgent 重试分级保持 UNSAFE：重复调用可能重复消耗资源。

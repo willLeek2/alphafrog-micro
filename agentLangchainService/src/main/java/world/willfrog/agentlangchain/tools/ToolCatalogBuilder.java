@@ -67,7 +67,7 @@ final class ToolCatalogBuilder {
 
         List<ToolSpecification> merged = MarketDataAdvancedToolCatalog.mergeCanonical(filtered);
         List<ToolSpecification> result = addSubAgentControlToolsIfAbsent(
-                addResolveFinanceMethodsIfAbsent(merged));
+                addExportAndSnapshotToolsIfAbsent(addResolveFinanceMethodsIfAbsent(merged)));
         // 目录里的每个工具名都必须已在注册表登记，未登记就直接抛错，避免漏进未登记工具。
         result.forEach(spec -> AgentToolRegistry.require(spec.name()));
         return applyAuthorityDescriptions(result);
@@ -127,6 +127,49 @@ final class ToolCatalogBuilder {
         }
         List<ToolSpecification> result = new ArrayList<>(specifications);
         result.add(resolveFinanceMethodsSpecification());
+        return result;
+    }
+
+    static List<ToolSpecification> addExportAndSnapshotToolsIfAbsent(List<ToolSpecification> specifications) {
+        List<ToolSpecification> result = new ArrayList<>(specifications);
+        if (result.stream().noneMatch(spec -> "exportMarketHistory".equals(spec.name()))) {
+            result.add(ToolSpecification.builder()
+                    .name("exportMarketHistory")
+                    .description(ToolDescriptionTexts.require("exportMarketHistory"))
+                    .parameters(JsonObjectSchema.builder()
+                            .addProperty("kinds", JsonStringSchema.builder()
+                                    .description("Comma-separated market history kinds, e.g. stock_daily,stk_limit.")
+                                    .build())
+                            .addProperty("startDate", JsonStringSchema.builder()
+                                    .description("Inclusive start date YYYYMMDD.")
+                                    .build())
+                            .addProperty("endDate", JsonStringSchema.builder()
+                                    .description("Inclusive end date YYYYMMDD.")
+                                    .build())
+                            .required(List.of("kinds", "startDate", "endDate"))
+                            .additionalProperties(false)
+                            .build())
+                    .build());
+        }
+        if (result.stream().noneMatch(spec -> "getPortfolioSiloSnapshot".equals(spec.name()))) {
+            result.add(ToolSpecification.builder()
+                    .name("getPortfolioSiloSnapshot")
+                    .description(ToolDescriptionTexts.require("getPortfolioSiloSnapshot"))
+                    .parameters(JsonObjectSchema.builder()
+                            .addProperty("portfolioId", JsonStringSchema.builder()
+                                    .description("Portfolio id as a decimal integer string.")
+                                    .build())
+                            .addProperty("silo", JsonStringSchema.builder()
+                                    .description("Silo name such as MANUAL or DISCIPLINE.")
+                                    .build())
+                            .addProperty("date", JsonStringSchema.builder()
+                                    .description("Optional valuation date YYYYMMDD or YYYY-MM-DD.")
+                                    .build())
+                            .required(List.of("portfolioId", "silo"))
+                            .additionalProperties(false)
+                            .build())
+                    .build());
+        }
         return result;
     }
 

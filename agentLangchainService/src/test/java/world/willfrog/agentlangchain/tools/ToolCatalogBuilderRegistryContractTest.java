@@ -85,7 +85,7 @@ class ToolCatalogBuilderRegistryContractTest {
         assertEquals(AgentToolRegistry.declaredToolNames(), built,
                 "两个门控都开启时，构建出的目录应与注册表声明完全一致");
         // 声明面含 getUsMarketNews（本地英文美股新闻查询）。
-        assertEquals(31, built.size(), "注册表声明面应保持 31 个工具");
+        assertEquals(33, built.size(), "注册表声明面应保持 33 个工具");
     }
 
     @Test

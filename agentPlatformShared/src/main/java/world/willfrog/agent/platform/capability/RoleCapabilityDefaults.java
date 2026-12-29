@@ -55,6 +55,8 @@ public final class RoleCapabilityDefaults {
             "rereadToolResult",
             "listMyData",
             "promoteDatasetToPlatform",
+            "exportMarketHistory",
+            "getPortfolioSiloSnapshot",
             "spawnSubAgent",
             "waitForSubAgent"
     );
@@ -112,6 +114,8 @@ public final class RoleCapabilityDefaults {
         backtestBudgets.put("queryMarketDb", 50);
         backtestBudgets.put("queryDataset", 80);
         backtestBudgets.put("executePython", 20);
+        backtestBudgets.put("exportMarketHistory", 5);
+        backtestBudgets.put("getPortfolioSiloSnapshot", 10);
         for (String daily : DAILY_MARKET_TOOLS) {
             backtestBudgets.put(daily, 100);
         }

@@ -39,6 +39,8 @@ import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
+import world.willfrog.agent.tools.market.export.MarketHistoryExportTools;
+import world.willfrog.agent.tools.portfolio.PortfolioSiloSnapshotTools;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.compaction.ToolOutputCompactionService;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
@@ -205,6 +207,12 @@ public class ToolRouter {
      */
     @Autowired(required = false)
     private PromoteDatasetTool promoteDatasetTool;
+
+    @Autowired(required = false)
+    private MarketHistoryExportTools marketHistoryExportTools;
+
+    @Autowired(required = false)
+    private PortfolioSiloSnapshotTools portfolioSiloSnapshotTools;
 
     @Autowired(required = false)
     private ToolRouterPromptPreparation promptPreparation;
@@ -851,6 +859,22 @@ public class ToolRouter {
                                 str(params.get("name"), params.get("arg1")),
                                 str(params.get("description"), params.get("arg2"))
                 );
+                case "exportMarketHistory" -> marketHistoryExportTools == null
+                        ? optionalToolUnavailable(toolName)
+                        : marketHistoryExportTools.exportMarketHistory(
+                                str(params.get("kinds"), params.get("arg0")),
+                                str(params.get("startDate"), params.get("start_date"),
+                                        params.get("startDateStr"), params.get("arg1")),
+                                str(params.get("endDate"), params.get("end_date"),
+                                        params.get("endDateStr"), params.get("arg2"))
+                );
+                case "getPortfolioSiloSnapshot" -> portfolioSiloSnapshotTools == null
+                        ? optionalToolUnavailable(toolName)
+                        : portfolioSiloSnapshotTools.getPortfolioSiloSnapshot(
+                                str(params.get("portfolioId"), params.get("portfolio_id"), params.get("arg0")),
+                                str(params.get("silo"), params.get("arg1")),
+                                str(params.get("date"), params.get("arg2"))
+                );
                 case "rereadToolResult" -> rereadToolHandler.reread(
                         str(params.get("rawRef"), params.get("raw_ref"), params.get("arg0")),
                         str(params.get("keyword"), params.get("arg1")),
@@ -937,6 +961,17 @@ public class ToolRouter {
                 "error", Map.of(
                         "code", "TOOL_UNAVAILABLE",
                         "message", "promoteDatasetToPlatform is unavailable in this runtime",
+                        "details", Map.of())));
+    }
+
+    private String optionalToolUnavailable(String toolName) {
+        return writeJson(Map.of(
+                "ok", false,
+                "tool", nvl(toolName),
+                "data", Map.of(),
+                "error", Map.of(
+                        "code", "TOOL_UNAVAILABLE",
+                        "message", nvl(toolName) + " is unavailable in this runtime",
                         "details", Map.of())));
     }
 
