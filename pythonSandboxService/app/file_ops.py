@@ -915,27 +915,44 @@ class FileOpsService:
         ``executePython`` 启动沙箱任务时才由 ``security/session.py`` 的
         ``_prepare_persistent_workspace_dir`` 创建；文件工具可能先于 ``executePython``
         使用工作区（例如先 ``writeFile`` 再执行 Python），所以这里在确认工作区记录为
-        ACTIVE 后按同一归属（10000:10001）与权限（目录 0755）补建目录，失败关闭。
+        ACTIVE 后按同一归属（10000:10001）与权限（目录 0755）补建目录。目录已存在但
+        归属或权限不一致时（例如被 Docker 以 root 自动创建）同样重新规范化，失败关闭。
         """
         host_dir = self._workspace_host_dir(workspace_id)
+        created_by_us = False
         try:
             os.mkdir(host_dir, DIR_MODE)
+            created_by_us = True
         except FileExistsError:
-            # 目录已存在（通常由 executePython 的沙箱任务准备）时不重复改归属与权限。
-            return host_dir
+            pass
+        except FileNotFoundError:
+            # 持久工作区根目录尚未创建时与基线一样补建父目录。
+            try:
+                os.makedirs(host_dir, mode=DIR_MODE, exist_ok=True)
+            except OSError as error:
+                raise FileOpError(
+                    "OWNERSHIP_NORMALIZATION_FAILED", "文件归属或权限设置失败"
+                ) from error
         except OSError as error:
             raise FileOpError(
                 "OWNERSHIP_NORMALIZATION_FAILED", "文件归属或权限设置失败"
             ) from error
         fd = _open_directory_root(host_dir)
         try:
-            _normalize_fd_ownership(fd, directory=True)
+            st = os.fstat(fd)
+            if (
+                st.st_uid != CHILD_UID
+                or st.st_gid != CHILD_GID
+                or stat.S_IMODE(st.st_mode) != DIR_MODE
+            ):
+                _normalize_fd_ownership(fd, directory=True)
         except BaseException:
             os.close(fd)
-            try:
-                os.rmdir(host_dir)
-            except OSError:
-                pass
+            if created_by_us:
+                try:
+                    os.rmdir(host_dir)
+                except OSError:
+                    pass
             raise
         os.close(fd)
         return host_dir

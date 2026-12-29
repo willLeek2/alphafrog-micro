@@ -2306,7 +2306,15 @@ class ReplaceFlowTest(FileOpsTestBase):
         wid3 = self.new_workspace()
         (self.ws_dir(wid3) / "a.txt").write_text("hello", encoding="utf-8")
         self.wake_calls.clear()
-        with mock.patch("os.fchown", side_effect=OSError(errno.EPERM, "denied")):
+        real_fchown = os.fchown
+
+        def fail_fchown_for_files_only(fd, uid, gid):
+            # 工作区目录本身的归属规范化照常放行，只让普通文件（替换暂存文件）失败。
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                return real_fchown(fd, uid, gid)
+            raise OSError(errno.EPERM, "denied")
+
+        with mock.patch("os.fchown", side_effect=fail_fchown_for_files_only):
             with self.file_error("OWNERSHIP_NORMALIZATION_FAILED"):
                 self.service.replace_text(
                     ReplaceSandboxFileTextRequest(
@@ -2571,6 +2579,21 @@ class WorkspaceAccessTest(FileOpsTestBase):
         target = workspace_dir / "first.txt"
         self.assertEqual(b"hello from tool\n", target.read_bytes())
         self.assertEqual(0o644, stat.S_IMODE(target.stat().st_mode))
+        chown_targets = [call.args[1:] for call in fchown_mock.call_args_list]
+        self.assertIn((CHILD_UID, CHILD_GID), chown_targets)
+
+    def test_existing_workspace_directory_with_wrong_owner_or_mode_is_normalized(self) -> None:
+        # 目录已存在但归属或权限不符合要求（如 Docker 以 root 自动创建）：仍要规范化。
+        wid = self.new_workspace(with_dir=False)
+        ws_dir = self.ws_dir(wid)
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(ws_dir, 0o700)
+        with mock.patch("os.fchown") as fchown_mock:
+            listing = self.service.list_files(
+                ListSandboxFilesRequest(**self.fields(wid, path="/sandbox/workspace"))
+            )
+        self.assertEqual([], listing.entries)
+        self.assertEqual(0o755, stat.S_IMODE(ws_dir.stat().st_mode))
         chown_targets = [call.args[1:] for call in fchown_mock.call_args_list]
         self.assertIn((CHILD_UID, CHILD_GID), chown_targets)
 
