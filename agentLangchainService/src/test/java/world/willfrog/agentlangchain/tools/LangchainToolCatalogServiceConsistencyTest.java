@@ -123,7 +123,7 @@ class LangchainToolCatalogServiceConsistencyTest {
                 .filter(name -> !FormToolPolicy.SKILL_EXCLUSIVE_TOOLS.contains(name))
                 .collect(Collectors.toSet());
         assertEquals(expected, apiNames,
-                "API 全量视图应包含旧形态 31 个声明，不包含技能形态专属新工具");
+                "API 全量视图应包含旧形态 33 个声明，不包含技能形态专属新工具（六项文件工具与统一业务数据入口）");
         assertFalse(apiNames.contains("queryBusinessData"),
                 "API 全量视图不应包含统一业务数据入口");
     }

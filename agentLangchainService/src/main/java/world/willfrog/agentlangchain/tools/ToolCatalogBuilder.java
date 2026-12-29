@@ -4,6 +4,7 @@ import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.agent.tool.ToolSpecifications;
 import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
 import dev.langchain4j.model.chat.request.json.JsonArraySchema;
+import dev.langchain4j.model.chat.request.json.JsonBooleanSchema;
 import dev.langchain4j.model.chat.request.json.JsonIntegerSchema;
 import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
@@ -72,7 +73,7 @@ final class ToolCatalogBuilder {
 
         List<ToolSpecification> merged = MarketDataAdvancedToolCatalog.mergeCanonical(filtered);
         List<ToolSpecification> result = addSubAgentControlToolsIfAbsent(
-                addResolveFinanceMethodsIfAbsent(merged));
+                addExportAndSnapshotToolsIfAbsent(addResolveFinanceMethodsIfAbsent(merged)));
         // 目录里的每个工具名都必须已在注册表登记，未登记就直接抛错，避免漏进未登记工具。
         result.forEach(spec -> AgentToolRegistry.require(spec.name()));
         return applyAuthorityDescriptions(result);
@@ -135,6 +136,63 @@ final class ToolCatalogBuilder {
         List<ToolSpecification> result = new ArrayList<>(specifications);
         result.add(resolveFinanceMethodsSpecification());
         return result;
+    }
+
+    static List<ToolSpecification> addExportAndSnapshotToolsIfAbsent(List<ToolSpecification> specifications) {
+        List<ToolSpecification> result = new ArrayList<>(specifications);
+        if (result.stream().noneMatch(spec -> "exportMarketHistory".equals(spec.name()))) {
+            result.add(ToolSpecification.builder()
+                    .name("exportMarketHistory")
+                    .description(ToolDescriptionTexts.require("exportMarketHistory"))
+                    .parameters(exportMarketHistoryParameters())
+                    .build());
+        }
+        if (result.stream().noneMatch(spec -> "getPortfolioSiloSnapshot".equals(spec.name()))) {
+            result.add(ToolSpecification.builder()
+                    .name("getPortfolioSiloSnapshot")
+                    .description(ToolDescriptionTexts.require("getPortfolioSiloSnapshot"))
+                    .parameters(getPortfolioSiloSnapshotParameters())
+                    .build());
+        }
+        return result;
+    }
+
+    static JsonObjectSchema exportMarketHistoryParameters() {
+        return JsonObjectSchema.builder()
+                .addProperty("start_year", JsonIntegerSchema.builder()
+                        .description("Inclusive start year. Integer, minimum 2017.")
+                        .build())
+                .addProperty("end_year", JsonIntegerSchema.builder()
+                        .description("Inclusive end year. Span at most 10 years, not after the current Shanghai year.")
+                        .build())
+                .addProperty("kinds", JsonStringSchema.builder()
+                        .description("Optional comma-separated kinds. Omit to export every registered kind.")
+                        .build())
+                .addProperty("include_delisted", JsonBooleanSchema.builder()
+                        .description("Whether stock_list keeps delisted names. Default true.")
+                        .build())
+                .required(List.of("start_year", "end_year"))
+                .additionalProperties(false)
+                .build();
+    }
+
+    static JsonObjectSchema getPortfolioSiloSnapshotParameters() {
+        return JsonObjectSchema.builder()
+                .addProperty("portfolioId", JsonStringSchema.builder()
+                        .description("Portfolio id as a decimal integer string.")
+                        .build())
+                .addProperty("silo", JsonStringSchema.builder()
+                        .description("Optional silo name such as MANUAL or DISCIPLINE. Omit when the portfolio has exactly one silo.")
+                        .build())
+                .addProperty("as_of_date", JsonStringSchema.builder()
+                        .description("Optional valuation date YYYYMMDD or YYYY-MM-DD. Alias of date.")
+                        .build())
+                .addProperty("date", JsonStringSchema.builder()
+                        .description("Optional valuation date YYYYMMDD or YYYY-MM-DD. Alias of as_of_date.")
+                        .build())
+                .required(List.of("portfolioId"))
+                .additionalProperties(false)
+                .build();
     }
 
     static List<ToolSpecification> addSubAgentControlToolsIfAbsent(List<ToolSpecification> specifications) {

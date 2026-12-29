@@ -1,0 +1,12 @@
+{
+  "fragment": "tool.parameters.getPortfolioSiloSnapshot",
+  "purpose": "TOOL_PARAMETER_DESCRIPTIONS",
+  "bodyType": "FIXED",
+  "body": "{\"/properties/portfolioId/description\":\"Portfolio id as a decimal integer string.\",\"/properties/silo/description\":\"Optional silo name such as MANUAL or DISCIPLINE. Omit when the portfolio has exactly one silo.\",\"/properties/as_of_date/description\":\"Optional valuation date YYYYMMDD or YYYY-MM-DD. Alias of date.\",\"/properties/date/description\":\"Optional valuation date YYYYMMDD or YYYY-MM-DD. Alias of as_of_date.\"}",
+  "variables": [],
+  "source": {
+    "toolName": "getPortfolioSiloSnapshot",
+    "repository": "alphafrog-micro",
+    "kind": "JAVA_SCHEMA_DESCRIPTIONS"
+  }
+}

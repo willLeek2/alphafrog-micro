@@ -37,6 +37,8 @@ message StockIncomeItem {
   optional double ebit             = 9;
   optional double ebitda           = 10;
   optional double rd_exp           = 11;
+  string ann_date                  = 12;
+  string f_ann_date                = 13;
 }
 message StockIncomeQueryResponse {
   repeated StockIncomeItem items = 1;
@@ -56,6 +58,8 @@ message StockBalancesheetItem {
   optional double inventories                = 10;
   optional double lt_borr                    = 11;
   optional double st_borr                    = 12;
+  string ann_date                            = 13;
+  string f_ann_date                          = 14;
 }
 message StockBalancesheetQueryResponse {
   repeated StockBalancesheetItem items = 1;
@@ -71,6 +75,8 @@ message StockCashflowItem {
   optional double n_cash_flows_fnc_act = 6;
   optional double free_cashflow        = 7;
   optional double c_fr_sale_sg         = 8;
+  string ann_date                      = 9;
+  string f_ann_date                    = 10;
 }
 message StockCashflowQueryResponse {
   repeated StockCashflowItem items = 1;

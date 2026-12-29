@@ -88,7 +88,7 @@ class ToolCatalogBuilderRegistryContractTest {
         assertEquals(AgentToolRegistry.declaredToolNames(), built,
                 "两个门控都开启时，构建出的目录应与注册表声明完全一致");
         // 声明面含 getUsMarketNews（本地英文美股新闻查询）。
-        assertEquals(38, built.size(), "注册表声明面应保持 38 个工具（含技能形态专属新工具）");
+        assertEquals(40, built.size(), "注册表声明面应保持 40 个工具（含技能形态专属新工具、统一业务数据入口与导出快照两项工具）");
     }
 
     @Test
@@ -184,7 +184,7 @@ class ToolCatalogBuilderRegistryContractTest {
         Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
                 .filter(n -> !world.willfrog.agent.platform.form.FormToolPolicy.SKILL_EXCLUSIVE_TOOLS.contains(n))
                 .collect(Collectors.toSet());
-        assertEquals(expected, built, "非技能形态只包含旧形态 31 个工具");
+        assertEquals(expected, built, "非技能形态只包含旧形态 33 个工具");
     }
 
     @Test
@@ -195,7 +195,7 @@ class ToolCatalogBuilderRegistryContractTest {
 
         assertFalse(built.contains("readFile"), "文件工具 Bean 为空时不应出现 readFile");
         assertTrue(built.contains("queryBusinessData"), "统一业务数据入口不依赖文件工具 Bean，技能形态下应进入目录");
-        assertEquals(32, built.size(), "文件工具 Bean 为空时应构建旧形态 31 个工具加统一业务数据入口");
+        assertEquals(34, built.size(), "文件工具 Bean 为空时应构建旧形态 33 个工具加统一业务数据入口");
     }
 
     @Test
