@@ -17,7 +17,7 @@ import javax.sql.DataSource;
 class MarketHistoryParquetWriter {
 
     static final int QUERY_TIMEOUT_SECONDS = 120;
-    static final int FETCH_SIZE = 1000;
+    static final int FETCH_SIZE = 5000;
     static final long ESTIMATED_BYTES_PER_ROW = 256L;
 
     record WriteResult(int rowCount, List<String> columns) {
@@ -101,7 +101,6 @@ class MarketHistoryParquetWriter {
                     try (ResultSet resultSet = query.executeQuery(sql)) {
                         WriteResult result = copyToTmp(resultSet, tmp);
                         postgres.commit();
-                        moveTmp(tmp, parquetFile);
                         return result;
                     }
                 }
@@ -161,6 +160,14 @@ class MarketHistoryParquetWriter {
             duckStatement.execute("COPY export TO '" + escaped + "' (FORMAT PARQUET)");
             return new WriteResult(rows, List.copyOf(columns));
         }
+    }
+
+    static Path tmpPath(Path parquetFile) {
+        return Path.of(parquetFile.toAbsolutePath() + ".tmp");
+    }
+
+    static void promoteTmp(Path tmp, Path parquetFile) throws java.io.IOException {
+        moveTmp(tmp, parquetFile);
     }
 
     private static void moveTmp(Path tmp, Path parquetFile) throws java.io.IOException {

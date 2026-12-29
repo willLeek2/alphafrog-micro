@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -54,8 +55,7 @@ class MarketHistoryExportToolsTest {
                     if (calls.incrementAndGet() == 2) {
                         throw new SQLException("boom");
                     }
-                    Files.createDirectories(parquetFile.getParent());
-                    Files.writeString(parquetFile, "parquet");
+                    writeTmp(parquetFile, "parquet");
                     return new WriteResult(1, java.util.List.of("ts_code"));
                 } catch (SQLException sqlException) {
                     throw sqlException;
@@ -103,8 +103,7 @@ class MarketHistoryExportToolsTest {
             @Override
             WriteResult write(DataSource dataSource, String sql, Path parquetFile) throws SQLException {
                 try {
-                    Files.createDirectories(parquetFile.getParent());
-                    Files.writeString(parquetFile, "parquet");
+                    writeTmp(parquetFile, "parquet");
                     return new WriteResult(3, java.util.List.of("ts_code", "trade_date"));
                 } catch (Exception failure) {
                     throw new SQLException(failure);
@@ -184,5 +183,133 @@ class MarketHistoryExportToolsTest {
         JsonNode root = objectMapper.readTree(json);
         assertEquals("EXPORT_INVALID_RANGE", root.path("error").path("code").asText());
         verify(registry, never()).isEnabled();
+    }
+
+    @Test
+    void jdbcFetchSizeMatchesScheme() {
+        assertEquals(5000, MarketHistoryParquetWriter.FETCH_SIZE);
+    }
+
+    @Test
+    void postWriteSoftLimitResplitsYearShard() throws Exception {
+        DatasetRegistry registry = mock(DatasetRegistry.class);
+        when(registry.isEnabled()).thenReturn(true);
+        ManifestWriter manifestWriter = mock(ManifestWriter.class);
+        when(manifestWriter.isEnabled()).thenReturn(true);
+        when(manifestWriter.writeManifest(anyString(), anyString(), anyString(), any(), anyInt(), anyList()))
+                .thenReturn("manifest-resplit");
+        AtomicInteger calls = new AtomicInteger();
+        MarketHistoryParquetWriter writer = new MarketHistoryParquetWriter() {
+            @Override
+            long estimateBytes(DataSource dataSource, String sql) {
+                return 1L;
+            }
+
+            @Override
+            WriteResult write(DataSource dataSource, String sql, Path parquetFile) throws SQLException {
+                try {
+                    if (calls.incrementAndGet() == 1) {
+                        writeTmpBytes(parquetFile, (int) MarketHistoryExportPlanner.UPLOAD_SOFT_LIMIT_BYTES);
+                    } else {
+                        writeTmp(parquetFile, "ok");
+                    }
+                    return new WriteResult(1, java.util.List.of("ts_code"));
+                } catch (Exception failure) {
+                    throw new SQLException(failure);
+                }
+            }
+        };
+        MarketHistoryExportTools tools = new MarketHistoryExportTools(
+                objectMapper, registry, manifestWriter, writer);
+        ReflectionTestUtils.setField(tools, "databaseFetchedPath", tempDir.toString());
+        MarketDbQuerySourceSelector selector = mock(MarketDbQuerySourceSelector.class);
+        when(selector.available()).thenReturn(true);
+        when(selector.activeSource()).thenReturn(
+                new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
+
+        String json = tools.exportMarketHistory(2025, 2025, "stock_daily", true);
+        JsonNode root = objectMapper.readTree(json);
+        assertTrue(root.path("ok").asBoolean());
+        assertEquals(2, root.path("data").path("count").asInt());
+        assertEquals(3, calls.get());
+        verify(registry, times(2)).registerDataset(eq("market_history_export"), anyString(), anyString(), anyString(),
+                anyList(), anyString(), anyInt(), eq("parquet"), anyString());
+    }
+
+    @Test
+    void postWriteSoftLimitOnMonthShardIsOverBudget() throws Exception {
+        DatasetRegistry registry = mock(DatasetRegistry.class);
+        when(registry.isEnabled()).thenReturn(true);
+        MarketHistoryParquetWriter writer = oversizedWriter(MarketHistoryExportPlanner.UPLOAD_SOFT_LIMIT_BYTES);
+        MarketHistoryExportTools tools = new MarketHistoryExportTools(
+                objectMapper, registry, mock(ManifestWriter.class), writer);
+        ReflectionTestUtils.setField(tools, "databaseFetchedPath", tempDir.toString());
+        MarketDbQuerySourceSelector selector = mock(MarketDbQuerySourceSelector.class);
+        when(selector.available()).thenReturn(true);
+        when(selector.activeSource()).thenReturn(
+                new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
+
+        String json = tools.exportMarketHistory(2025, 2025, "trade_calendar", true);
+        JsonNode root = objectMapper.readTree(json);
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("EXPORT_OVER_BUDGET", root.path("error").path("code").asText());
+        verify(registry, never()).registerDataset(anyString(), anyString(), anyString(), anyString(),
+                anyList(), anyString(), anyInt(), anyString(), anyString());
+    }
+
+    @Test
+    void postWriteHardLimitOnMonthShardUsesOverHardLimitCode() throws Exception {
+        DatasetRegistry registry = mock(DatasetRegistry.class);
+        when(registry.isEnabled()).thenReturn(true);
+        MarketHistoryParquetWriter writer = oversizedWriter(MarketHistoryExportPlanner.HARD_LIMIT_BYTES);
+        MarketHistoryExportTools tools = new MarketHistoryExportTools(
+                objectMapper, registry, mock(ManifestWriter.class), writer);
+        ReflectionTestUtils.setField(tools, "databaseFetchedPath", tempDir.toString());
+        MarketDbQuerySourceSelector selector = mock(MarketDbQuerySourceSelector.class);
+        when(selector.available()).thenReturn(true);
+        when(selector.activeSource()).thenReturn(
+                new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
+
+        String json = tools.exportMarketHistory(2025, 2025, "trade_calendar", true);
+        JsonNode root = objectMapper.readTree(json);
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("EXPORT_OVER_HARD_LIMIT", root.path("error").path("code").asText());
+        verify(registry, never()).registerDataset(anyString(), anyString(), anyString(), anyString(),
+                anyList(), anyString(), anyInt(), anyString(), anyString());
+    }
+
+    private static MarketHistoryParquetWriter oversizedWriter(long bytes) {
+        int size = (int) bytes;
+        return new MarketHistoryParquetWriter() {
+            @Override
+            long estimateBytes(DataSource dataSource, String sql) {
+                return 1L;
+            }
+
+            @Override
+            WriteResult write(DataSource dataSource, String sql, Path parquetFile) throws SQLException {
+                try {
+                    writeTmpBytes(parquetFile, size);
+                    return new WriteResult(1, java.util.List.of("cal_date"));
+                } catch (Exception failure) {
+                    throw new SQLException(failure);
+                }
+            }
+        };
+    }
+
+    private static void writeTmp(Path parquetFile, String content) throws java.io.IOException {
+        Path tmp = MarketHistoryParquetWriter.tmpPath(parquetFile);
+        Files.createDirectories(parquetFile.getParent());
+        Files.writeString(tmp, content);
+    }
+
+    private static void writeTmpBytes(Path parquetFile, int size) throws java.io.IOException {
+        Path tmp = MarketHistoryParquetWriter.tmpPath(parquetFile);
+        Files.createDirectories(parquetFile.getParent());
+        Files.write(tmp, new byte[size]);
     }
 }

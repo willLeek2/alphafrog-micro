@@ -126,12 +126,26 @@ public class MarketHistoryExportTools {
                                 "写前估算达到 28 MiB 且无法继续切分",
                                 Map.of("shard_key", shard.shardKey(), "estimated_bytes", estimate));
                     }
-                    WrittenShard written = writeShard(source.dataSource(), shard, writtenFiles, keepDelisted);
-                    if (written.bytes() >= MarketHistoryExportPlanner.HARD_LIMIT_BYTES) {
-                        throw new ExportFailedException("EXPORT_SHARD_TOO_LARGE",
-                                "按月切分后分片仍达到 32 MiB 硬上限",
+                    WrittenShard written = writeShard(source.dataSource(), shard, keepDelisted);
+                    if (written.bytes() >= MarketHistoryExportPlanner.UPLOAD_SOFT_LIMIT_BYTES) {
+                        List<MarketHistoryExportShard> finer = MarketHistoryExportPlanner.nextSplit(shard);
+                        deleteQuietly(written.tmp());
+                        if (!finer.isEmpty()) {
+                            for (int i = finer.size() - 1; i >= 0; i--) {
+                                pending.addFirst(finer.get(i));
+                            }
+                            continue;
+                        }
+                        if (written.bytes() >= MarketHistoryExportPlanner.HARD_LIMIT_BYTES) {
+                            throw new ExportFailedException("EXPORT_OVER_HARD_LIMIT",
+                                    "按月切分后分片仍达到 32 MiB 硬上限",
+                                    Map.of("shard_key", shard.shardKey(), "bytes", written.bytes()));
+                        }
+                        throw new ExportFailedException("EXPORT_OVER_BUDGET",
+                                "按月切分后分片仍达到 30 MiB",
                                 Map.of("shard_key", shard.shardKey(), "bytes", written.bytes()));
                     }
+                    promoteAndRecord(written, writtenFiles);
                     shards.add(written);
                 }
             }
@@ -162,7 +176,7 @@ public class MarketHistoryExportTools {
     }
 
     private WrittenShard writeShard(javax.sql.DataSource dataSource, MarketHistoryExportShard shard,
-                                    List<Path> writtenFiles, boolean includeDelisted) {
+                                    boolean includeDelisted) {
         try {
             List<String> pathColumns = List.of(shard.kind().name());
             String safeKey = DatabaseFetchedPathStrategy.safeTsCode(shard.shardKey());
@@ -175,30 +189,13 @@ public class MarketHistoryExportTools {
             Files.createDirectories(dir);
             String fileName = safeKey + ".parquet";
             Path parquet = dir.resolve(fileName);
+            Path tmp = MarketHistoryParquetWriter.tmpPath(parquet);
             Path meta = dir.resolve(safeKey + ".meta.json");
             MarketHistoryParquetWriter.WriteResult result =
                     parquetWriter.write(dataSource, MarketHistoryExportSql.selectSql(shard, includeDelisted), parquet);
-            long bytes = Files.exists(parquet) ? Files.size(parquet) : 0L;
-            DatasetSchemaHintResolver.SchemaHints hints = DatasetSchemaHintResolver.resolve(result.columns());
+            long bytes = Files.exists(tmp) ? Files.size(tmp) : 0L;
             String datasetId = datasetId(safeKey, shard.startYmd(), shard.endYmd());
-            Map<String, Object> metaBody = new LinkedHashMap<>();
-            metaBody.put("datasetId", datasetId);
-            metaBody.put("tsCode", shard.shardKey());
-            metaBody.put("startDate", shard.startYmd());
-            metaBody.put("endDate", shard.endYmd());
-            metaBody.put("rowCount", result.rowCount());
-            metaBody.put("bytes", bytes);
-            metaBody.put("columns", result.columns());
-            metaBody.put("recommendedUsecols", hints.recommendedUsecols());
-            metaBody.put("recommendedDtype", hints.recommendedDtype());
-            metaBody.put("readProfiles", hints.readProfiles());
-            metaBody.put("metadataStatus", "complete");
-            metaBody.put("format", "parquet");
-            metaBody.put("recordsPath", fileName);
-            objectMapper.writeValue(meta.toFile(), metaBody);
-            writtenFiles.add(parquet);
-            writtenFiles.add(meta);
-            return new WrittenShard(shard, datasetId, fileName, parquet, meta, result.rowCount(),
+            return new WrittenShard(shard, datasetId, fileName, parquet, tmp, meta, result.rowCount(),
                     bytes, result.columns(), pathColumns);
         } catch (ExportFailedException failed) {
             throw failed;
@@ -206,6 +203,37 @@ public class MarketHistoryExportTools {
             throw new ExportFailedException("EXPORT_WRITE_FAILED",
                     failure.getMessage() == null ? "写分片失败" : failure.getMessage(),
                     Map.of("shard_key", shard.shardKey()));
+        }
+    }
+
+    private void promoteAndRecord(WrittenShard written, List<Path> writtenFiles) {
+        try {
+            MarketHistoryParquetWriter.promoteTmp(written.tmp(), written.parquet());
+            DatasetSchemaHintResolver.SchemaHints hints = DatasetSchemaHintResolver.resolve(written.columns);
+            Map<String, Object> metaBody = new LinkedHashMap<>();
+            metaBody.put("datasetId", written.datasetId);
+            metaBody.put("tsCode", written.shard.shardKey());
+            metaBody.put("startDate", written.shard.startYmd());
+            metaBody.put("endDate", written.shard.endYmd());
+            metaBody.put("rowCount", written.rowCount);
+            metaBody.put("bytes", written.bytes);
+            metaBody.put("columns", written.columns);
+            metaBody.put("recommendedUsecols", hints.recommendedUsecols());
+            metaBody.put("recommendedDtype", hints.recommendedDtype());
+            metaBody.put("readProfiles", hints.readProfiles());
+            metaBody.put("metadataStatus", "complete");
+            metaBody.put("format", "parquet");
+            metaBody.put("recordsPath", written.fileName);
+            objectMapper.writeValue(written.meta.toFile(), metaBody);
+            writtenFiles.add(written.parquet());
+            writtenFiles.add(written.meta);
+        } catch (Exception failure) {
+            deleteQuietly(written.tmp());
+            deleteQuietly(written.parquet());
+            deleteQuietly(written.meta);
+            throw new ExportFailedException("EXPORT_WRITE_FAILED",
+                    failure.getMessage() == null ? "校验后改名失败" : failure.getMessage(),
+                    Map.of("shard_key", written.shard.shardKey()));
         }
     }
 
@@ -343,7 +371,7 @@ public class MarketHistoryExportTools {
     }
 
     private record WrittenShard(MarketHistoryExportShard shard, String datasetId, String fileName,
-                                Path parquet, Path meta, int rowCount, long bytes,
+                                Path parquet, Path tmp, Path meta, int rowCount, long bytes,
                                 List<String> columns, List<String> pathColumns) {
         Map<String, Object> publicView() {
             Map<String, Object> view = new LinkedHashMap<>();
