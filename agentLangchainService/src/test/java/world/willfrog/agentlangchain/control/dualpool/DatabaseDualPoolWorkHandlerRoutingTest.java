@@ -589,6 +589,41 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 300, 1000, 5000, 120, new FrozenEffectiveSettings());
     }
 
+    /**
+     * 创建受理标记为 PENDING 的运行，租约缺失或过期时仍按 create_incomplete 关闭：
+     * 把 PENDING 判断放在遗留接管入口，不会挡住创建方崩溃后的关闭路径。
+     */
+    @Test
+    void aPendingCreateWithMissingOrExpiredLeaseIsStillClosedAsCreateIncomplete() {
+        AgentRunEventService events = Mockito.mock(AgentRunEventService.class);
+        DatabaseDualPoolWorkHandler createHandler = handlerWith(null, events, TestSchedulerSettings.propertyOnly());
+
+        AgentRun missingLease = run("run-pending-missing", "DUAL_POOL_V2");
+        missingLease.setStatus(AgentRunStatus.RECEIVED);
+        missingLease.setExt("{\"form_create_state\":\"PENDING\"}");
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-pending-missing", "DUAL_POOL_V2")));
+        when(runMapper.findById("run-pending-missing")).thenReturn(missingLease);
+        when(workItemStore.countUnfinishedByRun("run-pending-missing")).thenReturn(0);
+
+        assertThat(createHandler.scanRunnableRuns(10)).isEmpty();
+        verify(events).closeUnacceptedCreate("run-pending-missing", "user-routing", "create_incomplete");
+        verify(admissionRegistry, never()).takeoverLegacyRun("run-pending-missing");
+
+        AgentRun expiredLease = run("run-pending-expired", "DUAL_POOL_V2");
+        expiredLease.setStatus(AgentRunStatus.RECEIVED);
+        expiredLease.setExt("{\"form_create_state\":\"PENDING\"}");
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-pending-expired", "DUAL_POOL_V2")));
+        when(runMapper.findById("run-pending-expired")).thenReturn(expiredLease);
+        when(workItemStore.countUnfinishedByRun("run-pending-expired")).thenReturn(0);
+        when(leaseStore.find("run-pending-expired")).thenReturn(Optional.of(new RunServiceLease(
+                "run-pending-expired", TEST_INSTANCE, 1L, OffsetDateTime.now().minusMinutes(3),
+                OffsetDateTime.now().minusMinutes(2), OffsetDateTime.now().minusMinutes(1))));
+
+        assertThat(createHandler.scanRunnableRuns(10)).isEmpty();
+        verify(events).closeUnacceptedCreate("run-pending-expired", "user-routing", "create_incomplete");
+        verify(admissionRegistry, never()).takeoverLegacyRun("run-pending-expired");
+    }
+
     @Test
     void anEmptyScanDoesNotAdvanceTheRoundWhenNothingIsLocallyAdmitted() {
         when(coordinationStore.scanDue(10)).thenReturn(List.of());

@@ -1,5 +1,7 @@
 package world.willfrog.agentlangchain.control.dualpool;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -10,6 +12,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLayer;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.form.RootFormLock;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
 import world.willfrog.agent.platform.lease.RunServiceLease;
 import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
@@ -55,6 +58,9 @@ import java.util.function.Predicate;
 @Component
 @Slf4j
 public class DualPoolRunAdmissionRegistry {
+
+    /** 读取运行扩展字段里的创建受理标记用；只读、不需要额外配置。 */
+    private static final ObjectMapper EXT_JSON = new ObjectMapper();
 
     /** 一次具体准入预留取得的令牌；数据库受理成功后才把它激活为新的生命周期。 */
     public record Admission(boolean admitted, long epoch) {
@@ -1236,6 +1242,51 @@ public class DualPoolRunAdmissionRegistry {
     }
 
     /**
+     * 这条 Run 是不是仍在创建受理中（扩展字段 form_create_state=PENDING），或者扩展字段本身读不出。
+     *
+     * <p>创建流程在事务提交后还要完成形态冻结与受理标记清除，期间运行是 RECEIVED 且带着
+     * form_create_state=PENDING；每秒一轮的普通扫描若在这段窗口里把它当作遗留运行接管，就会抢在
+     * 受理标记写入之前推进运行，创建请求失败且标记残留。扩展字段为空、不是合法 JSON，或标记不是
+     * 字符串、取值无法识别时，同样不接管：这类记录本身异常，等租约过期后走扫描的 create_incomplete
+     * 关闭分支更安全。受理完成后的运行与历史运行没有这个标记，照常允许接管。</p>
+     */
+    private boolean createInFlightOrUnreadable(AgentRun run) {
+        String runId = run.getId();
+        String extJson = run.getExt();
+        if (extJson == null || extJson.isBlank()) {
+            log.warn("运行扩展字段为空，本轮不接管遗留运行: runId={}", runId);
+            return true;
+        }
+        JsonNode ext;
+        try {
+            ext = EXT_JSON.readTree(extJson);
+        } catch (Exception failure) {
+            log.warn("运行扩展字段不是合法 JSON，本轮不接管遗留运行: runId={} error={}",
+                    runId, failure.getMessage());
+            return true;
+        }
+        if (ext == null || !ext.isObject()) {
+            log.warn("运行扩展字段不是 JSON 对象，本轮不接管遗留运行: runId={}", runId);
+            return true;
+        }
+        JsonNode stateNode = ext.get(RootFormLock.FORM_CREATE_STATE);
+        if (stateNode == null || stateNode.isNull()) {
+            return false;
+        }
+        if (!stateNode.isTextual()) {
+            log.warn("运行受理标记不是字符串，本轮不接管遗留运行: runId={}", runId);
+            return true;
+        }
+        String state = stateNode.textValue().trim();
+        if (RootFormLock.CREATE_STATE_PENDING.equals(state)) {
+            log.info("运行仍在创建受理中，本轮不接管遗留运行: runId={} form_create_state={}", runId, state);
+            return true;
+        }
+        log.warn("运行受理标记取值无法识别，本轮不接管遗留运行: runId={} form_create_state={}", runId, state);
+        return true;
+    }
+
+    /**
      * 普通扫描遇到「库里有资格记录、本进程还没受理」的 Run 时走这里：接管一条遗留 Run。
      *
      * <p>它不是「凭一次扫描重新准入」：接管要把 Run 与它全部未完成分段读回来，按与启动恢复同一套
@@ -1264,6 +1315,9 @@ public class DualPoolRunAdmissionRegistry {
         AgentRun run = runMapper.findById(runId);
         if (run == null) {
             log.error("遗留接管读不到这条 Run: runId={}", runId);
+            return false;
+        }
+        if (createInFlightOrUnreadable(run)) {
             return false;
         }
         SchedulerVersion version;

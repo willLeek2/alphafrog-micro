@@ -795,6 +795,50 @@ class DualPoolRunAdmissionRegistryTest {
         verify(fixture.leaseStore).release("run-2", "test-instance", 1L);
     }
 
+    /**
+     * 创建受理中的运行（ext.form_create_state=PENDING）不能被扫描当作遗留运行接管：
+     * 创建流程还没走完受理标记写入，扫描抢跑会让创建请求失败、受理标记残留。
+     */
+    @Test
+    void aRunStillInCreateAcceptanceIsNotTakenOverByScan() {
+        Fixture fixture = new Fixture();
+        AgentRun run = waitGroupRun(AgentRunStatus.RECEIVED);
+        run.setExt("{\"form_create_state\":\"PENDING\"}");
+        fixture.run(run);
+        fixture.thisProcessOwns("run-2");
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of());
+
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
+
+        assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
+        verify(fixture.workItems, never()).requeueAbandonedClaim(any(), any(), any(), any());
+        assertThat(fixture.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
+    }
+
+    /**
+     * 扩展字段读不出的运行同样不接管（失败关闭）：空、非法 JSON、标记不是字符串或取值无法识别都不放行；
+     * 这类记录等租约过期后由扫描的 create_incomplete 分支关闭。
+     */
+    @Test
+    void aRunWithUnreadableExtOrCreateStateIsNotTakenOver() {
+        Fixture fixture = new Fixture();
+        fixture.thisProcessOwns("run-2");
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of());
+        for (String ext : new String[] {null, "", "   ", "{", "[]", "{\"form_create_state\":1}",
+                "{\"form_create_state\":\"\"}", "{\"form_create_state\":\"ACCEPTED\"}"}) {
+            AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
+            run.setExt(ext);
+            fixture.run(run);
+
+            assertThat(fixture.registry.takeoverLegacyRun("run-2"))
+                    .as("ext=%s 不接管", ext).isFalse();
+            assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
+            assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
+        }
+        verify(fixture.workItems, never()).requeueAbandonedClaim(any(), any(), any(), any());
+    }
+
     /** 一次启动扫描的替身：两版残留都按最省事的方式答「没有」，用到哪条再单独放宽。 */
     private static final class Fixture {
         private final SchedulerPermitLedger permitLedger = new SchedulerPermitLedger();
@@ -891,6 +935,8 @@ class DualPoolRunAdmissionRegistryTest {
         run.setStatus(status);
         run.setPlanGeneration(3);
         run.setRunControlVersion(2L);
+        // 受理完成后的普通运行扩展字段合法、不带创建受理标记；各用例要测特定标记时再覆盖。
+        run.setExt("{\"is_admin\":false}");
         return run;
     }
 
