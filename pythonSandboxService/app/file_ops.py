@@ -905,7 +905,40 @@ class FileOpsService:
         status = str(status).lower()
         if status != "active":
             self._raise_workspace_status(status)
+        self._ensure_workspace_host_dir(str(record.workspace_id))
         return record
+
+    def _ensure_workspace_host_dir(self, workspace_id: str) -> Path:
+        """确保工作区宿主机目录已存在并已规范化归属与权限。
+
+        新运行的工作区记录在第一次 ``acquireWorkspace`` 时建立，但宿主机目录此前只在
+        ``executePython`` 启动沙箱任务时才由 ``security/session.py`` 的
+        ``_prepare_persistent_workspace_dir`` 创建；文件工具可能先于 ``executePython``
+        使用工作区（例如先 ``writeFile`` 再执行 Python），所以这里在确认工作区记录为
+        ACTIVE 后按同一归属（10000:10001）与权限（目录 0755）补建目录，失败关闭。
+        """
+        host_dir = self._workspace_host_dir(workspace_id)
+        try:
+            os.mkdir(host_dir, DIR_MODE)
+        except FileExistsError:
+            # 目录已存在（通常由 executePython 的沙箱任务准备）时不重复改归属与权限。
+            return host_dir
+        except OSError as error:
+            raise FileOpError(
+                "OWNERSHIP_NORMALIZATION_FAILED", "文件归属或权限设置失败"
+            ) from error
+        fd = _open_directory_root(host_dir)
+        try:
+            _normalize_fd_ownership(fd, directory=True)
+        except BaseException:
+            os.close(fd)
+            try:
+                os.rmdir(host_dir)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        return host_dir
 
     @staticmethod
     def _raise_workspace_status(status: str) -> None:

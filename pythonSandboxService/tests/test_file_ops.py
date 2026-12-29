@@ -2558,6 +2558,51 @@ class WorkspaceAccessTest(FileOpsTestBase):
         )
         self.assertEqual("x", reply.text)
 
+    def test_first_write_materializes_missing_workspace_directory_with_owner_and_mode(self) -> None:
+        # 新运行的工作区记录先建立、宿主机目录尚未由 executePython 创建时，
+        # 文件工具首次写必须补建目录并按任务用户归属（10000:10001）与 0755 规范化。
+        wid = self.new_workspace(with_dir=False)
+        self.assertFalse(self.ws_dir(wid).exists())
+        with mock.patch("os.fchown") as fchown_mock:
+            self.write_content(wid, "/sandbox/workspace/first.txt", b"hello from tool\n")
+        workspace_dir = self.ws_dir(wid)
+        self.assertTrue(workspace_dir.is_dir())
+        self.assertEqual(0o755, stat.S_IMODE(workspace_dir.stat().st_mode))
+        target = workspace_dir / "first.txt"
+        self.assertEqual(b"hello from tool\n", target.read_bytes())
+        self.assertEqual(0o644, stat.S_IMODE(target.stat().st_mode))
+        chown_targets = [call.args[1:] for call in fchown_mock.call_args_list]
+        self.assertIn((CHILD_UID, CHILD_GID), chown_targets)
+
+    def test_read_only_operations_on_missing_workspace_directory_materialize_empty_dir(self) -> None:
+        wid = self.new_workspace(with_dir=False)
+        listing = self.service.list_files(
+            ListSandboxFilesRequest(**self.fields(wid, path="/sandbox/workspace"))
+        )
+        self.assertEqual([], listing.entries)
+        self.assertTrue(self.ws_dir(wid).is_dir())
+        search = self.service.search_files(
+            SearchSandboxFilesRequest(
+                **self.fields(wid, path="/sandbox/workspace"), pattern="x"
+            )
+        )
+        self.assertEqual(0, len(search.matches))
+        with self.file_error("FILE_NOT_FOUND", "文件或目录不存在"):
+            self.service.read_file_chunk(
+                ReadSandboxFileChunkRequest(
+                    **self.fields(wid, path="/sandbox/workspace/nope.txt")
+                )
+            )
+
+    def test_workspace_directory_ownership_failure_fails_closed(self) -> None:
+        wid = self.new_workspace(with_dir=False)
+        with mock.patch("os.fchown", side_effect=OSError(errno.EPERM, "operation not permitted")):
+            with self.file_error("OWNERSHIP_NORMALIZATION_FAILED", "文件归属或权限设置失败"):
+                self.write_content(wid, "/sandbox/workspace/x.txt", b"x")
+        self.assertFalse((self.ws_dir(wid) / "x.txt").exists())
+        self.assertFalse(self.ws_dir(wid).exists())
+        self.assertEqual({}, self.store.holders)
+
 
 # ----------------------------------------------------------------------
 # 暂存过期清理与启动清理
