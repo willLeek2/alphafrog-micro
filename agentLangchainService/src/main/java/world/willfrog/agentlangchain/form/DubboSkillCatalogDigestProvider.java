@@ -1,5 +1,6 @@
 package world.willfrog.agentlangchain.form;
 
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import org.apache.dubbo.config.annotation.DubboReference;
@@ -7,6 +8,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.form.SkillCatalogDigestProvider;
+import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
+import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.sandbox.idl.GetSkillCatalogDigestReply;
 import world.willfrog.alphafrogmicro.sandbox.idl.GetSkillCatalogDigestRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
@@ -14,6 +17,10 @@ import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
 /**
  * 技能目录摘要提供者实现：经 Dubbo 调沙箱网关的 {@code getSkillCatalogDigest}（走 archive 超时档），
  * 结果（包括不可用原因）缓存 60 秒，避免每次使用上报都触发目录遍历。
+ *
+ * <p>使用上报在自有线程池里执行，线程上没有入站泳道上下文，因此按调用方传入的泳道标签
+ * 经 {@link LaneScopeGateway} 设置本次出站调用的流量范围，请求才会落到对应泳道的沙箱网关；
+ * 缓存条目按泳道区分。</p>
  *
  * <p>调用失败、返回为空、带错误码、技能根未配置或摘要为空时都返回
  * {@link Digest#unavailable(String)}，不抛异常，不阻断使用上报。</p>
@@ -38,24 +45,26 @@ public class DubboSkillCatalogDigestProvider implements SkillCatalogDigestProvid
     private volatile LongSupplier clock = System::currentTimeMillis;
 
     @Override
-    public Digest currentDigest() {
+    public Digest currentDigest(String laneTag) {
+        String scope = LaneContext.toOfficialDubboTag(laneTag);
         long now = clock.getAsLong();
         CachedDigest cached = cache.get();
-        if (cached != null && cached.expiresAtMillis() > now) {
+        if (cached != null && Objects.equals(cached.laneTag(), scope) && cached.expiresAtMillis() > now) {
             return cached.digest();
         }
-        Digest fresh = fetch();
-        cache.set(new CachedDigest(fresh, now + CACHE_TTL_MILLIS));
+        Digest fresh = fetch(laneTag);
+        cache.set(new CachedDigest(scope, fresh, now + CACHE_TTL_MILLIS));
         return fresh;
     }
 
-    private Digest fetch() {
+    private Digest fetch(String laneTag) {
         if (pythonSandboxService == null) {
             return Digest.unavailable("沙箱客户端未装配");
         }
         try {
-            GetSkillCatalogDigestReply reply = pythonSandboxService.getSkillCatalogDigest(
-                    GetSkillCatalogDigestRequest.newBuilder().build());
+            GetSkillCatalogDigestReply reply = LaneScopeGateway.call(laneTag,
+                    () -> pythonSandboxService.getSkillCatalogDigest(
+                            GetSkillCatalogDigestRequest.newBuilder().build()));
             if (reply == null) {
                 return Digest.unavailable("沙箱没有返回技能目录摘要");
             }
@@ -87,6 +96,6 @@ public class DubboSkillCatalogDigestProvider implements SkillCatalogDigestProvid
         cache.set(null);
     }
 
-    private record CachedDigest(Digest digest, long expiresAtMillis) {
+    private record CachedDigest(String laneTag, Digest digest, long expiresAtMillis) {
     }
 }

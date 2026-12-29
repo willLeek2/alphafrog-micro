@@ -34,6 +34,22 @@ class LaneScopeGatewayTest {
         assertThat(LaneContext.trafficScopeId()).isEqualTo("previous-lane");
     }
 
+    @org.junit.jupiter.api.Test
+    void synchronousCallWithExplicitLaneTagRestoresPreviousLaneEvenWhenSupplierFails() {
+        LaneContext.setTrafficScopeId("previous-lane");
+        MDC.put(LaneContext.MDC_LANE_TAG, "previous-lane");
+
+        assertThat(LaneScopeGateway.call("lane-persisted", () -> {
+            assertThat(MDC.get(LaneContext.MDC_LANE_TAG)).isEqualTo("lane-persisted");
+            return LaneContext.trafficScopeId();
+        })).isEqualTo("lane-persisted");
+        assertThatThrownBy(() -> LaneScopeGateway.call("lane-persisted", () -> {
+            throw new IllegalStateException("failure");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(LaneContext.trafficScopeId()).isEqualTo("previous-lane");
+        assertThat(MDC.get(LaneContext.MDC_LANE_TAG)).isEqualTo("previous-lane");
+    }
+
     @AfterEach
     void tearDown() throws InterruptedException {
         LaneContext.clear();

@@ -86,7 +86,7 @@ class FormExperimentUsageReporterTest {
         reporter.setRetryBackoffMillis(0L);
 
         when(skillDigestProvider.getIfAvailable()).thenReturn(digestProvider);
-        when(digestProvider.currentDigest())
+        when(digestProvider.currentDigest(any()))
                 .thenReturn(SkillCatalogDigestProvider.Digest.available("sha256:digest-1"));
         when(eventMapper.listByRunIdAndType(anyString(), anyString())).thenReturn(List.of());
         when(eventMapper.countEventsByTypeForRootTree(anyString(), anyString())).thenReturn(0);
@@ -565,7 +565,7 @@ class FormExperimentUsageReporterTest {
         when(runMapper.markUsageFirstAttempt(RUN_ID, USER, expectedAttempt, nowIso())).thenReturn(0);
         when(runMapper.findByIdAndUser(RUN_ID, USER))
                 .thenAnswer(invocation -> runWithExt(RUN_ID, AgentRunStatus.COMPLETED, extRef.get()));
-        when(digestProvider.currentDigest())
+        when(digestProvider.currentDigest(any()))
                 .thenReturn(SkillCatalogDigestProvider.Digest.available("sha256:changed"));
         when(experimentClient.recordUsage(anyString(), anyString(), any(RecordExperimentUsageRequest.class)))
                 .thenReturn(receipt("usage-2"));
@@ -611,6 +611,29 @@ class FormExperimentUsageReporterTest {
         assertThat(patches.get(0).patch().has("usage_payload_json")).isTrue();
         assertThat(patches.get(1).patch().path("usage_status").asText())
                 .isEqualTo(FormExperimentRecord.USAGE_UNCONFIRMED);
+    }
+
+    @Test
+    void digestProviderReceivesPersistedLaneTagOnBothReportPaths() throws Exception {
+        FormExperimentRecord record = baseRecord(EXP_ID, "assign-1");
+        AgentRun laneRun = runWithExt(RUN_ID, AgentRunStatus.COMPLETED, extJson(record, Map.of()));
+        laneRun.setLaneTag("v18-p01a");
+        when(runMapper.findById(RUN_ID)).thenReturn(laneRun);
+        when(digestProvider.currentDigest("v18-p01a"))
+                .thenReturn(SkillCatalogDigestProvider.Digest.available("sha256:lane-digest"));
+
+        assertThat(reporter.reportRootSync(RUN_ID)).isTrue();
+
+        verify(digestProvider).currentDigest("v18-p01a");
+        UsageCall call = singleUsageCall(RUN_ID);
+        JsonNode result = objectMapper.readTree(call.request().getResultJson());
+        assertThat(result.path("skill_catalog_digest").asText()).isEqualTo("sha256:lane-digest");
+
+        // 内存重载路径同样用读到的根运行泳道标签读取摘要。
+        clearInvocations(digestProvider, experimentClient);
+        FormExperimentRecord reload = baseRecord(EXP_ID, "assign-2");
+        assertThat(reporter.reportRootSync(RUN_ID, FreezeOutcome.of(reload, null, null, null))).isTrue();
+        verify(digestProvider).currentDigest("v18-p01a");
     }
 
     // ------------------------------------------------------------------

@@ -211,7 +211,7 @@ public class FormExperimentUsageReporter {
             return false;
         }
         String terminalStatus = resolveTerminalStatus(null, run.getStatus());
-        return processDatabaseRecord(rootRunId, run.getUserId(), record, terminalStatus);
+        return processDatabaseRecord(rootRunId, run.getUserId(), run.getLaneTag(), record, terminalStatus);
     }
 
     /**
@@ -246,14 +246,15 @@ public class FormExperimentUsageReporter {
             // 内存重载不依赖读库成功，读不到时按失败终态上报。
         }
         String terminalStatus = resolveTerminalStatus(null, run == null ? null : run.getStatus());
-        return reportWithPayload(rootRunId, run == null ? null : run.getUserId(), record, terminalStatus, null, false);
+        return reportWithPayload(rootRunId, run == null ? null : run.getUserId(),
+                run == null ? null : run.getLaneTag(), record, terminalStatus, null, false);
     }
 
     // ------------------------------------------------------------------
     // 主流程
     // ------------------------------------------------------------------
 
-    private boolean processDatabaseRecord(String runId, String userId, FormExperimentRecord record,
+    private boolean processDatabaseRecord(String runId, String userId, String laneTag, FormExperimentRecord record,
                                           String terminalStatus) {
         if (FormExperimentRecord.USAGE_RECORDED.equals(record.usageStatus)
                 || FormExperimentRecord.USAGE_SKIPPED.equals(record.usageStatus)) {
@@ -276,9 +277,9 @@ public class FormExperimentUsageReporter {
         }
         fixUsageFirstAttempt(runId, userId, record);
         if (record.evaluationUnconfirmed) {
-            return compensateUnconfirmed(runId, userId, record, terminalStatus);
+            return compensateUnconfirmed(runId, userId, laneTag, record, terminalStatus);
         }
-        return reportWithPayload(runId, userId, record, terminalStatus, null, true);
+        return reportWithPayload(runId, userId, laneTag, record, terminalStatus, null, true);
     }
 
     /** 入口第一步固化首次尝试时间；0 行时按方案区分已固化与异常，两种情况都不阻断后续步骤。 */
@@ -328,7 +329,7 @@ public class FormExperimentUsageReporter {
     }
 
     /** 评估未确认的补偿重评：同一根、同一实验、同一个指定候选重评，再按结果收口。 */
-    private boolean compensateUnconfirmed(String runId, String userId, FormExperimentRecord record,
+    private boolean compensateUnconfirmed(String runId, String userId, String laneTag, FormExperimentRecord record,
                                           String terminalStatus) {
         String pinned = nvl(record.pinnedCandidateId);
         EvaluationValue value;
@@ -344,7 +345,7 @@ public class FormExperimentUsageReporter {
                             runId, record.experimentId);
                     return false;
                 }
-                return readbackConflictAssignment(runId, userId, record, terminalStatus);
+                return readbackConflictAssignment(runId, userId, laneTag, record, terminalStatus);
             }
             if (RETRYABLE_CODES.contains(code)) {
                 log.warn("[FormExperimentUsageReporter] 补偿重评无结论，保持未确认: runId={}, experimentId={}, code={}",
@@ -359,11 +360,11 @@ public class FormExperimentUsageReporter {
                     runId, record.experimentId, transportFailure.getMessage());
             return false;
         }
-        return closeUnconfirmedWithValue(runId, userId, record, terminalStatus, value);
+        return closeUnconfirmedWithValue(runId, userId, laneTag, record, terminalStatus, value);
     }
 
     /** 指定候选重评返回冲突：用不带指定候选的普通取值读回既有分配并收口。 */
-    private boolean readbackConflictAssignment(String runId, String userId, FormExperimentRecord record,
+    private boolean readbackConflictAssignment(String runId, String userId, String laneTag, FormExperimentRecord record,
                                               String terminalStatus) {
         EvaluationValue readback;
         try {
@@ -380,10 +381,10 @@ public class FormExperimentUsageReporter {
                     runId, record.experimentId, transportFailure.getMessage());
             return false;
         }
-        return closeUnconfirmedWithValue(runId, userId, record, terminalStatus, readback);
+        return closeUnconfirmedWithValue(runId, userId, laneTag, record, terminalStatus, readback);
     }
 
-    private boolean closeUnconfirmedWithValue(String runId, String userId, FormExperimentRecord record,
+    private boolean closeUnconfirmedWithValue(String runId, String userId, String laneTag, FormExperimentRecord record,
                                               String terminalStatus, EvaluationValue value) {
         ValueSource source = value.getSource();
         String sourceKind = source.getKind().name();
@@ -428,20 +429,21 @@ public class FormExperimentUsageReporter {
             record.skippedReason = FormExperimentCoordinator.SKIPPED_NO_ASSIGNMENT;
             return false;
         }
-        return reportWithPayload(runId, userId, record, terminalStatus, differenceReasonHint, true);
+        return reportWithPayload(runId, userId, laneTag, record, terminalStatus, differenceReasonHint, true);
     }
 
     /**
      * 上报内容冻结与发送。
      *
+     * @param laneTag                  根运行持久化的泳道标签；后台线程没有入站泳道上下文，读技能目录摘要时显式带上
      * @param differenceReasonOverride 补偿重评收口时明确给出的差异原因；普通路径传 null 由冻结记录推导
      * @param persist                  true 表示带库路径（冻结内容、RECORDED/UNCONFIRMED 要写回 ext）
      */
-    private boolean reportWithPayload(String runId, String userId, FormExperimentRecord record,
+    private boolean reportWithPayload(String runId, String userId, String laneTag, FormExperimentRecord record,
                                       String terminalStatus, String differenceReasonOverride, boolean persist) {
         Map<String, Object> payload = record.usagePayload;
         if (payload == null) {
-            payload = collectPayload(runId, record, terminalStatus);
+            payload = collectPayload(runId, record, terminalStatus, laneTag);
             if (persist) {
                 Map<String, Object> patch = new LinkedHashMap<>();
                 patch.put("usage_payload_json", payload);
@@ -555,7 +557,8 @@ public class FormExperimentUsageReporter {
     // 上报内容采集
     // ------------------------------------------------------------------
 
-    private Map<String, Object> collectPayload(String runId, FormExperimentRecord record, String terminalStatus) {
+    private Map<String, Object> collectPayload(String runId, FormExperimentRecord record, String terminalStatus,
+                                               String laneTag) {
         String digest = "";
         String digestError = "";
         try {
@@ -563,7 +566,7 @@ public class FormExperimentUsageReporter {
             if (provider == null) {
                 digestError = "skill_catalog_digest_provider_unavailable";
             } else {
-                SkillCatalogDigestProvider.Digest result = provider.currentDigest();
+                SkillCatalogDigestProvider.Digest result = provider.currentDigest(laneTag);
                 if (result == null) {
                     digestError = "skill_catalog_digest_provider_empty";
                 } else {

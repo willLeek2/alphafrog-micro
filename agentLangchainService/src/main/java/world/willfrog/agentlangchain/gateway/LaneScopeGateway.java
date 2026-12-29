@@ -66,6 +66,25 @@ public final class LaneScopeGateway {
         return result.get();
     }
 
+    /**
+     * 用指定泳道标签执行一次同步计算，并在返回或抛错后恢复线程作用域。
+     *
+     * <p>供没有 {@link AgentRun} 对象的后台任务把持久化的泳道标签带进出站调用，
+     * 例如使用上报在自有线程池里读取本泳道的技能目录摘要。</p>
+     */
+    public static <T> T call(String laneTag, Supplier<T> task) {
+        String previous = LaneContext.trafficScopeId();
+        String previousMdc = MDC.get(LaneContext.MDC_LANE_TAG);
+        try {
+            LaneContext.setTrafficScopeId(laneTag);
+            setMdcLaneTag(laneTag);
+            return task.get();
+        } finally {
+            LaneContext.restore(previous);
+            setMdcLaneTag(previousMdc);
+        }
+    }
+
     /** 快照当前线程的泳道作用域（含日志 MDC），供跨线程搬运后还原。 */
     public static Snapshot capture() {
         return new Snapshot(LaneContext.trafficScopeId(), MDC.get(LaneContext.MDC_LANE_TAG));

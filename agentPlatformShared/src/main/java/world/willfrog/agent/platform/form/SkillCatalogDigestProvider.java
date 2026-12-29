@@ -20,6 +20,11 @@ public interface SkillCatalogDigestProvider {
         }
     }
 
-    /** 读取当前技能目录摘要；不可用时返回带原因的空摘要。 */
-    Digest currentDigest();
+    /**
+     * 读取指定泳道的当前技能目录摘要；不可用时返回带原因的空摘要。
+     *
+     * <p>使用上报在自有后台线程执行，线程上没有入站泳道上下文，因此必须由调用方显式传入
+     * 根运行持久化的泳道标签；空值表示部署主范围。</p>
+     */
+    Digest currentDigest(String laneTag);
 }
