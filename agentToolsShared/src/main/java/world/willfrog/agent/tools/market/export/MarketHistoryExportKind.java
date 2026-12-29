@@ -11,7 +11,7 @@ enum MarketHistoryExportKind {
     index_weight("alphafrog_index_weight", "trade_date", DateStorage.EPOCH_MS, "index_code", "index", true),
     sw_member("alphafrog_index_sw_member", "in_date", DateStorage.EPOCH_MS, "ts_code", "stock", false),
     stock_list("alphafrog_stock_info", "list_date", DateStorage.EPOCH_MS, "ts_code", "stock", false),
-    stock_dividend("alphafrog_stock_dividend", "end_date", DateStorage.COMPACT, "ts_code", "stock", true),
+    stock_dividend("alphafrog_stock_dividend", "ex_date", DateStorage.COMPACT, "ts_code", "stock", true),
     stk_limit("alphafrog_stk_limit", "trade_date", DateStorage.COMPACT, "ts_code", "stock", true),
     stock_namechange("alphafrog_stock_namechange", "start_date", DateStorage.COMPACT, "ts_code", "stock", false);
 

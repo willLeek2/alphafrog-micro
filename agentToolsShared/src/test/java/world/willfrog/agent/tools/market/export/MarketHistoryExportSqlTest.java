@@ -106,5 +106,12 @@ class MarketHistoryExportSqlTest {
         String dividend = MarketHistoryExportSql.selectSql(new MarketHistoryExportShard(
                 MarketHistoryExportKind.stock_dividend, "20250101", "20251231", null, "stock_dividend_2025"));
         assertTrue(dividend.contains("ORDER BY ex_date ASC, ts_code ASC"));
+        assertTrue(dividend.contains("ex_date BETWEEN"));
+        assertFalse(dividend.contains("end_date BETWEEN"));
+        String pending = MarketHistoryExportSql.selectSql(new MarketHistoryExportShard(
+                MarketHistoryExportKind.stock_dividend, "20250101", "20251231", null,
+                MarketHistoryExportPlanner.DIVIDEND_PENDING_KEY));
+        assertTrue(pending.contains("ex_date IS NULL OR ex_date = 0"));
+        assertFalse(pending.contains("ex_date BETWEEN"));
     }
 }

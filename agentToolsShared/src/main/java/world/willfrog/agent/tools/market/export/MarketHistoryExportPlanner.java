@@ -36,6 +36,13 @@ final class MarketHistoryExportPlanner {
         return date.format(YMD);
     }
 
+    static final String DIVIDEND_PENDING_KEY = "stock_dividend_pending";
+
+    static boolean isPendingDividend(MarketHistoryExportShard shard) {
+        return shard != null && shard.kind() == MarketHistoryExportKind.stock_dividend
+                && shard.shardKey() != null && shard.shardKey().startsWith(DIVIDEND_PENDING_KEY);
+    }
+
     static List<MarketHistoryExportShard> yearShards(MarketHistoryExportKind kind, LocalDate start, LocalDate end) {
         if (!kind.splitByYear()) {
             return List.of(new MarketHistoryExportShard(kind, formatYmd(start), formatYmd(end), null, kind.name()));
@@ -50,6 +57,10 @@ final class MarketHistoryExportPlanner {
             shards.add(new MarketHistoryExportShard(kind, formatYmd(from), formatYmd(to), null,
                     kind.name() + "_" + year));
             year++;
+        }
+        if (kind == MarketHistoryExportKind.stock_dividend) {
+            shards.add(new MarketHistoryExportShard(kind, formatYmd(start), formatYmd(end), null,
+                    DIVIDEND_PENDING_KEY));
         }
         return shards;
     }
@@ -116,6 +127,9 @@ final class MarketHistoryExportPlanner {
         List<MarketHistoryExportShard> byExchange = splitByExchange(shard);
         if (!byExchange.isEmpty()) {
             return byExchange;
+        }
+        if (isPendingDividend(shard)) {
+            return List.of();
         }
         List<MarketHistoryExportShard> byQuarter = splitByQuarter(shard);
         if (!byQuarter.isEmpty()) {

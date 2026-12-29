@@ -63,6 +63,24 @@ class MarketHistoryExportPlannerTest {
     }
 
     @Test
+    void dividendYearShardsIncludePendingFile() {
+        List<MarketHistoryExportShard> shards = MarketHistoryExportPlanner.yearShards(
+                MarketHistoryExportKind.stock_dividend,
+                LocalDate.of(2024, 1, 1),
+                LocalDate.of(2025, 12, 31));
+        assertEquals(3, shards.size());
+        assertEquals("stock_dividend_2024", shards.get(0).shardKey());
+        assertEquals("stock_dividend_2025", shards.get(1).shardKey());
+        assertEquals("stock_dividend_pending", shards.get(2).shardKey());
+        MarketHistoryExportShard pending = shards.get(2);
+        assertTrue(MarketHistoryExportPlanner.isPendingDividend(pending));
+        List<MarketHistoryExportShard> byExchange = MarketHistoryExportPlanner.nextSplit(pending);
+        assertEquals(2, byExchange.size());
+        assertTrue(MarketHistoryExportPlanner.isPendingDividend(byExchange.get(0)));
+        assertTrue(MarketHistoryExportPlanner.nextSplit(byExchange.get(0)).isEmpty());
+    }
+
+    @Test
     void monthShardCannotSplitFurther() {
         MarketHistoryExportShard month = new MarketHistoryExportShard(
                 MarketHistoryExportKind.stock_daily, "20250101", "20250131", "SSE",

@@ -24,10 +24,10 @@ final class MarketHistoryExportSql {
                     .append(" ON d.ts_code = a.ts_code AND d.trade_date = a.trade_date")
                     .append(" WHERE 1=1");
             codeColumn = "d.ts_code";
-            appendDatePredicate(sql, kind, shard.startYmd(), shard.endYmd(), "d.");
+            appendDatePredicate(sql, shard, "d.");
         } else {
             sql.append(" FROM ").append(kind.table()).append(" WHERE 1=1");
-            appendDatePredicate(sql, kind, shard.startYmd(), shard.endYmd(), "");
+            appendDatePredicate(sql, shard, "");
         }
         if (kind.hasCodeColumn()) {
             sql.append(" AND ").append(BJ_CODE_EXCLUSION.formatted(codeColumn, codeColumn));
@@ -81,7 +81,8 @@ final class MarketHistoryExportSql {
             case stock_list -> "ts_code, symbol, " + type + " AS symbol_type, name, area, industry, market, exchange, "
                     + dateExpr + " AS list_date, "
                     + dateAsYmd("delist_date", MarketHistoryExportKind.DateStorage.EPOCH_MS) + " AS delist_date";
-            case stock_dividend -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS end_date, "
+            case stock_dividend -> "ts_code, " + type + " AS symbol_type, "
+                    + dateAsYmd("end_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS end_date, "
                     + dateAsYmd("ann_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS ann_date, "
                     + "div_proc, stk_div, cash_div, cash_div_tax, "
                     + dateAsYmd("record_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS record_date, "
@@ -149,8 +150,14 @@ final class MarketHistoryExportSql {
                 + "to_timestamp(" + column + " / 1000.0) AT TIME ZONE 'Asia/Shanghai', 'YYYYMMDD') END";
     }
 
-    private static void appendDatePredicate(StringBuilder sql, MarketHistoryExportKind kind,
-                                            String startYmd, String endYmd, String columnPrefix) {
+    private static void appendDatePredicate(StringBuilder sql, MarketHistoryExportShard shard, String columnPrefix) {
+        MarketHistoryExportKind kind = shard.kind();
+        String startYmd = shard.startYmd();
+        String endYmd = shard.endYmd();
+        if (MarketHistoryExportPlanner.isPendingDividend(shard)) {
+            sql.append(" AND (ex_date IS NULL OR ex_date = 0)");
+            return;
+        }
         if (!kind.splitByYear()) {
             if (kind == MarketHistoryExportKind.sw_member) {
                 long startMs = DateConvertUtils.convertDateStrToLong(startYmd, "yyyyMMdd");
@@ -164,6 +171,9 @@ final class MarketHistoryExportSql {
         if (kind.dateStorage() == MarketHistoryExportKind.DateStorage.COMPACT) {
             sql.append(" AND ").append(dateColumn).append(" BETWEEN ")
                     .append(Long.parseLong(startYmd)).append(" AND ").append(Long.parseLong(endYmd));
+            if (kind == MarketHistoryExportKind.stock_dividend) {
+                sql.append(" AND ").append(dateColumn).append(" IS NOT NULL AND ").append(dateColumn).append(" <> 0");
+            }
             return;
         }
         long startMs = DateConvertUtils.convertDateStrToLong(startYmd, "yyyyMMdd");
