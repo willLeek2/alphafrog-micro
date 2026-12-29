@@ -827,7 +827,7 @@ public class AgentRunEventService {
         }
         // 第 1 段：关闭未受理运行
         try {
-            String reason = createFailureCloseReason(failure);
+            String reason = createFailureCloseReason(failure, preparationFailure);
             boolean closed = closeUnacceptedCreate(runId, userId, reason);
             if (!closed) {
                 log.info("创建失败收尾关闭未受理运行返回 false（已被并发关闭或已受理）: runId={}", runId);
@@ -886,7 +886,13 @@ public class AgentRunEventService {
         }
     }
 
-    private static String createFailureCloseReason(RuntimeException failure) {
+    private static String createFailureCloseReason(RuntimeException failure, RuntimeException preparationFailure) {
+        // 步骤 7 非阻塞失败沿用基线固定原因 PROMPT_UNREADABLE，避免 last_error、事件与幂等读回文案漂移。
+        if (preparationFailure != null) {
+            return ModelSendBlocks.find(preparationFailure)
+                    .map(value -> value.code())
+                    .orElse("PROMPT_UNREADABLE");
+        }
         var blocked = ModelSendBlocks.find(failure);
         if (blocked.isPresent()) {
             return blocked.get().code();

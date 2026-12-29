@@ -404,6 +404,26 @@ class AgentRunEventServiceFormCreateTest extends AgentRunEventServiceTestSupport
     }
 
     @Test
+    void createRun_step7NonBlockingFailure_UsesFixedPromptUnreadableCloseReasonWithoutPreparationEvent() {
+        IllegalStateException preparationFailure = new IllegalStateException("提示词选择读取失败");
+        when(preparation.ensurePrepared(anyString())).thenThrow(preparationFailure);
+
+        Throwable thrown = catchThrowable(() -> createRun());
+
+        String runId = storedRun.getId();
+        assertThat(thrown).isSameAs(preparationFailure);
+        verify(runMapper, times(1)).markUnacceptedCreateFailed(runId, USER, "PROMPT_UNREADABLE");
+        verify(runMapper, never()).markFormCreateAccepted(anyString(), anyString());
+        assertThat(allPersistedEvents).extracting(AgentRunEvent::getEventType)
+                .containsExactlyInAnyOrder("RUN_RECEIVED", "RUN_ENQUEUE_FAILED");
+        AgentRunEvent closeEvent = allPersistedEvents.stream()
+                .filter(event -> "RUN_ENQUEUE_FAILED".equals(event.getEventType()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(closeEvent.getPayloadJson()).contains("\"reason\":\"PROMPT_UNREADABLE\"");
+    }
+
+    @Test
     void createRun_step8AcceptMarkerZeroRows_isTreatedAsFailureClosesOnceReportsOnceAndPropagatesFailure() {
         when(coordinator.freezeForm(anyString(), anyString())).thenAnswer(invocation -> {
             String runId = invocation.getArgument(0);

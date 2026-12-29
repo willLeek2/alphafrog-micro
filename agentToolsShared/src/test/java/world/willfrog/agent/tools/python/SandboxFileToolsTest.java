@@ -386,21 +386,25 @@ class SandboxFileToolsTest {
     }
 
     @Test
-    void blankPathFailsWithInvalidArgumentForReadWriteEditDelete() throws Exception {
+    void blankPathFailsWithInvalidArgumentForReadWriteEditDeleteAndListFiles() throws Exception {
         Map<String, String> outputs = new LinkedHashMap<>();
         outputs.put(SandboxFileTools.TOOL_READ_FILE, tools.readFile("  ", null, null, null, null, null));
         outputs.put(SandboxFileTools.TOOL_WRITE_FILE, tools.writeFile(null, "x", null, null));
         outputs.put(SandboxFileTools.TOOL_EDIT_FILE, tools.editFile("", "a", "b", null, null, null));
         outputs.put(SandboxFileTools.TOOL_DELETE_FILE, tools.deleteFile(" ", null, null));
+        outputs.put(SandboxFileTools.TOOL_LIST_FILES + "-null", tools.listFiles(null, null, null, null, null, null));
+        outputs.put(SandboxFileTools.TOOL_LIST_FILES + "-blank", tools.listFiles("  ", null, null, null, null, null));
         for (Map.Entry<String, String> entry : outputs.entrySet()) {
             JsonNode body = read(entry.getValue());
-            String tool = entry.getKey();
+            String tool = entry.getKey().startsWith(SandboxFileTools.TOOL_LIST_FILES)
+                    ? SandboxFileTools.TOOL_LIST_FILES : entry.getKey();
             assertEquals(tool, body.path("tool").asText(), tool);
             assertEquals("INVALID_ARGUMENT", body.path("error").path("code").asText(), tool);
             assertEquals("路径不能为空", body.path("error").path("message").asText(), tool);
             assertEquals("INVALID_ARGUMENT", body.path("error").path("category").asText(), tool);
         }
         verify(sandboxService, never()).acquireWorkspace(any());
+        verify(sandboxService, never()).listSandboxFiles(any());
     }
 
     // ------------------------------------------------------------------
@@ -703,6 +707,26 @@ class SandboxFileToolsTest {
         assertError(body, SandboxFileTools.TOOL_WRITE_FILE, "CHECKSUM_MISMATCH", false);
     }
 
+    @Test
+    void writeFileNullFinishReplyAbortsUploadAndReturnsUnavailable() throws Exception {
+        stubWorkspace(workspaceInfo("ws-1", "gen-1", "active", RUN_ID));
+        when(sandboxService.beginSandboxFileWrite(any())).thenReturn(
+                BeginSandboxFileWriteReply.newBuilder().setUploadId("up-null-finish").build());
+        when(sandboxService.writeSandboxFileChunk(any())).thenReturn(
+                WriteSandboxFileChunkReply.newBuilder().setBytesWritten(1).build());
+        when(sandboxService.finishSandboxFileWrite(any())).thenReturn(null);
+        when(sandboxService.abortSandboxFileWrite(any())).thenReturn(
+                AbortSandboxFileWriteReply.newBuilder().build());
+
+        JsonNode body = read(tools.writeFile("a.txt", "x", null, null));
+
+        assertError(body, SandboxFileTools.TOOL_WRITE_FILE, "SANDBOX_UNAVAILABLE", true);
+        ArgumentCaptor<AbortSandboxFileWriteRequest> abort =
+                ArgumentCaptor.forClass(AbortSandboxFileWriteRequest.class);
+        verify(sandboxService).abortSandboxFileWrite(abort.capture());
+        assertEquals("up-null-finish", abort.getValue().getUploadId());
+    }
+
     // ------------------------------------------------------------------
     // listFiles、editFile、deleteFile、grepFiles 参数与响应
     // ------------------------------------------------------------------
@@ -719,7 +743,7 @@ class SandboxFileToolsTest {
                 .setTruncated(true)
                 .build());
 
-        JsonNode body = read(tools.listFiles(null, null, null, null, null, null));
+        JsonNode body = read(tools.listFiles("/sandbox/workspace", null, null, null, null, null));
 
         assertTrue(body.path("ok").asBoolean());
         JsonNode entries = body.path("data").path("entries");

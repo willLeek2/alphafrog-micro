@@ -3294,7 +3294,7 @@ class PostgresFileHolderStoreTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.conn.execute(
-            "DELETE FROM alphafrog_sandbox_task, alphafrog_sandbox_workspace, alphafrog_sandbox_file_holder"
+            "TRUNCATE alphafrog_sandbox_task, alphafrog_sandbox_workspace, alphafrog_sandbox_file_holder"
         )
         self.workspace_id = str(uuid.uuid4())
         self.holder_id = str(uuid.uuid4())

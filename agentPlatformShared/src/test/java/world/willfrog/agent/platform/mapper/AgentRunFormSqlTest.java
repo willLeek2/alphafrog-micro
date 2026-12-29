@@ -112,10 +112,15 @@ class AgentRunFormSqlTest {
                 "CAST(? AS jsonb) - 'experiment_context' - 'prompt_selection' - 'prompt_reference_date'"
                         + " - 'prompt_overlay_freeze' - 'form_experiment' - 'prompt_business_name'"
                         + " - 'debug_override' - 'form_create_state')");
-        // 无 experiment_context 分支：同样剔除四个新增锁定键（同时保留既有的 prompt_set_experiment_id 保护）。
+        // 无 experiment_context 分支：同样剔除四个新增锁定键。
         assertThat(sql).contains(
-                "ELSE (CAST(? AS jsonb) - 'prompt_set_experiment_id' - 'form_experiment'"
+                "ELSE (CAST(? AS jsonb) - 'form_experiment'"
                         + " - 'prompt_business_name' - 'debug_override' - 'form_create_state') END)");
+        // 既有保护放在 CASE 结束后，对所有分支生效（旧 ext 没有该键时，新 ext 也不能把它写进去）。
+        assertThat(sql).contains("END) - 'prompt_set_experiment_id')");
+        assertThat(countOccurrences(sql, "- 'prompt_set_experiment_id'"))
+                .as("prompt_set_experiment_id 的剔除只出现一次，且作用于 CASE 整体")
+                .isEqualTo(1);
         assertThat(countOccurrences(sql,
                 "- 'form_experiment' - 'prompt_business_name' - 'debug_override' - 'form_create_state')"))
                 .as("有/无 experiment_context 两条分支都要剔除四个锁定键")

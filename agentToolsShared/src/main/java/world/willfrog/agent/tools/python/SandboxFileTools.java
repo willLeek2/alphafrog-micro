@@ -132,7 +132,10 @@ public class SandboxFileTools {
     public String listFiles(String path, String pattern, Boolean recursive, Integer max_entries,
                             String root, String input_root) {
         String tool = TOOL_LIST_FILES;
-        String canonical = canonicalize(blankToNull(path), WORKSPACE_ROOT);
+        String canonical = canonicalize(blankToNull(path), null);
+        if (canonical == null) {
+            return fail(tool, "INVALID_ARGUMENT", "路径不能为空", Map.of());
+        }
         String category = categoryOf(canonical);
         WorkspaceHandle handle;
         if ("workspace".equals(category)) {
@@ -343,6 +346,7 @@ public class SandboxFileTools {
                             .setSha256(sha256)
                             .build());
             if (finishReply == null) {
+                abortQuietly(uploadId);
                 return unavailable(tool);
             }
             if (finishReply.hasError()) {

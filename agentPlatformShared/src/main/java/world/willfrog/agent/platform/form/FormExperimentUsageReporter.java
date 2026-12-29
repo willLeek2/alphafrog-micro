@@ -692,7 +692,8 @@ public class FormExperimentUsageReporter {
                 || FormExperimentCoordinator.FALLBACK_REASON_PINNED_CONFLICT.equals(fallbackReason)) {
             return fallbackReason;
         }
-        if (record.evaluationUnconfirmed) {
+        if (FormExperimentCoordinator.FALLBACK_REASON_UNCONFIRMED.equals(fallbackReason)
+                || record.evaluationUnconfirmed) {
             return DIFFERENCE_UNCONFIRMED_ADOPTED;
         }
         log.warn("[FormExperimentUsageReporter] 冻结记录缺少可识别的回退原因，差异原因按候选值非法处理: fallbackReason={}",
@@ -714,10 +715,14 @@ public class FormExperimentUsageReporter {
         if (left == null || left.isBlank() || right == null || right.isBlank()) {
             return false;
         }
-        try {
-            JsonNode leftNode = objectMapper.readTree(left);
-            JsonNode rightNode = objectMapper.readTree(right);
-            if (leftNode == null || rightNode == null) {
+        try (com.fasterxml.jackson.core.JsonParser leftParser = objectMapper.getFactory().createParser(left);
+             com.fasterxml.jackson.core.JsonParser rightParser = objectMapper.getFactory().createParser(right)) {
+            JsonNode leftNode = objectMapper.readTree(leftParser);
+            if (leftNode == null || leftParser.nextToken() != null) {
+                return false;
+            }
+            JsonNode rightNode = objectMapper.readTree(rightParser);
+            if (rightNode == null || rightParser.nextToken() != null) {
                 return false;
             }
             return sameJson(leftNode, rightNode);

@@ -184,6 +184,46 @@ class FormExperimentUsageReporterTest {
     }
 
     @Test
+    void trailingContentInValueJsonIsTreatedAsDifferentAndRejectedFromSemanticEquality() throws Exception {
+        FormExperimentRecord record = baseRecord(EXP_ID, "assign-1");
+        record.valueJson = FormArchitecture.legacy().toJson() + " {\"extra\":1}";
+        record.fallbackReason = FormExperimentCoordinator.FALLBACK_REASON_INVALID_CANDIDATE;
+        when(runMapper.findById(RUN_ID))
+                .thenReturn(runWithExt(RUN_ID, AgentRunStatus.COMPLETED, "not-json-ext"));
+
+        assertThat(reporter.reportRootSync(RUN_ID, FreezeOutcome.of(record, null, null, null))).isTrue();
+
+        RecordExperimentUsageRequest request = singleUsageCall(RUN_ID).request();
+        assertThat(request.getSafetyDefault()).isTrue();
+        assertThat(request.getSafetyDefaultReason())
+                .isEqualTo(FormExperimentCoordinator.SAFETY_DEFAULT_REASON);
+        assertThat(request.getDifferenceReason())
+                .isEqualTo(FormExperimentCoordinator.FALLBACK_REASON_INVALID_CANDIDATE);
+        assertThat(request.getAdoptedValueJson()).isEqualTo(FormArchitecture.legacy().toJson());
+    }
+
+    @Test
+    void unconfirmedFallbackReasonMapsToUnconfirmedDifferenceReasonAfterCompensationCloses()
+            throws Exception {
+        FormExperimentRecord record = baseRecord(EXP_ID, "assign-1");
+        record.sourceKind = FormExperimentRecord.SOURCE_EVALUATION_UNCONFIRMED;
+        record.valueJson = SKILL.toJson();
+        record.fallback = true;
+        record.fallbackReason = FormExperimentCoordinator.FALLBACK_REASON_UNCONFIRMED;
+        record.evaluationUnconfirmed = false;
+        stubRun(record, AgentRunStatus.COMPLETED, Map.of());
+
+        assertThat(reporter.reportRootSync(RUN_ID)).isTrue();
+
+        RecordExperimentUsageRequest request = singleUsageCall(RUN_ID).request();
+        assertThat(request.getSafetyDefault()).isTrue();
+        assertThat(request.getSafetyDefaultReason())
+                .isEqualTo(FormExperimentCoordinator.SAFETY_DEFAULT_REASON);
+        assertThat(request.getDifferenceReason())
+                .isEqualTo(FormExperimentUsageReporter.DIFFERENCE_UNCONFIRMED_ADOPTED);
+    }
+
+    @Test
     void pinnedInvalidAndPinnedConflictUseTheirOwnFixedDifferenceReasons() throws Exception {
         String invalidRun = "run-pinned-invalid";
         String conflictRun = "run-pinned-conflict";

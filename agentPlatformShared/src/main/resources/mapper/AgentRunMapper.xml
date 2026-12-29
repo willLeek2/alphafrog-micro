@@ -663,21 +663,21 @@
 
     <update id="updateExt">
         UPDATE alphafrog_agent_run
-        SET ext = (CASE WHEN ext -&gt; 'experiment_context' IS NOT NULL
-                       THEN (CAST(#{ext} AS jsonb) - 'experiment_context' - 'prompt_selection' - 'prompt_reference_date' - 'prompt_overlay_freeze'
-                                                               - 'form_experiment' - 'prompt_business_name' - 'debug_override' - 'form_create_state')
-                            || jsonb_build_object('experiment_context', ext -&gt; 'experiment_context')
-                            || CASE WHEN ext -&gt; 'prompt_reference_date' IS NOT NULL
-                                    THEN jsonb_build_object('prompt_reference_date', ext -&gt; 'prompt_reference_date')
-                                    ELSE '{}'::jsonb END
-                            || CASE WHEN ext -&gt; 'prompt_selection' IS NOT NULL
-                                    THEN jsonb_build_object('prompt_selection', ext -&gt; 'prompt_selection')
-                                    ELSE '{}'::jsonb END
-                            || CASE WHEN ext -&gt; 'prompt_overlay_freeze' IS NOT NULL
-                                    THEN jsonb_build_object('prompt_overlay_freeze', ext -&gt; 'prompt_overlay_freeze')
-                                    ELSE '{}'::jsonb END
-                       ELSE (CAST(#{ext} AS jsonb) - 'prompt_set_experiment_id'
-                                                      - 'form_experiment' - 'prompt_business_name' - 'debug_override' - 'form_create_state') END)
+        SET ext = ((CASE WHEN ext -&gt; 'experiment_context' IS NOT NULL
+                        THEN (CAST(#{ext} AS jsonb) - 'experiment_context' - 'prompt_selection' - 'prompt_reference_date' - 'prompt_overlay_freeze'
+                                                                - 'form_experiment' - 'prompt_business_name' - 'debug_override' - 'form_create_state')
+                             || jsonb_build_object('experiment_context', ext -&gt; 'experiment_context')
+                             || CASE WHEN ext -&gt; 'prompt_reference_date' IS NOT NULL
+                                     THEN jsonb_build_object('prompt_reference_date', ext -&gt; 'prompt_reference_date')
+                                     ELSE '{}'::jsonb END
+                             || CASE WHEN ext -&gt; 'prompt_selection' IS NOT NULL
+                                     THEN jsonb_build_object('prompt_selection', ext -&gt; 'prompt_selection')
+                                     ELSE '{}'::jsonb END
+                             || CASE WHEN ext -&gt; 'prompt_overlay_freeze' IS NOT NULL
+                                     THEN jsonb_build_object('prompt_overlay_freeze', ext -&gt; 'prompt_overlay_freeze')
+                                     ELSE '{}'::jsonb END
+                        ELSE (CAST(#{ext} AS jsonb) - 'form_experiment' - 'prompt_business_name' - 'debug_override' - 'form_create_state') END)
+                  - 'prompt_set_experiment_id')
                   || CASE WHEN ext -&gt; 'prompt_set_experiment_id' IS NOT NULL
                           THEN jsonb_build_object('prompt_set_experiment_id', ext -&gt; 'prompt_set_experiment_id')
                           ELSE '{}'::jsonb END
