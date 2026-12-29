@@ -36,9 +36,12 @@ public final class AgentToolRegistry {
         MARKET_DATA, RAG, WEB_SEARCH, PYTHON_SANDBOX, SQL_SANDBOX, FINANCE, DOCS, DATASET, COMPACTION, META
     }
 
-    /** 能力开关门控。NONE=常开；WEB_SEARCH/CODE_INTERPRETER/SMART_RETRIEVAL 在目录构建期过滤；ADJ_FACTOR 在执行期校验。 */
+    /**
+     * 能力开关门控。NONE=常开；WEB_SEARCH/CODE_INTERPRETER/SMART_RETRIEVAL/SKILL_WORKSPACE 在目录构建期过滤；
+     * ADJ_FACTOR 在执行期校验。SKILL_WORKSPACE 是技能形态文件工具的专属能力开关（不设 NONE）。
+     */
     public enum CapabilityGate {
-        NONE, WEB_SEARCH, CODE_INTERPRETER, SMART_RETRIEVAL, ADJ_FACTOR
+        NONE, WEB_SEARCH, CODE_INTERPRETER, SMART_RETRIEVAL, ADJ_FACTOR, SKILL_WORKSPACE
     }
 
     /** 压缩（截断/摘要/rawRef）资格。EXEMPT 必须带可审查理由。 */
@@ -463,7 +466,40 @@ public final class AgentToolRegistry {
             readOnly(new ToolDeclaration("waitForSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "PersistentSubAgentToolBridge",
-                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT, "等待子任务"))
+                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT, "等待子任务")),
+            // ===== 技能形态文件工具（V1.8 平台 01 子项 A 独立段落，避免与同批其他改动冲突）=====
+            // 六项文件工具绑定专属能力开关 SKILL_WORKSPACE（不设 NONE）：只在根运行锁定形态为技能形态、
+            // 且根运行允许工具清单包含它们时进入模型目录；旧形态与历史运行不可见。领域归 PYTHON_SANDBOX
+            // （持久沙箱工作区的文件操作）。输出自身按协议分页与截断（列举默认 200 条、读取 200 行且最多
+            // 20 万字符、检索 100 条且每行截 500 字符），故压缩资格登记为 EXEMPT；读类只读安全、不防重，
+            // 写/改/删类重试安全为 UNSAFE 并开启同参防重。
+            readOnly(new ToolDeclaration("listFiles", Domain.PYTHON_SANDBOX, CapabilityGate.SKILL_WORKSPACE,
+                    Compression.EXEMPT, "文件列举输出按协议上限 200 条（最多 2000）分页，工具层已控制体量，不参与压缩",
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SandboxFileTools",
+                    Set.of(Dependency.SANDBOX_GATEWAY), "列出文件")),
+            readOnly(new ToolDeclaration("readFile", Domain.PYTHON_SANDBOX, CapabilityGate.SKILL_WORKSPACE,
+                    Compression.EXEMPT, "文件读取按行分页并限制单次最多 20 万字符，续读靠 next_offset，不参与压缩",
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SandboxFileTools",
+                    Set.of(Dependency.SANDBOX_GATEWAY), "读取文件")),
+            new ToolDeclaration("writeFile", Domain.PYTHON_SANDBOX, CapabilityGate.SKILL_WORKSPACE,
+                    Compression.EXEMPT, "写文件只返回路径、大小与是否新建，应答体量小且无需压缩",
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SandboxFileTools",
+                    Set.of(Dependency.SANDBOX_GATEWAY), ExecutionMode.INLINE, "写入文件")
+                    .withRepeatGuarded(true),
+            new ToolDeclaration("editFile", Domain.PYTHON_SANDBOX, CapabilityGate.SKILL_WORKSPACE,
+                    Compression.EXEMPT, "精确替换只返回替换次数与新大小，应答体量小且无需压缩",
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SandboxFileTools",
+                    Set.of(Dependency.SANDBOX_GATEWAY), ExecutionMode.INLINE, "替换文件文本")
+                    .withRepeatGuarded(true),
+            new ToolDeclaration("deleteFile", Domain.PYTHON_SANDBOX, CapabilityGate.SKILL_WORKSPACE,
+                    Compression.EXEMPT, "删除文件只返回是否删除与路径，应答体量小且无需压缩",
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SandboxFileTools",
+                    Set.of(Dependency.SANDBOX_GATEWAY), ExecutionMode.INLINE, "删除文件")
+                    .withRepeatGuarded(true),
+            readOnly(new ToolDeclaration("grepFiles", Domain.PYTHON_SANDBOX, CapabilityGate.SKILL_WORKSPACE,
+                    Compression.EXEMPT, "文本检索最多 100 条命中（上限 500）且每行截到 500 字符，工具层已控制体量，不参与压缩",
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SandboxFileTools",
+                    Set.of(Dependency.SANDBOX_GATEWAY), "检索文件内容"))
     );
 
     private static final Map<String, ToolDeclaration> BY_NAME;

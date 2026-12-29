@@ -20,7 +20,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.entity.AgentRunLlmCallCostTreeAggregate;
 import world.willfrog.agent.platform.exception.RunBudgetException;
+import world.willfrog.agent.platform.form.RootFormLock;
+import world.willfrog.agent.platform.mapper.AgentRunLlmCallCostMapper;
+import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
+import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
 import world.willfrog.agent.platform.dataanalysis.PythonRepairContext;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
@@ -63,6 +70,7 @@ import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
 import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -93,6 +101,13 @@ import java.util.Set;
 public class DualPoolWaitGroupNodeExecutor {
 
     private static final String KIND_TODO = "TODO";
+    /** 单循环直接执行路径的分段种类，与协调侧 DIRECT_LOOP 工作项一致。 */
+    private static final String KIND_DIRECT_LOOP = "DIRECT_LOOP";
+    static final String EVENT_DIRECT_LOOP_LIMIT = "DIRECT_LOOP_LIMIT";
+    static final String REASON_MAX_TURNS_EXCEEDED = "direct_loop_max_turns_exceeded";
+    static final String REASON_COST_BUDGET_EXCEEDED = "direct_loop_cost_budget_exceeded";
+    static final int DEFAULT_DIRECT_MAX_TURNS = 20;
+    static final double DEFAULT_DIRECT_MAX_COST_USD = 5.0;
     /** 子代理工具在模型可见目录里的名字。 */
     private static final List<String> SUB_AGENT_TOOL_NAMES = List.of("spawnSubAgent", "waitForSubAgent");
     /** 模型没有给出工具调用身份时，工具结果消息用的占位名字；只在本组内配对使用。 */
@@ -111,6 +126,15 @@ public class DualPoolWaitGroupNodeExecutor {
     private RootTreeCallBudget rootTreeCallBudget;
     @Autowired(required = false)
     private world.willfrog.agent.platform.mapper.AgentRunMapper agentRunMapper;
+    /** 根树模型调用成本明细：direct 形态的最大轮数与费用上限按根运行累计读取。 */
+    @Autowired(required = false)
+    private AgentRunLlmCallCostMapper agentRunLlmCallCostMapper;
+    /** 热配置读取入口：direct 形态的两个上限每次模型回合前读取当前快照。 */
+    @Autowired(required = false)
+    private AgentLlmLocalConfigLoader agentLlmConfigLoader;
+    /** 事件写入：direct 形态触发上限时写 DIRECT_LOOP_LIMIT 事件。 */
+    @Autowired(required = false)
+    private AgentRunEventService eventService;
     @Autowired
     private ToolResultRecordedEventPublisher resultEvents;
     private final LangchainRunExecutionGuard executionGuard;
@@ -252,6 +276,14 @@ public class DualPoolWaitGroupNodeExecutor {
      * @param payload        当前分段载荷（首段由协调回合写入，后续段由上一次挂起写入）
      * @param pythonRepair   恢复分段开始前的修复回合判定；不涉及修复时为空判定
      */
+    /** 分段的形态：待办节点分段，或单循环直接执行分段。 */
+    public enum SegmentMode {
+        /** 两阶段计划里的一个待办节点。 */
+        TODO,
+        /** 单循环直接执行：没有待办节点、已完成节点与跨节点数据引用。 */
+        DIRECT
+    }
+
     public record SegmentExecution(NodeWorkItemIdentity identity,
                                    NodeWorkItemVersions versions,
                                    String claimant,
@@ -260,12 +292,29 @@ public class DualPoolWaitGroupNodeExecutor {
                                    List<LangchainCompletedTodo> completedTodos,
                                    Map<String, String> datasetRefs,
                                    JsonNode payload,
-                                   PythonRepairRound pythonRepair) {
+                                   PythonRepairRound pythonRepair,
+                                   SegmentMode mode) {
 
         public SegmentExecution {
-            if (identity == null || versions == null || request == null || todo == null) {
+            if (identity == null || versions == null || request == null) {
+                throw new IllegalArgumentException("分段执行必须带身份、版本与请求");
+            }
+            SegmentMode effectiveMode = mode == null ? SegmentMode.TODO : mode;
+            if (effectiveMode == SegmentMode.TODO && todo == null) {
                 throw new IllegalArgumentException("分段执行必须带身份、版本、请求与节点");
             }
+            if (effectiveMode == SegmentMode.DIRECT) {
+                if (todo != null) {
+                    throw new IllegalArgumentException("直接执行分段不能带待办节点");
+                }
+                if (completedTodos != null && !completedTodos.isEmpty()) {
+                    throw new IllegalArgumentException("直接执行分段不能带已完成节点");
+                }
+                if (datasetRefs != null && !datasetRefs.isEmpty()) {
+                    throw new IllegalArgumentException("直接执行分段不能带跨节点数据引用");
+                }
+            }
+            mode = effectiveMode;
             completedTodos = completedTodos == null ? List.of() : List.copyOf(completedTodos);
             datasetRefs = datasetRefs == null ? Map.of() : Map.copyOf(datasetRefs);
             payload = payload == null ? com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
@@ -282,7 +331,32 @@ public class DualPoolWaitGroupNodeExecutor {
                                 List<LangchainCompletedTodo> completedTodos,
                                 Map<String, String> datasetRefs,
                                 JsonNode payload) {
-            this(identity, versions, claimant, request, todo, completedTodos, datasetRefs, payload, null);
+            this(identity, versions, claimant, request, todo, completedTodos, datasetRefs, payload, null,
+                    SegmentMode.TODO);
+        }
+
+        /** 带修复判定、不带形态的待办节点分段。 */
+        public SegmentExecution(NodeWorkItemIdentity identity,
+                                NodeWorkItemVersions versions,
+                                String claimant,
+                                LangchainWorkflowRequest request,
+                                TodoItem todo,
+                                List<LangchainCompletedTodo> completedTodos,
+                                Map<String, String> datasetRefs,
+                                JsonNode payload,
+                                PythonRepairRound pythonRepair) {
+            this(identity, versions, claimant, request, todo, completedTodos, datasetRefs, payload,
+                    pythonRepair, SegmentMode.TODO);
+        }
+
+        /** 单循环直接执行分段：不带待办节点、已完成节点与数据引用，也不启用修复回合。 */
+        public static SegmentExecution direct(NodeWorkItemIdentity identity,
+                                              NodeWorkItemVersions versions,
+                                              String claimant,
+                                              LangchainWorkflowRequest request,
+                                              JsonNode payload) {
+            return new SegmentExecution(identity, versions, claimant, request, null, List.of(), Map.of(),
+                    payload, PythonRepairRound.none(null), SegmentMode.DIRECT);
         }
     }
 
@@ -389,6 +463,11 @@ public class DualPoolWaitGroupNodeExecutor {
             // 内联执行会让同一个分段连续跑多个模型回合，每个回合开始前续租一次领取；续不上就放弃写回。
             if (!renewClaimLease(input)) {
                 return new Outcome.NotOwned("claim_lease_renewal_rejected:" + input.identity().describe());
+            }
+            // direct 形态的形态专属上限：每次模型回合前按根运行累计的轮数与费用判断。
+            Map<String, Object> directLimitFailure = directLimitFailure(input, checkpoint);
+            if (directLimitFailure != null) {
+                return new Outcome.Completed(directLimitFailure);
             }
             // 同一次请求的提示和准入使用同一个配置值，避免热更新使两者不一致。
             int maxMembers = settings.waitGroupMaxMembers().intValue();
@@ -659,6 +738,13 @@ public class DualPoolWaitGroupNodeExecutor {
     private List<PromptMessage> initialMessages(SegmentExecution input) {
         List<ToolSpecification> visible = visibleToolSpecifications(input.identity().runId(),
                 input.request().getToolSpecifications());
+        if (input.mode() == SegmentMode.DIRECT) {
+            return List.of(PromptMessage.system(promptService.reactSystemPromptText()),
+                    PromptMessage.user(LangchainTodoUserMessageBuilder.buildDirectUserPrompt(
+                            promptService, input.request().getUserGoal(),
+                            input.request().getDialogueContextPrompt(), visible,
+                            ToolCapabilityPromptRenderer.renderText(promptService, visible))));
+        }
         return List.of(PromptMessage.system(promptService.reactSystemPromptText()),
                 PromptMessage.user(LangchainTodoUserMessageBuilder.buildTodoUserPrompt(
                         promptService, input.request().getUserGoal(),
@@ -678,10 +764,12 @@ public class DualPoolWaitGroupNodeExecutor {
         List<PromptMessage> actualMessages = new ArrayList<>(messages);
         PromptText admission = renderPolicy("nodeToolAdmissionInstruction", Map.of("maxMembers", String.valueOf(maxMembers)));
         actualMessages.add(Math.min(1, actualMessages.size()), PromptMessage.system(admission));
-        PromptText dependencyFacts = LangchainTodoUserMessageBuilder.dependencyCheckFacts(
-                input.request().getDependencyCheck(), input.request().getPlanGeneration(), input.todo().getId());
-        actualMessages.add(Math.min(2, actualMessages.size()),
-                PromptMessage.runtimeData(UserMessage.from(dependencyFacts.text())));
+        if (input.mode() != SegmentMode.DIRECT) {
+            PromptText dependencyFacts = LangchainTodoUserMessageBuilder.dependencyCheckFacts(
+                    input.request().getDependencyCheck(), input.request().getPlanGeneration(), input.todo().getId());
+            actualMessages.add(Math.min(2, actualMessages.size()),
+                    PromptMessage.runtimeData(UserMessage.from(dependencyFacts.text())));
+        }
         NodeWorkItemIdentity identity = input.identity();
         if (rootTreeCallBudget != null) rootTreeCallBudget.beforeModelCall(identity, Integer.toString(modelTurn));
         String pendingHint = AgentContext.getLastMileHint();
@@ -1392,7 +1480,7 @@ public class DualPoolWaitGroupNodeExecutor {
     private Map<String, Object> nextSegmentPayload(SegmentExecution input, NodeSegmentCheckpoint checkpoint) {
         Map<String, Object> next = objectMapper.convertValue(input.payload(),
                 new TypeReference<Map<String, Object>>() { });
-        next.put("kind", KIND_TODO);
+        next.put("kind", input.mode() == SegmentMode.DIRECT ? KIND_DIRECT_LOOP : KIND_TODO);
         // 挂起标记只属于刚结束的那一段，下一段不许带上它，否则协调侧会一直把这一段当成挂起。
         next.remove(WaitGroupSuspensionMarker.FIELD);
         next.put(NodeSegmentCheckpoint.FIELD, checkpoint.toJson(objectMapper));
@@ -1403,6 +1491,14 @@ public class DualPoolWaitGroupNodeExecutor {
                                                 NodeSegmentCheckpoint checkpoint,
                                                 String text) {
         String output = text == null ? "" : text.trim();
+        if (input.mode() == SegmentMode.DIRECT) {
+            if (output.isEmpty()) {
+                return failurePatch(input, checkpoint, "empty_direct_output", null);
+            }
+            Map<String, Object> patch = basePatch(true, output, output, "", Map.of(), checkpoint, input);
+            patch.put("finalAnswer", output);
+            return patch;
+        }
         if (output.isEmpty()) {
             return failurePatch(input, checkpoint, "empty_todo_output:" + input.todo().getId(), null);
         }
@@ -1425,7 +1521,7 @@ public class DualPoolWaitGroupNodeExecutor {
                                           NodeSegmentCheckpoint checkpoint,
                                           SegmentExecution input) {
         Map<String, Object> patch = new LinkedHashMap<>();
-        patch.put("kind", KIND_TODO);
+        patch.put("kind", input.mode() == SegmentMode.DIRECT ? KIND_DIRECT_LOOP : KIND_TODO);
         patch.put("success", success);
         patch.put("output", output);
         patch.put("summary", summary);
@@ -1437,6 +1533,113 @@ public class DualPoolWaitGroupNodeExecutor {
         patch.put("cumulativeToolCallsUsed",
                 Math.max(0, input.payload().path("toolCallsUsed").asInt(0)) + checkpoint.toolCallsUsed());
         return patch;
+    }
+
+    /**
+     * direct 形态每次模型回合前的两个形态专属上限判断。
+     *
+     * <p>轮数与费用都按根运行（根及其子运行）累计，追问后不重置；读取的是当前热配置快照，
+     * 热更新在下一次检查生效。没有注入成本明细或没有触发上限时返回 null。</p>
+     */
+    private Map<String, Object> directLimitFailure(SegmentExecution input, NodeSegmentCheckpoint checkpoint) {
+        if (input.mode() != SegmentMode.DIRECT || agentRunLlmCallCostMapper == null) {
+            return null;
+        }
+        AgentLlmProperties.DirectLoop limits = currentDirectLoopLimits();
+        int maxTurns = limits == null || limits.getMaxTurns() == null
+                ? DEFAULT_DIRECT_MAX_TURNS : limits.getMaxTurns();
+        double maxCostUsd = limits == null || limits.getMaxCostUsd() == null
+                ? DEFAULT_DIRECT_MAX_COST_USD : limits.getMaxCostUsd();
+        String rootRunId = resolveRootRunId(input.identity().runId());
+        if (maxTurns > 0) {
+            long usedTurns = agentRunLlmCallCostMapper.countByRunTree(rootRunId);
+            if (usedTurns >= maxTurns) {
+                Map<String, Object> metadata = new LinkedHashMap<>();
+                metadata.put("max_turns", maxTurns);
+                metadata.put("used_turns", usedTurns);
+                recordDirectLoopLimitEvent(input, "max_turns", REASON_MAX_TURNS_EXCEEDED, metadata);
+                return failurePatch(input, checkpoint, REASON_MAX_TURNS_EXCEEDED, metadata);
+            }
+        }
+        if (maxCostUsd > 0) {
+            AgentRunLlmCallCostTreeAggregate aggregate = agentRunLlmCallCostMapper.sumCostByRunTree(rootRunId);
+            BigDecimal costAmount = aggregate == null || aggregate.getCostAmount() == null
+                    ? BigDecimal.ZERO : aggregate.getCostAmount();
+            if (costAmount.compareTo(BigDecimal.valueOf(maxCostUsd)) >= 0) {
+                Map<String, Object> metadata = new LinkedHashMap<>();
+                metadata.put("cost_usd", costAmount.doubleValue());
+                metadata.put("provider_actual_cost", aggregate.getProviderActualCost() == null
+                        ? 0.0 : aggregate.getProviderActualCost().doubleValue());
+                metadata.put("abnormal_billing_count", aggregate.getAbnormalBillingCount() == null
+                        ? 0L : aggregate.getAbnormalBillingCount());
+                metadata.put("max_cost_usd", maxCostUsd);
+                recordDirectLoopLimitEvent(input, "max_cost_usd", REASON_COST_BUDGET_EXCEEDED, metadata);
+                return failurePatch(input, checkpoint, REASON_COST_BUDGET_EXCEEDED, metadata);
+            }
+        }
+        return null;
+    }
+
+    private AgentLlmProperties.DirectLoop currentDirectLoopLimits() {
+        if (agentLlmConfigLoader == null) {
+            return null;
+        }
+        try {
+            return agentLlmConfigLoader.current()
+                    .map(AgentLlmProperties::getAgent)
+                    .map(AgentLlmProperties.Agent::getDirectLoop)
+                    .orElse(null);
+        } catch (RuntimeException failure) {
+            log.warn("读取 direct 上限热配置失败，按默认值处理: {}", failure.getMessage());
+            return null;
+        }
+    }
+
+    private AgentRun loadRun(String runId) {
+        if (agentRunMapper == null || runId == null || runId.isBlank()) {
+            return null;
+        }
+        try {
+            return agentRunMapper.findById(runId);
+        } catch (RuntimeException failure) {
+            log.warn("读取运行信息失败: runId={} reason={}", runId, failure.getMessage());
+            return null;
+        }
+    }
+
+    private String resolveRootRunId(String runId) {
+        AgentRun run = loadRun(runId);
+        if (run == null || run.getExt() == null || run.getExt().isBlank()) {
+            return runId;
+        }
+        try {
+            JsonNode ext = RootFormLock.parseExtNode(objectMapper, run.getExt());
+            return RootFormLock.resolveRootRunId(ext, runId);
+        } catch (RuntimeException failure) {
+            return runId;
+        }
+    }
+
+    private void recordDirectLoopLimitEvent(SegmentExecution input, String limit, String reason,
+                                            Map<String, Object> metadata) {
+        if (eventService == null) {
+            return;
+        }
+        String runId = input.identity().runId();
+        AgentRun run = loadRun(runId);
+        String userId = run == null ? null : run.getUserId();
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("limit", limit);
+        payload.put("reason", reason);
+        payload.putAll(metadata);
+        try {
+            eventService.append(runId, userId, EVENT_DIRECT_LOOP_LIMIT, payload);
+        } catch (RuntimeException failure) {
+            log.warn("写入 DIRECT_LOOP_LIMIT 事件失败: runId={} reason={}", runId, failure.getMessage());
+        }
     }
 
     private String json(Object value) {

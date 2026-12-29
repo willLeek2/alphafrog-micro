@@ -16,6 +16,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.context.AgentContext;
@@ -32,6 +33,7 @@ import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
 import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
+import world.willfrog.agent.tools.python.SandboxFileTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -49,6 +51,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.lenient;
@@ -121,7 +124,21 @@ class ToolRouterToolProviderTest {
                 null,
                 promptService
         );
+        ReflectionTestUtils.setField(provider, "agentRunMapper", legacyRunMapper());
+        AgentContext.setRunId("run-provider-test");
         lenient().when(promptService.subAgentEnabled()).thenReturn(true);
+    }
+
+    /** 没有 allowed_tools、没有 form_experiment 的旧形态运行替身：可见性校验按旧形态放行。 */
+    private static AgentRunMapper legacyRunMapper() {
+        AgentRunMapper mapper = mock(AgentRunMapper.class);
+        lenient().when(mapper.findById(anyString())).thenAnswer(invocation -> {
+            AgentRun run = new AgentRun();
+            run.setId(invocation.getArgument(0));
+            run.setExt("{}");
+            return run;
+        });
+        return mapper;
     }
 
     @AfterEach
@@ -203,6 +220,7 @@ class ToolRouterToolProviderTest {
                 new LangchainToolConcurrencyThrottle(false, 20, 60),
                 mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
                 bridgeProvider, promptService);
+        ReflectionTestUtils.setField(childProvider, "agentRunMapper", legacyRunMapper());
 
         Set<String> names = childProvider.provideTools(request(Map.of())).tools().keySet().stream()
                 .map(ToolSpecification::name).collect(Collectors.toSet());
@@ -437,7 +455,7 @@ class ToolRouterToolProviderTest {
                 marketDbQueryTools, listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler,
                 objectMapper, eventService, new LangchainToolConcurrencyThrottle(false, 20, 60),
                 mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
-                null, promptService, null, mapper, null);
+                null, promptService, null, mapper, null, null);
 
         Set<String> names = filtered.provideTools(request(Map.of(
                 LangchainToolInvocationKeys.WEB_SEARCH_ENABLED, true,
@@ -513,6 +531,65 @@ class ToolRouterToolProviderTest {
     @Test
     void isDynamic_shouldBeTrue() {
         assertTrue(provider.isDynamic());
+    }
+
+
+    @Test
+    void provideTools_exposesSkillFileToolsOnlyWhenRootExtLocksSkillMode() {
+        AgentRunMapper runMapper = mock(AgentRunMapper.class);
+        AgentRun skillRun = new AgentRun();
+        skillRun.setId("run-skill");
+        skillRun.setExt("{\"form_experiment\":{\"applied\":{\"mode\":\"SKILL_ON_DEMAND\"}},"
+                + "\"allowed_tools\":[\"executePython\",\"searchWeb\",\"listFiles\",\"readFile\","
+                + "\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\"]}");
+        when(runMapper.findById("run-skill")).thenReturn(skillRun);
+        AgentContext.setRunId("run-skill");
+        ToolRouterToolProvider skillProvider = providerWithSandboxFileTools(runMapper, new SandboxFileTools(objectMapper));
+
+        Set<String> skillNames = skillProvider.provideTools(request(Map.of())).tools().keySet().stream()
+                .map(ToolSpecification::name).collect(Collectors.toSet());
+        assertTrue(skillNames.containsAll(Set.of(
+                "listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles")),
+                "技能形态锁定且文件工具 Bean 存在时，六项文件工具进入模型目录");
+        assertFalse(skillNames.contains("getStockInfo"), "技能形态只暴露 allowed_tools 名单内的工具");
+
+        AgentRun legacyRun = new AgentRun();
+        legacyRun.setId("run-legacy");
+        legacyRun.setExt("{\"allowed_tools\":[\"getStockInfo\"]}");
+        when(runMapper.findById("run-legacy")).thenReturn(legacyRun);
+        AgentContext.setRunId("run-legacy");
+
+        Set<String> legacyNames = skillProvider.provideTools(request(Map.of())).tools().keySet().stream()
+                .map(ToolSpecification::name).collect(Collectors.toSet());
+        assertTrue(legacyNames.contains("getStockInfo"));
+        assertFalse(legacyNames.contains("listFiles"), "旧形态即使注入文件工具 Bean 也不展示六项新工具");
+    }
+
+    private ToolRouterToolProvider providerWithSandboxFileTools(AgentRunMapper agentRunMapper,
+                                                               SandboxFileTools sandboxFileTools) {
+        return new ToolRouterToolProvider(
+                toolRouter,
+                marketDataTools,
+                ragTools,
+                searchTools,
+                pythonSandboxTools,
+                datasetQueryTools,
+                marketDbQueryTools,
+                listMyDataTool,
+                promoteDatasetTool,
+                loadToolGuideTool,
+                rereadToolHandler,
+                objectMapper,
+                eventService,
+                new LangchainToolConcurrencyThrottle(false, 20, 60),
+                mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
+                null,
+                promptService,
+                null,
+                agentRunMapper,
+                null,
+                sandboxFileTools
+        );
     }
 
     private static ToolProviderRequest request(Map<String, Object> params) {

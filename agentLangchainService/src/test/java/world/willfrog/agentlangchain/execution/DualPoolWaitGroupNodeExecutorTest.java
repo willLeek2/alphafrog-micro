@@ -94,6 +94,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         String deploymentGeneration = "gen-" + "a".repeat(64);
         when(runs.findByIdForDeployment(eq(RUN_ID), eq("stable"), isNull()))
                 .thenReturn(run);
+        when(runs.findById(RUN_ID)).thenReturn(run);
         ReflectionTestUtils.setField(pythonTools, "agentRunMapper", runs);
         ReflectionTestUtils.setField(pythonTools, "deploymentIdentityProvider", (DeploymentIdentityProvider)
                 () -> new DeploymentIdentity("stable", deploymentGeneration));
@@ -125,6 +126,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
                 objectMapper, meters, new StressTestProperties());
         ReflectionTestUtils.setField(router, "promptPreparation",
                 new world.willfrog.agent.tools.router.ToolRouterPromptPreparation(promptFixture.reader(), objectMapper));
+        ReflectionTestUtils.setField(router, "agentRunMapper", runs);
         ToolRouterToolExecutor toolExecutor = new ToolRouterToolExecutor(router, objectMapper,
                 mock(AgentRunEventService.class), new LangchainToolConcurrencyThrottle(false, 20, 60),
                 mock(ToolJobDispatchStore.class),

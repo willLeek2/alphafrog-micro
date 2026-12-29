@@ -18,6 +18,7 @@ import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
 import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
+import world.willfrog.agent.tools.python.SandboxFileTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -55,7 +56,8 @@ public class LangchainToolsConfiguration {
                                        AgentPromptService promptService,
                                        ToolExecutorPromptPreparation promptPreparation,
                                        AgentRunMapper agentRunMapper,
-                                       RootTreeCallBudget rootTreeCallBudget) {
+                                       RootTreeCallBudget rootTreeCallBudget,
+                                       SandboxFileTools sandboxFileTools) {
         return new ToolRouterToolProvider(
                 toolRouter,
                 marketDataTools,
@@ -76,7 +78,8 @@ public class LangchainToolsConfiguration {
                 promptService,
                 promptPreparation,
                 agentRunMapper,
-                rootTreeCallBudget
+                rootTreeCallBudget,
+                sandboxFileTools
         );
     }
 }

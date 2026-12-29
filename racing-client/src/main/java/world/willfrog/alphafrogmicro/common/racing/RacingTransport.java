@@ -2,6 +2,7 @@ package world.willfrog.alphafrogmicro.common.racing;
 
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.dubbo.rpc.RpcContext;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
@@ -61,6 +62,39 @@ public final class RacingTransport {
                 || !saved.getTargetScopeInstanceId().equals(configured.getTargetScopeInstanceId())
                 || !saved.getTargetRouteTag().equals(configured.getTargetRouteTag())) {
             throw RacingCallException.failure("SCOPE_MISMATCH", "根运行保存的平台目标与当前部署映射不一致");
+        }
+    }
+
+    /**
+     * 不要求 {@code RuntimeCallContext} 的调用重载：按当前部署配置目标构造请求，沿用同一通道的
+     * 凭据附件、泳道流量范围与 {@code dubbo.force.tag} 设置并在 finally 恢复。
+     *
+     * <p>没有保存的运行目标可比，不做目标一致性比较；环境与泳道实例编号由 Racing 服务端按授权记录校验。
+     * {@code replyChecker} 在返回前检查应答（例如业务错误上抛、缺少分页按可重试读取失败抛出）。</p>
+     */
+    public <T> T callForConfiguredTarget(Function<RacingService, T> invocation, Consumer<T> replyChecker) {
+        Objects.requireNonNull(invocation);
+        TargetIdentity configured = settings.target();
+        RacingClientSettings.Credentials credentials = settings.credentials();
+        String previousScope = LaneContext.trafficScopeId();
+        String previousKey = attachment(KEY_ID_ATTACHMENT);
+        String previousToken = attachment(TOKEN_ATTACHMENT);
+        String previousForce = attachment(FORCE_TAG_ATTACHMENT);
+        try {
+            LaneContext.setTrafficScopeId(configured.getTargetRouteTag());
+            setAttachment(KEY_ID_ATTACHMENT, credentials.keyId());
+            setAttachment(TOKEN_ATTACHMENT, credentials.token());
+            setAttachment(FORCE_TAG_ATTACHMENT, LaneContext.officialDubboTag() == null ? null : "true");
+            T reply = invocation.apply(service);
+            if (replyChecker != null) {
+                replyChecker.accept(reply);
+            }
+            return reply;
+        } finally {
+            LaneContext.restore(previousScope);
+            setAttachment(KEY_ID_ATTACHMENT, previousKey);
+            setAttachment(TOKEN_ATTACHMENT, previousToken);
+            setAttachment(FORCE_TAG_ATTACHMENT, previousForce);
         }
     }
 

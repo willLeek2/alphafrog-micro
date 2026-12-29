@@ -21,7 +21,7 @@ from app.models import (
     WorkspaceExpiryCandidate,
     WorkspaceState,
 )
-from app.store import tasks, versions, workspaces
+from app.store import file_holders, tasks, versions, workspaces
 from app.store._pool import ConnectionPool
 from app.store.contracts import (
     DELETE_MISSING,
@@ -368,6 +368,69 @@ class DurableTaskStore:
             return
         with self._pool.connection() as conn:
             versions.abort_restore(conn, workspace_id=workspace_id)
+
+    # ------------------------------------------------------------ 文件写占用槽与租约
+
+    def begin_file_holder(
+        self, workspace_id: str, holder_id: str, ttl_seconds: float
+    ) -> file_holders.FileHolderAdmission:
+        """抢占用槽并登记文件写租约（Begin/替换/删除共用）。"""
+        if not _is_uuid(workspace_id) or not _is_uuid(holder_id):
+            return file_holders.FileHolderAdmission(
+                outcome=file_holders.WORKSPACE_NOT_FOUND
+            )
+        with self._pool.connection() as conn:
+            return file_holders.acquire_file_holder(
+                conn,
+                workspace_id=workspace_id,
+                holder_id=holder_id,
+                ttl_seconds=ttl_seconds,
+            )
+
+    def recheck_file_holder(
+        self, workspace_id: str, holder_id: str
+    ) -> file_holders.FileHolderRecheck:
+        """短事务复核状态 ACTIVE、持有者一致、租约未过期。"""
+        if not _is_uuid(workspace_id) or not _is_uuid(holder_id):
+            return file_holders.FileHolderRecheck(
+                outcome=file_holders.WORKSPACE_NOT_FOUND
+            )
+        with self._pool.connection() as conn:
+            return file_holders.recheck_file_holder(
+                conn, workspace_id=workspace_id, holder_id=holder_id
+            )
+
+    def renew_file_holder(
+        self, workspace_id: str, holder_id: str, ttl_seconds: float
+    ):
+        """刷新仍未过期的自有租约；返回新的 expires_at 或 None。"""
+        if not _is_uuid(workspace_id) or not _is_uuid(holder_id):
+            return None
+        with self._pool.connection() as conn:
+            return file_holders.renew_file_holder(
+                conn,
+                workspace_id=workspace_id,
+                holder_id=holder_id,
+                ttl_seconds=ttl_seconds,
+            )
+
+    def release_file_holder(
+        self, workspace_id: str, holder_id: str
+    ) -> file_holders.FileHolderRelease:
+        """清空占用槽（仅当仍等于 holder_id）并删除租约行。"""
+        if not _is_uuid(workspace_id) or not _is_uuid(holder_id):
+            return file_holders.FileHolderRelease()
+        with self._pool.connection() as conn:
+            return file_holders.release_file_holder(
+                conn, workspace_id=workspace_id, holder_id=holder_id
+            )
+
+    def expire_file_holders(
+        self, batch: int = 100
+    ) -> List[file_holders.FileHolderExpiry]:
+        """按 expires_at <= now() 释放过期租约并返回处理列表。"""
+        with self._pool.connection() as conn:
+            return file_holders.expire_file_holders(conn, batch=batch)
 
     def delete_workspace_version_row(
         self, workspace_id: str, version_id: str, logical_workspace_id: str = ""

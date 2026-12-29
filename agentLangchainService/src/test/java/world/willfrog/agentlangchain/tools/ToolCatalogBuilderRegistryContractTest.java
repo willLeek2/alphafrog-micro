@@ -20,6 +20,7 @@ import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
 import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
+import world.willfrog.agent.tools.python.SandboxFileTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -48,6 +49,7 @@ class ToolCatalogBuilderRegistryContractTest {
     private RagTools ragTools;
     private SearchTools searchTools;
     private PythonSandboxTools pythonSandboxTools;
+    private SandboxFileTools sandboxFileTools;
     private DatasetQueryTools datasetQueryTools;
     private MarketDbQueryTools marketDbQueryTools;
     private ListMyDataTool listMyDataTool;
@@ -68,6 +70,7 @@ class ToolCatalogBuilderRegistryContractTest {
         ragTools = new RagTools(objectMapper);
         searchTools = new SearchTools(objectMapper);
         pythonSandboxTools = new PythonSandboxTools(objectMapper);
+        sandboxFileTools = new SandboxFileTools(objectMapper);
         datasetQueryTools = new DatasetQueryTools(objectMapper);
         marketDbQueryTools = new MarketDbQueryTools(objectMapper);
         listMyDataTool = new ListMyDataTool(objectMapper);
@@ -80,19 +83,19 @@ class ToolCatalogBuilderRegistryContractTest {
     void withAllGatesOn_catalogEqualsDeclaredToolNames() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, true, true, true));
+                loadToolGuideTool, rereadToolHandler, true, true, true, sandboxFileTools, true));
 
         assertEquals(AgentToolRegistry.declaredToolNames(), built,
                 "两个门控都开启时，构建出的目录应与注册表声明完全一致");
         // 声明面含 getUsMarketNews（本地英文美股新闻查询）。
-        assertEquals(31, built.size(), "注册表声明面应保持 31 个工具");
+        assertEquals(37, built.size(), "注册表声明面应保持 37 个工具（含技能形态六项文件工具）");
     }
 
     @Test
     void catalogDescriptionsMustMatchAuthorityFiles() {
         List<ToolSpecification> specs = ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, true, true, true);
+                loadToolGuideTool, rereadToolHandler, true, true, true, sandboxFileTools, true);
         for (ToolSpecification spec : specs) {
             assertEquals(ToolDescriptionTexts.require(spec.name()), spec.description(),
                     spec.name() + " 的目录说明必须等于进程默认集合正文");
@@ -103,7 +106,7 @@ class ToolCatalogBuilderRegistryContractTest {
     void withWebSearchOff_searchWebAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, false, true, true));
+                loadToolGuideTool, rereadToolHandler, false, true, true, sandboxFileTools, true));
 
         assertFalse(built.contains("searchWeb"), "webSearch 关闭时应移除 searchWeb");
         Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
@@ -116,7 +119,7 @@ class ToolCatalogBuilderRegistryContractTest {
     void withCodeInterpreterOff_executePythonAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, true, false, true));
+                loadToolGuideTool, rereadToolHandler, true, false, true, sandboxFileTools, true));
 
         assertFalse(built.contains("executePython"), "codeInterpreter 关闭时应移除 executePython");
         Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
@@ -129,7 +132,7 @@ class ToolCatalogBuilderRegistryContractTest {
     void withBothGatesOff_searchWebAndExecutePythonAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, false, false, true));
+                loadToolGuideTool, rereadToolHandler, false, false, true, sandboxFileTools, true));
 
         assertFalse(built.contains("searchWeb"), "webSearch 关闭时应移除 searchWeb");
         assertFalse(built.contains("executePython"), "codeInterpreter 关闭时应移除 executePython");
@@ -146,7 +149,7 @@ class ToolCatalogBuilderRegistryContractTest {
                 for (boolean smartRetrieval : List.of(true, false)) {
                     Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                             marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                            loadToolGuideTool, rereadToolHandler, webSearch, codeInterpreter, smartRetrieval));
+                            loadToolGuideTool, rereadToolHandler, webSearch, codeInterpreter, smartRetrieval, sandboxFileTools, true));
 
                     assertTrue(AgentToolRegistry.declaredToolNames().containsAll(built),
                             "任意门控组合下，构建出的名字都必须是注册表已声明的（fail-closed）");
@@ -159,7 +162,7 @@ class ToolCatalogBuilderRegistryContractTest {
     void withSmartRetrievalOff_ragToolsAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
-                loadToolGuideTool, rereadToolHandler, true, true, false));
+                loadToolGuideTool, rereadToolHandler, true, true, false, sandboxFileTools, true));
 
         assertFalse(built.contains("ragSearch"), "智能检索关闭时应移除 ragSearch");
         assertFalse(built.contains("loadDocument"), "智能检索关闭时应移除 loadDocument");
@@ -167,6 +170,47 @@ class ToolCatalogBuilderRegistryContractTest {
                 .filter(n -> !"ragSearch".equals(n) && !"loadDocument".equals(n))
                 .collect(Collectors.toSet());
         assertEquals(expected, built, "其余工具应保持不变");
+    }
+
+    @Test
+    void withSkillWorkspaceOff_sixFileToolsAbsentAndOthersPresent() {
+        Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
+                loadToolGuideTool, rereadToolHandler, true, true, true, sandboxFileTools, false));
+
+        assertFalse(built.contains("listFiles"), "技能形态开关关闭时应移除 listFiles");
+        assertFalse(built.contains("grepFiles"), "技能形态开关关闭时应移除 grepFiles");
+        Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
+                .filter(n -> !world.willfrog.agent.platform.form.FormToolPolicy.SKILL_WORKSPACE_FILE_TOOLS.contains(n))
+                .collect(Collectors.toSet());
+        assertEquals(expected, built, "非技能形态只包含旧形态 31 个工具");
+    }
+
+    @Test
+    void withSkillWorkspaceOnButSandboxFileToolsNull_sixFileToolsAbsent() {
+        Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
+                loadToolGuideTool, rereadToolHandler, true, true, true, null, true));
+
+        assertFalse(built.contains("readFile"), "文件工具 Bean 为空时不应出现 readFile");
+        assertEquals(31, built.size(), "文件工具 Bean 为空时仍只构建旧形态 31 个工具");
+    }
+
+    @Test
+    void withSkillWorkspaceOnAndSandboxFileToolsPresent_sixFileToolsPresentWithAuthorityDescriptions() {
+        List<ToolSpecification> specs = ToolCatalogBuilder.buildSpecifications(
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
+                loadToolGuideTool, rereadToolHandler, true, true, true, sandboxFileTools, true);
+
+        Set<String> built = names(specs);
+        assertTrue(built.containsAll(world.willfrog.agent.platform.form.FormToolPolicy.SKILL_WORKSPACE_FILE_TOOLS),
+                "技能形态开关打开且文件工具 Bean 存在时，六项文件工具必须进入目录");
+        for (ToolSpecification spec : specs) {
+            if (world.willfrog.agent.platform.form.FormToolPolicy.SKILL_WORKSPACE_FILE_TOOLS.contains(spec.name())) {
+                assertEquals(ToolDescriptionTexts.require(spec.name()), spec.description(),
+                        spec.name() + " 的目录说明必须来自提示词集合权威正文");
+            }
+        }
     }
 
     private Set<String> names(List<ToolSpecification> specifications) {

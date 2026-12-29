@@ -79,7 +79,8 @@ public final class AgentPromptTextReader {
             require(binding.getRoot().equals(context.getRoot())
                     && sameTarget(binding.getTarget(), context.getTarget())
                     && PromptSelectionCoordinator.SELECTION_KEY.equals(binding.getSelectionKey())
-                    && PromptSelectionCoordinator.BUSINESS_NAME.equals(binding.getOrigin().getBusinessName()),
+                    && world.willfrog.agent.platform.form.RootFormLock.promptBusinessName(ext)
+                            .equals(binding.getOrigin().getBusinessName()),
                     "正文选择与原根绑定不一致");
             JsonNode date = ext.get(PromptSelectionCoordinator.REFERENCE_DATE_FIELD);
             require(date != null && date.isTextual()

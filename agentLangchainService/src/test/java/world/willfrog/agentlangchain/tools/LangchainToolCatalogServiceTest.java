@@ -13,6 +13,7 @@ import world.willfrog.agent.tools.dataset.DatasetWriter;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.ManifestWriter;
 import world.willfrog.agent.tools.market.MarketDataTools;
+import world.willfrog.agent.tools.python.SandboxFileTools;
 import world.willfrog.alphafrogmicro.agent.idl.AgentToolMessage;
 
 import java.util.List;
@@ -47,7 +48,8 @@ class LangchainToolCatalogServiceTest {
                 null,
                 null,
                 null,
-                objectMapper
+                objectMapper,
+                null
         );
 
         List<AgentToolMessage> tools = service.listToolMessages();
@@ -87,7 +89,8 @@ class LangchainToolCatalogServiceTest {
                 null,
                 null,
                 null,
-                objectMapper
+                objectMapper,
+                null
         );
 
         AgentToolMessage listMyData = service.listToolMessages().stream()
@@ -114,7 +117,8 @@ class LangchainToolCatalogServiceTest {
                 null,
                 null,
                 null,
-                objectMapper
+                objectMapper,
+                null
         );
 
         AgentToolMessage resolve = service.listToolMessages().stream()
@@ -141,7 +145,8 @@ class LangchainToolCatalogServiceTest {
                 null,
                 null,
                 null,
-                objectMapper
+                objectMapper,
+                null
         );
         UserCapabilities caps = UserCapabilities.builder()
                 .roleKey("info_collection")
@@ -152,5 +157,29 @@ class LangchainToolCatalogServiceTest {
         List<String> names = service.listAllowed(caps).stream().map(AgentToolMessage::getName).toList();
         assertEquals(List.of("listMyData"), names);
         assertTrue(service.listAll().size() >= names.size());
+    }
+
+    @Test
+    void listToolMessages_neverExposesSkillWorkspaceFileToolsEvenWhenSandboxFileToolsPresent() {
+        LangchainToolCatalogService service = new LangchainToolCatalogService(
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                new ListMyDataTool(objectMapper),
+                null,
+                null,
+                null,
+                objectMapper,
+                new SandboxFileTools(objectMapper)
+        );
+
+        List<String> names = service.listToolMessages().stream().map(AgentToolMessage::getName).toList();
+        for (String tool : List.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles")) {
+            org.junit.jupiter.api.Assertions.assertFalse(names.contains(tool),
+                    "对外全量目录不传技能形态开关，六项新工具不应出现: " + tool);
+        }
     }
 }

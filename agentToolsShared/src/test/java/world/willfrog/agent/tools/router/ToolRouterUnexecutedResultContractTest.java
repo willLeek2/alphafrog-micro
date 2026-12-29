@@ -91,6 +91,7 @@ class ToolRouterUnexecutedResultContractTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         ToolRouter.ToolInvocationResult result = router.invokeWithMeta("queryMarketDb",
                 Map.of("sql", "SELECT 1", "product_tier", "INTERACTIVE"));

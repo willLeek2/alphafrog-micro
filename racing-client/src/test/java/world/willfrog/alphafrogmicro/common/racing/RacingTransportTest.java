@@ -85,6 +85,54 @@ class RacingTransportTest {
         assertEquals("FORBIDDEN", failure.error().getCode());
     }
 
+    @Test
+    void callForConfiguredTargetSetsLaneAndCredentialsThenRestores() {
+        LaneContext.setTrafficScopeId("lane-before");
+        RacingClientSettings settings = new RacingClientSettings(completeSettings()::get);
+        RacingTransport transport = new RacingTransport(mock(RacingService.class), settings);
+        AtomicReference<String> scopeDuring = new AtomicReference<>();
+        AtomicReference<String> keyDuring = new AtomicReference<>();
+        AtomicReference<String> tokenDuring = new AtomicReference<>();
+        String reply = transport.callForConfiguredTarget(service -> {
+            scopeDuring.set(LaneContext.trafficScopeId());
+            keyDuring.set(org.apache.dubbo.rpc.RpcContext.getClientAttachment()
+                    .getAttachment(RacingTransport.KEY_ID_ATTACHMENT));
+            tokenDuring.set(org.apache.dubbo.rpc.RpcContext.getClientAttachment()
+                    .getAttachment(RacingTransport.TOKEN_ATTACHMENT));
+            return "ok";
+        }, ignored -> { });
+        assertEquals("ok", reply);
+        assertEquals("main-beta", scopeDuring.get());
+        assertEquals("key-1", keyDuring.get());
+        assertEquals("token-1", tokenDuring.get());
+        assertEquals("lane-before", LaneContext.trafficScopeId());
+    }
+
+    @Test
+    void callForConfiguredTargetChecksReplyAndRestoresContext() {
+        LaneContext.setTrafficScopeId("lane-before");
+        RacingTransport transport = new RacingTransport(mock(RacingService.class),
+                new RacingClientSettings(completeSettings()::get));
+        RacingCallException failure = assertThrows(RacingCallException.class,
+                () -> transport.callForConfiguredTarget(service -> "ok", ignored -> {
+                    assertEquals("main-beta", LaneContext.trafficScopeId());
+                    throw RacingCallException.failure("FORBIDDEN", "平台拒绝");
+                }));
+        assertEquals("FORBIDDEN", failure.error().getCode());
+        assertEquals("lane-before", LaneContext.trafficScopeId());
+    }
+
+    @Test
+    void callForConfiguredTargetRequiresConfiguredSettings() {
+        Map<String, String> properties = completeSettings();
+        properties.remove("RACING_TARGET_CREATION_ID");
+        RacingTransport transport = new RacingTransport(mock(RacingService.class),
+                new RacingClientSettings(properties::get));
+        RacingCallException failure = assertThrows(RacingCallException.class,
+                () -> transport.callForConfiguredTarget(service -> "ok", ignored -> { }));
+        assertEquals("SCOPE_UNAVAILABLE", failure.error().getCode());
+    }
+
     private static String mismatchCode(RacingTransport transport, RuntimeCallContext context, RuntimeIdentity actual) {
         RacingCallException failure = assertThrows(RacingCallException.class,
                 () -> transport.call(context, (service, current) -> "ok", ignored -> actual));

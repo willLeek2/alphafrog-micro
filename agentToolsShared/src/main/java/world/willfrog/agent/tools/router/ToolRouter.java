@@ -30,6 +30,9 @@ import world.willfrog.agent.platform.service.ToolTraceDetailIdContext;
 import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.form.FormArchitecture;
+import world.willfrog.agent.platform.form.FormToolPolicy;
+import world.willfrog.agent.platform.form.RootFormLock;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
 import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
@@ -47,6 +50,7 @@ import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
 import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
 import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
+import world.willfrog.agent.tools.python.SandboxFileTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -209,6 +213,14 @@ public class ToolRouter {
     @Autowired(required = false)
     private ToolRouterPromptPreparation promptPreparation;
 
+    /**
+     * 技能形态六项受控文件工具实现。可选注入（@Autowired(required = false)），
+     * 不通过构造注入，避免「SandboxFileTools 被路由调用」与路由持有形成循环依赖；
+     * 字段为空时六项工具返回 WORKSPACE_ACQUIRE_UNAVAILABLE 标准错误信封。
+     */
+    @Autowired(required = false)
+    private SandboxFileTools sandboxFileTools;
+
     /** 工具中文短名与单行摘要生成器；未注入时退回纯规则实现。 */
     @Autowired(required = false)
     private ToolDisplaySummaryGenerator toolDisplaySummaryGenerator;
@@ -256,6 +268,18 @@ public class ToolRouter {
      * @return 包含输出文本、成功标志、耗时、缓存元数据的封装对象
      */
     public ToolInvocationResult invokeWithMeta(String toolName, Map<String, Object> params) {
+        // 权限二次校验是第一段：读取根运行锁定的工具形态与当前运行 allowed_tools 名单，
+        // 先于预算检查执行；拒绝或权限信息读取失败都返回标准错误信封且 executed=false。
+        String permissionError = permissionCheckError(toolName);
+        if (permissionError != null) {
+            return ToolInvocationResult.builder()
+                    .output(permissionError)
+                    .success(false)
+                    .durationMs(0)
+                    .cacheMeta(null)
+                    .executed(false)
+                    .build();
+        }
         // 预算检查：可能抛出 RunBudgetExceededException 中断本次工具调用
         if (budgetService != null) {
             budgetService.checkBeforeToolCall();
@@ -620,6 +644,112 @@ public class ToolRouter {
         return false;
     }
 
+    /**
+     * 工具调用入口的权限二次校验。返回 null 表示放行；返回非空字符串是标准错误信封 JSON。
+     *
+     * <p>读取当前运行 ext 与根运行 ext 都使用严格解析：当前运行查不到、ext 解析失败、
+     * 根运行查不到、{@code form_experiment} 结构不可识别时失败关闭，返回可重试的
+     * {@code TOOL_PERMISSION_CHECK_UNAVAILABLE}。校验项顺序固定：</p>
+     * <ol>
+     *   <li>工具需 {@code SKILL_WORKSPACE} 能力开关且锁定形态不是技能形态 → 拒绝；</li>
+     *   <li>锁定形态是技能形态且工具不在白名单 → 拒绝；</li>
+     *   <li>当前运行 ext 有 {@code allowed_tools} 键且名单不含该工具 → 拒绝；</li>
+     *   <li>当前运行 ext 没有 {@code allowed_tools} 键，只有旧形态（含历史运行）可以跳过第 3 项，
+     *       技能形态缺名单属于异常状态直接拒绝。</li>
+     * </ol>
+     */
+    private String permissionCheckError(String toolName) {
+        String name = nvl(toolName);
+        String runId = AgentContext.getRunId();
+        if (agentRunMapper == null || runId == null || runId.isBlank()) {
+            debugLog("tool permission check unavailable: missing mapper or runId, tool={}", name);
+            return permissionCheckUnavailable(name);
+        }
+        Map<String, Object> runExt;
+        Map<String, Object> rootExt;
+        String lockedMode;
+        try {
+            AgentRun run = agentRunMapper.findById(runId);
+            if (run == null) {
+                debugLog("tool permission check unavailable: run not found, runId={}, tool={}", runId, name);
+                return permissionCheckUnavailable(name);
+            }
+            runExt = RunCapabilitySnapshot.parseExtStrict(run.getExt(), objectMapper);
+            String rootRunId = RootFormLock.resolveRootRunId(
+                    RootFormLock.parseExtNode(objectMapper, run.getExt()), runId);
+            if (rootRunId.equals(runId)) {
+                rootExt = runExt;
+            } else {
+                AgentRun rootRun = agentRunMapper.findById(rootRunId);
+                if (rootRun == null) {
+                    debugLog("tool permission check unavailable: root run not found, rootRunId={}, tool={}",
+                            rootRunId, name);
+                    return permissionCheckUnavailable(name);
+                }
+                rootExt = RunCapabilitySnapshot.parseExtStrict(rootRun.getExt(), objectMapper);
+            }
+            lockedMode = RootFormLock.lockedModeStrict(rootExt);
+        } catch (RuntimeException failure) {
+            debugLog("tool permission check unavailable: runId={}, tool={}, error={}",
+                    runId, name, failure.getMessage());
+            return permissionCheckUnavailable(name);
+        }
+        boolean skillMode = FormArchitecture.MODE_SKILL_ON_DEMAND.equals(lockedMode);
+        boolean skillWorkspaceTool = AgentToolRegistry.find(toolName)
+                .map(declaration -> declaration.capabilityGate() == AgentToolRegistry.CapabilityGate.SKILL_WORKSPACE)
+                .orElse(false);
+        // 1. 技能形态文件工具只能在锁定为技能形态的运行里调用（历史运行无 allowed_tools 同样拒绝）。
+        if (skillWorkspaceTool && !skillMode) {
+            return permissionDenied(name);
+        }
+        // 2. 技能形态下只允许白名单内的工具。
+        if (skillMode && !FormToolPolicy.SKILL_TOOL_WHITELIST.contains(toolName)) {
+            return permissionDenied(name);
+        }
+        // 3. 当前运行 ext 有 allowed_tools 键时按名单判断（只看名单，不看预算）。
+        if (RunCapabilitySnapshot.hasAllowedTools(runExt)) {
+            if (!RunCapabilitySnapshot.allowedTools(runExt).contains(toolName)) {
+                return permissionDenied(name);
+            }
+            return null;
+        }
+        // 4. 当前运行 ext 缺少 allowed_tools 键：技能形态属于异常状态直接拒绝；旧形态跳过第 3 项。
+        if (skillMode) {
+            return permissionDenied(name);
+        }
+        return null;
+    }
+
+    private String permissionDenied(String toolName) {
+        return writeJson(Map.of(
+                "ok", false,
+                "tool", nvl(toolName),
+                "data", Map.of(),
+                "error", Map.of(
+                        "code", UserCapabilities.TOOL_PERMISSION_DENIED,
+                        "message", "当前运行不允许调用工具 " + nvl(toolName),
+                        "details", Map.of(),
+                        "category", ToolFailureCategory.UNSUPPORTED.name()
+                )
+        ));
+    }
+
+    private String permissionCheckUnavailable(String toolName) {
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("retryable", true);
+        return writeJson(Map.of(
+                "ok", false,
+                "tool", nvl(toolName),
+                "data", Map.of(),
+                "error", Map.of(
+                        "code", UserCapabilities.TOOL_PERMISSION_CHECK_UNAVAILABLE,
+                        "message", "当前运行权限信息暂时读取失败，请稍后重试",
+                        "details", details,
+                        "category", ToolFailureCategory.UPSTREAM_OR_SYSTEM.name()
+                )
+        ));
+    }
+
     private ToolResultCacheService.ToolExecutionOutcome executeDirect(String toolName, Map<String, Object> params) {
         /*
          * executeDirect 是「去掉装饰层后的真实工具路由」：
@@ -857,6 +987,12 @@ public class ToolRouter {
                         toIntOrNull(params.get("offset"), params.get("arg2")),
                         toIntOrNull(params.get("limit"), params.get("arg3"))
                 );
+                case "listFiles" -> invokeListFiles(params);
+                case "readFile" -> invokeReadFile(params);
+                case "writeFile" -> invokeWriteFile(params);
+                case "editFile" -> invokeEditFile(params);
+                case "deleteFile" -> invokeDeleteFile(params);
+                case "grepFiles" -> invokeGrepFiles(params);
                 default -> unsupported(toolName);
             };
         } catch (ToolJobInjectedInterruption interruption) {
@@ -911,6 +1047,125 @@ public class ToolRouter {
                 .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
                 .success(isToolSuccess(result))
                 .build();
+    }
+
+    private String invokeListFiles(Map<String, Object> params) {
+        if (sandboxFileTools == null) {
+            return workspaceToolsUnavailable("listFiles");
+        }
+        return sandboxFileTools.listFiles(
+                str(params.get("path"), params.get("arg0")),
+                str(params.get("pattern"), params.get("glob"), params.get("arg1")),
+                toBoolOrNull(params.get("recursive"), params.get("arg2")),
+                toIntOrNull(params.get("max_entries"), params.get("maxEntries"), params.get("arg3")),
+                str(params.get("root")),
+                str(params.get("input_root"), params.get("inputRoot"))
+        );
+    }
+
+    private String invokeReadFile(Map<String, Object> params) {
+        if (sandboxFileTools == null) {
+            return workspaceToolsUnavailable("readFile");
+        }
+        return sandboxFileTools.readFile(
+                str(params.get("path"), params.get("arg0")),
+                toIntOrNull(params.get("offset"), params.get("start_line"), params.get("startLine"), params.get("arg1")),
+                toIntOrNull(params.get("byte_offset"), params.get("byteOffset"), params.get("arg2")),
+                toIntOrNull(params.get("limit"), params.get("max_lines"), params.get("maxLines"), params.get("arg3")),
+                str(params.get("root")),
+                str(params.get("input_root"), params.get("inputRoot"))
+        );
+    }
+
+    private String invokeWriteFile(Map<String, Object> params) {
+        if (sandboxFileTools == null) {
+            return workspaceToolsUnavailable("writeFile");
+        }
+        return sandboxFileTools.writeFile(
+                str(params.get("path"), params.get("arg0")),
+                rawStr(params.get("content"), params.get("text"), params.get("arg1")),
+                str(params.get("root")),
+                str(params.get("input_root"), params.get("inputRoot"))
+        );
+    }
+
+    private String invokeEditFile(Map<String, Object> params) {
+        if (sandboxFileTools == null) {
+            return workspaceToolsUnavailable("editFile");
+        }
+        return sandboxFileTools.editFile(
+                str(params.get("path"), params.get("arg0")),
+                rawStr(params.get("old_text"), params.get("oldText"), params.get("arg1")),
+                rawStr(params.get("new_text"), params.get("newText"), params.get("arg2")),
+                toIntOrNull(params.get("expected_replacements"), params.get("expectedReplacements"), params.get("arg3")),
+                str(params.get("root")),
+                str(params.get("input_root"), params.get("inputRoot"))
+        );
+    }
+
+    private String invokeDeleteFile(Map<String, Object> params) {
+        if (sandboxFileTools == null) {
+            return workspaceToolsUnavailable("deleteFile");
+        }
+        return sandboxFileTools.deleteFile(
+                str(params.get("path"), params.get("arg0")),
+                str(params.get("root")),
+                str(params.get("input_root"), params.get("inputRoot"))
+        );
+    }
+
+    private String invokeGrepFiles(Map<String, Object> params) {
+        if (sandboxFileTools == null) {
+            return workspaceToolsUnavailable("grepFiles");
+        }
+        return sandboxFileTools.grepFiles(
+                str(params.get("path"), params.get("arg0")),
+                str(params.get("query"), params.get("pattern"), params.get("text"), params.get("arg1")),
+                toBoolOrNull(params.get("regex"), params.get("arg2")),
+                toBoolOrNull(params.get("case_sensitive"), params.get("caseSensitive"), params.get("arg3")),
+                toIntOrNull(params.get("max_matches"), params.get("maxMatches"), params.get("arg4")),
+                str(params.get("root")),
+                str(params.get("input_root"), params.get("inputRoot"))
+        );
+    }
+
+    /**
+     * 文件工具实现未装配时的稳定不可用应答：错误码 WORKSPACE_ACQUIRE_UNAVAILABLE，
+     * details.retryable=true，可重试。
+     */
+    private String workspaceToolsUnavailable(String toolName) {
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("retryable", true);
+        return writeJson(Map.of(
+                "ok", false,
+                "tool", nvl(toolName),
+                "data", Map.of(),
+                "error", Map.of(
+                        "code", "WORKSPACE_ACQUIRE_UNAVAILABLE",
+                        "message", "文件工具暂时不可用，请稍后重试",
+                        "details", details,
+                        "category", ToolFailureCategory.UPSTREAM_OR_SYSTEM.name()
+                )
+        ));
+    }
+
+    /** 取第一个非 null 候选值的原始字符串（不做 trim，供文件内容与待替换文本使用）。 */
+    private String rawStr(Object... candidates) {
+        for (Object candidate : candidates) {
+            if (candidate != null) {
+                return String.valueOf(candidate);
+            }
+        }
+        return "";
+    }
+
+    /** 解析可选布尔参数，无值时返回 null。 */
+    private Boolean toBoolOrNull(Object... candidates) {
+        String value = str(candidates);
+        if (value.isEmpty()) {
+            return null;
+        }
+        return Boolean.parseBoolean(value);
     }
 
     private ToolResultCacheService.ToolExecutionOutcome unexecutedDirectOutcome(
@@ -1421,7 +1676,8 @@ public class ToolRouter {
             return "CAPABILITY_DISABLED".equals(code)
                     || "MARKET_DB_UNAVAILABLE".equals(code)
                     || UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED.equals(code)
-                    || UserCapabilities.TOOL_PERMISSION_DENIED.equals(code);
+                    || UserCapabilities.TOOL_PERMISSION_DENIED.equals(code)
+                    || UserCapabilities.TOOL_PERMISSION_CHECK_UNAVAILABLE.equals(code);
         } catch (Exception e) {
             return false;
         }

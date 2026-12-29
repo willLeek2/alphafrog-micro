@@ -1,5 +1,6 @@
 package world.willfrog.agentlangchain.facade;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
@@ -11,7 +12,13 @@ import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.platform.entity.AgentRunMessage;
+import world.willfrog.agent.platform.entity.AgentRunLlmCallCostTreeAggregate;
 import world.willfrog.agent.platform.event.AgentRunFinalizationService;
+import world.willfrog.agent.platform.experiment.AgentExperimentClient;
+import world.willfrog.agent.platform.form.FormExperimentRecord;
+import world.willfrog.agent.platform.form.RootFormLock;
+import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
+import world.willfrog.agent.platform.mapper.AgentRunLlmCallCostMapper;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentArtifactService;
@@ -32,6 +39,7 @@ import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.agentlangchain.control.dualpool.TerminalResidueCloser;
 import world.willfrog.agentlangchain.tools.LangchainToolCatalogService;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
+import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.agent.idl.AgentEmpty;
 import world.willfrog.alphafrogmicro.agent.idl.AgentFeatureConfigMessage;
@@ -80,7 +88,9 @@ import world.willfrog.alphafrogmicro.agent.idl.SubmitAgentFeedbackRequest;
 import world.willfrog.alphafrogmicro.agent.idl.UpdateAgentRunRequest;
 
 import com.google.protobuf.ByteString;
+import world.willfrog.racing.idl.ExperimentResultRow;
 
+import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -152,6 +162,9 @@ public class LangchainRunReadService {
     private final AgentRunFinalizationService finalizationService;
     private final UserDao userDao;
     private final UserCapabilityResolver userCapabilityResolver;
+    private final AgentRunLlmCallCostMapper llmCallCostMapper;
+    private final AgentRunEventMapper runEventMapper;
+    private final AgentExperimentClient experimentClient;
 
     private ObjectProvider<TerminalResidueCloser> terminalResidueClosers;
 
@@ -355,7 +368,189 @@ public class LangchainRunReadService {
         } catch (RuntimeException ignored) {
             // 费用读取失败时仍返回运行状态与时间，与网关单条 getRunCost 失败后费用留空一致。
         }
+        appendRootTreeMetrics(item, run.getId());
+        appendJudgeScore(item, run);
         return item.build();
+    }
+
+    /**
+     * 根运行范围的模型调用聚合与工具调用失败次数。
+     *
+     * <p>两组查询各自失败时只记录日志并跳过对应新增字段，不影响原有状态、时间与总费用；
+     * 没有计费行（{@code turns == 0}）时新增费用字段保持未设置，不把「没有数据」写成 0。</p>
+     */
+    private void appendRootTreeMetrics(AgentRunMetricsItem.Builder item, String rootRunId) {
+        if (rootRunId == null || rootRunId.isBlank()) {
+            return;
+        }
+        int toolFailures = 0;
+        if (runEventMapper != null) {
+            try {
+                toolFailures = Math.max(0, runEventMapper.countToolFailuresByRunIds(rootRunId));
+                item.setToolCallFailureCount(toolFailures);
+            } catch (RuntimeException failure) {
+                log.warn("读取工具调用失败次数失败，新增指标按无数据处理: runId={} reason={}",
+                        rootRunId, failure.getMessage());
+            }
+        }
+        if (llmCallCostMapper == null) {
+            return;
+        }
+        AgentRunLlmCallCostTreeAggregate aggregate;
+        try {
+            aggregate = llmCallCostMapper.sumCostByRunTree(rootRunId);
+        } catch (RuntimeException failure) {
+            log.warn("读取模型调用成本聚合失败，新增指标按无数据处理: runId={} reason={}",
+                    rootRunId, failure.getMessage());
+            return;
+        }
+        if (aggregate == null || aggregate.getTurns() == null || aggregate.getTurns() <= 0) {
+            return;
+        }
+        long turns = aggregate.getTurns();
+        long abnormal = aggregate.getAbnormalBillingCount() == null
+                ? 0L : aggregate.getAbnormalBillingCount();
+        long llmFailures = aggregate.getLlmCallFailureCount() == null
+                ? 0L : aggregate.getLlmCallFailureCount();
+        item.setInputTokens(nonNegativeCostLong(aggregate.getInputTokens()))
+                .setOutputTokens(nonNegativeCostLong(aggregate.getOutputTokens()))
+                .setCachedTokens(nonNegativeCostLong(aggregate.getCachedTokens()))
+                .setCostAmount(nonNullCost(aggregate.getCostAmount()).doubleValue())
+                .setProviderActualCost(nonNullCost(aggregate.getProviderActualCost()).doubleValue())
+                .setProviderCacheDiscount(nonNullCost(aggregate.getProviderCacheDiscount()).doubleValue())
+                .setAbnormalBillingCount(clampInt(abnormal))
+                .setHasAbnormalBilling(abnormal > 0)
+                .setTurns(clampInt(turns))
+                .setLlmCallFailureCount(clampInt(llmFailures))
+                .setCallFailureCount(clampInt(llmFailures + toolFailures));
+    }
+
+    /**
+     * 评委分数只从根运行 ext 的 {@code form_experiment.usage_status/usage_id} 读取，
+     * 已记录时才按使用记录编号向 Racing 查询反馈行；读取错误与无反馈行都留空分数。
+     */
+    private void appendJudgeScore(AgentRunMetricsItem.Builder item, AgentRun run) {
+        if (experimentClient == null) {
+            return;
+        }
+        String usageId = recordedUsageId(run.getExt());
+        if (usageId == null) {
+            return;
+        }
+        List<ExperimentResultRow> rows;
+        try {
+            rows = experimentClient.readFeedback(usageId);
+        } catch (RacingCallException failure) {
+            log.warn("读取评委反馈失败，分数留空: runId={} usageId={} reason={}",
+                    run.getId(), usageId, failure.getMessage());
+            return;
+        } catch (RuntimeException failure) {
+            log.warn("读取评委反馈异常，分数留空: runId={} usageId={} reason={}",
+                    run.getId(), usageId, failure.getMessage());
+            return;
+        }
+        if (rows == null || rows.isEmpty()) {
+            return;
+        }
+        JudgeScore score = parseJudgeScore(rows.get(0).getResultJson());
+        if (score == null) {
+            return;
+        }
+        item.setJudgeScore(score.score())
+                .setHasJudgeScore(true)
+                .setJudgeMaxScore(score.maxScore())
+                .setScoreLabel(score.label());
+    }
+
+    private String recordedUsageId(String extJson) {
+        if (extJson == null || extJson.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode ext = objectMapper.readTree(extJson);
+            JsonNode form = RootFormLock.formExperiment(ext);
+            if (form == null || !form.isObject()) {
+                return null;
+            }
+            JsonNode status = form.get("usage_status");
+            if (status == null || !status.isTextual()
+                    || !FormExperimentRecord.USAGE_RECORDED.equals(status.textValue())) {
+                return null;
+            }
+            JsonNode usageId = form.get("usage_id");
+            if (usageId == null || !usageId.isTextual() || usageId.textValue().isBlank()) {
+                return null;
+            }
+            return usageId.textValue().trim();
+        } catch (Exception failure) {
+            return null;
+        }
+    }
+
+    private JudgeScore parseJudgeScore(String resultJson) {
+        if (resultJson == null || resultJson.isBlank()) {
+            return null;
+        }
+        JsonNode root;
+        try {
+            root = objectMapper.readTree(resultJson);
+        } catch (Exception failure) {
+            return null;
+        }
+        if (root == null || !root.isObject()) {
+            return null;
+        }
+        JsonNode scoreNode = root.get("judge_score");
+        if (scoreNode == null || scoreNode.isNull()) {
+            scoreNode = root.path("judge").path("score");
+        }
+        if (scoreNode == null || !scoreNode.isNumber()) {
+            return null;
+        }
+        double score = scoreNode.doubleValue();
+        if (Double.isNaN(score) || Double.isInfinite(score)) {
+            return null;
+        }
+        JsonNode maxNode = root.get("judge_max_score");
+        double maxScore;
+        if (maxNode == null || maxNode.isNull()) {
+            maxScore = 100.0;
+        } else if (maxNode.isNumber()) {
+            maxScore = maxNode.doubleValue();
+        } else {
+            return null;
+        }
+        if (Double.isNaN(maxScore) || Double.isInfinite(maxScore) || maxScore <= 0) {
+            return null;
+        }
+        if (score < 0 || score > maxScore) {
+            return null;
+        }
+        return new JudgeScore(score, maxScore,
+                formatScore(score) + "/" + formatScore(maxScore));
+    }
+
+    private static String formatScore(double value) {
+        BigDecimal decimal = BigDecimal.valueOf(value).stripTrailingZeros();
+        if (decimal.compareTo(BigDecimal.ZERO) == 0) {
+            return "0";
+        }
+        return decimal.toPlainString();
+    }
+
+    private static long nonNegativeCostLong(Long value) {
+        return value == null ? 0L : Math.max(0L, value);
+    }
+
+    private static BigDecimal nonNullCost(BigDecimal value) {
+        return value == null ? BigDecimal.ZERO : value;
+    }
+
+    private static int clampInt(long value) {
+        return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, value));
+    }
+
+    private record JudgeScore(double score, double maxScore, String label) {
     }
 
     private AgentRunMetricsItem notFoundRunMetrics(String id) {

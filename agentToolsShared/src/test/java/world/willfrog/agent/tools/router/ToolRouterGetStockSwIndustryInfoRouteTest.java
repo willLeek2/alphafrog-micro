@@ -2,9 +2,12 @@ package world.willfrog.agent.tools.router;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StressTestProperties;
+import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
@@ -34,6 +37,16 @@ import static org.mockito.Mockito.verify;
  * with proper parameter alias resolution (tsCode / ts_code / code / stock_code / arg0).
  */
 class ToolRouterGetStockSwIndustryInfoRouteTest {
+
+    @BeforeEach
+    void setRunContext() {
+        AgentContext.setRunId("run-sw-industry-test");
+    }
+
+    @AfterEach
+    void clearRunContext() {
+        AgentContext.clear();
+    }
 
     @SuppressWarnings("unchecked")
     @Test
@@ -70,6 +83,7 @@ class ToolRouterGetStockSwIndustryInfoRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         // Test with ts_code alias (most common LLM output)
         ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
@@ -116,6 +130,7 @@ class ToolRouterGetStockSwIndustryInfoRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         // Test with arg0 positional parameter (legacy prompt style)
         ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
@@ -147,6 +162,7 @@ class ToolRouterGetStockSwIndustryInfoRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         assertTrue(router.supportedTools().contains("getStockSwIndustryInfo"),
                 "supportedTools must include getStockSwIndustryInfo");
         assertEquals(1, router.supportedTools().stream().filter("getStockSwIndustryInfo"::equals).count(),

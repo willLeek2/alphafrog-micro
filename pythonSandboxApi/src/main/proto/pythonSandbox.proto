@@ -674,6 +674,241 @@ message PruneWorkspaceVersionsResponse {
   SandboxErrorDetail errorDetail = 5;
 }
 
+
+// ===================================================================
+// 平台 01 子项 A：沙箱受控单文件接口（列表/分块读/分块写/替换/删除/检索/技能摘要）
+//
+// 字段名一律用 lowerCamel；网关代理经 SandboxProtoJsonCodec 转成 snake_case JSON
+// 调沙箱服务的 /workspace-files/* 路由（见 pythonSandboxService/app/file_ops_http.py）。
+// path 是唯一权威路径（模型可见绝对路径 /sandbox/... 或按工作区根解析的相对路径）；
+// root / inputRoot 只是冗余声明，由沙箱服务一处校验一致性。
+// ===================================================================
+
+// 文件接口的统一错误描述：业务拒绝（HTTP 200 + 错误体）与传输错误的稳定分类。
+// 业务错误按 code 判断；传输类错误由网关合成并带 retryable=true。
+message SandboxFileError {
+  // 稳定错误码，例如 PATH_OUT_OF_SCOPE、WORKSPACE_BUSY、FILE_TOO_LARGE。
+  string code = 1;
+  // 中文消息，可直接展示给模型与用户。
+  string message = 2;
+  // 可重试提示：业务码 WORKSPACE_BUSY 与传输类错误为 true，其余业务拒绝为 false。
+  bool retryable = 3;
+}
+
+message ListSandboxFilesRequest {
+  string runId = 1;
+  string workspaceId = 2;
+  // 可选：给出时必须与工作区记录的代际一致，否则 WORKSPACE_IDENTITY_CONFLICT。
+  optional string workspaceGeneration = 3;
+  // 唯一权威路径：/sandbox/workspace/...、/sandbox/skills/...、/sandbox/input/<根名>/...
+  // 或相对路径（按工作区根解析成 /sandbox/workspace/<rel>）。
+  string path = 4;
+  // 可选：只接受 workspace、skills、input 三个根前缀名；空串等于未提供。
+  string root = 5;
+  // 可选：只接受配置映射里的输入根名；空串等于未提供。
+  string inputRoot = 6;
+  // 可选：文件名通配，例如 *.csv。
+  string pattern = 7;
+  bool recursive = 8;
+  // 默认 200，上限 2000。
+  int32 maxEntries = 9;
+}
+
+message SandboxFileEntry {
+  string name = 1;
+  // file 或 dir；符号链接、FIFO 等特殊文件不列出。
+  string type = 2;
+  int64 size = 3;
+  // 文件修改时间（Unix 秒）。
+  int64 mtime = 4;
+  // 模型可见规范路径。
+  string path = 5;
+}
+
+message ListSandboxFilesReply {
+  repeated SandboxFileEntry entries = 1;
+  bool truncated = 2;
+  SandboxFileError error = 3;
+}
+
+message ReadSandboxFileChunkRequest {
+  string runId = 1;
+  string workspaceId = 2;
+  optional string workspaceGeneration = 3;
+  string path = 4;
+  string root = 5;
+  string inputRoot = 6;
+  // 1 起的起始行；大于总行数时返回空页（eof=true）而不报错。
+  int32 startLine = 7;
+  // 行内起始字节偏移，默认 0；必须落在 UTF-8 码点边界上。
+  int32 startByteOffset = 8;
+  // 行数上限：默认 200、上限 2000，小于 1 为 INVALID_ARGUMENT，服务端夹紧。
+  int32 maxLines = 9;
+  // 字节上限：默认与上限 1 MiB，下限 4；小于 4 为 INVALID_ARGUMENT。
+  int32 maxBytes = 10;
+}
+
+message ReadSandboxFileChunkReply {
+  string text = 1;
+  int32 startLine = 2;
+  int32 startByteOffset = 3;
+  int32 lineCount = 4;
+  int32 totalLines = 5;
+  int64 totalBytes = 6;
+  int32 nextLine = 7;
+  int32 nextByteOffset = 8;
+  bool eof = 9;
+  bool truncatedByBytes = 10;
+  bool lineTruncated = 11;
+  SandboxFileError error = 12;
+}
+
+message BeginSandboxFileWriteRequest {
+  string runId = 1;
+  string workspaceId = 2;
+  optional string workspaceGeneration = 3;
+  string path = 4;
+  string root = 5;
+  string inputRoot = 6;
+  // 待写入总字节数，必须不超过 upload_max_bytes 与工作区总量净增量上限。
+  int64 totalSize = 7;
+  // 可选：Finish 时必须与整文件 SHA-256（小写十六进制）一致。
+  string expectedSha256 = 8;
+}
+
+message BeginSandboxFileWriteReply {
+  string uploadId = 1;
+  SandboxFileError error = 2;
+}
+
+message WriteSandboxFileChunkRequest {
+  string uploadId = 1;
+  // 必须等于已写字节数，否则 CHUNK_OUT_OF_ORDER。
+  int64 offset = 2;
+  // 本块原始字节；经 codec 进入 HTTP JSON 时为标准 Base64 文本（分块可能切开 UTF-8 字符）。
+  bytes data = 3;
+}
+
+message WriteSandboxFileChunkReply {
+  // 累计已写字节数。
+  int64 bytesWritten = 1;
+  SandboxFileError error = 2;
+}
+
+message FinishSandboxFileWriteRequest {
+  string uploadId = 1;
+  // 整文件 SHA-256（小写十六进制）。
+  string sha256 = 2;
+}
+
+message FinishSandboxFileWriteReply {
+  string path = 1;
+  int64 sizeBytes = 2;
+  // true 新建 / false 覆盖已有常规文件。
+  bool created = 3;
+  SandboxFileError error = 4;
+}
+
+message AbortSandboxFileWriteRequest {
+  string uploadId = 1;
+}
+
+message AbortSandboxFileWriteReply {
+  SandboxFileError error = 1;
+}
+
+message ReplaceSandboxFileTextRequest {
+  string runId = 1;
+  string workspaceId = 2;
+  optional string workspaceGeneration = 3;
+  string path = 4;
+  string root = 5;
+  string inputRoot = 6;
+  // 待替换旧文本，不能为空；按从左到右不重叠计数，不做换行归一化。
+  string oldText = 7;
+  // 新文本，可为空串表示删除。
+  string newText = 8;
+  // 期望出现次数，必须 >= 1；默认 1。
+  int32 expectedReplacements = 9;
+}
+
+message ReplaceSandboxFileTextReply {
+  int32 replacements = 1;
+  int64 sizeBytes = 2;
+  SandboxFileError error = 3;
+}
+
+message DeleteSandboxFileRequest {
+  string runId = 1;
+  string workspaceId = 2;
+  optional string workspaceGeneration = 3;
+  string path = 4;
+  string root = 5;
+  string inputRoot = 6;
+}
+
+message DeleteSandboxFileReply {
+  // 文件不存在时也幂等成功，返回 deleted=false。
+  bool deleted = 1;
+  string path = 2;
+  SandboxFileError error = 3;
+}
+
+message SearchSandboxFilesRequest {
+  string runId = 1;
+  string workspaceId = 2;
+  optional string workspaceGeneration = 3;
+  string path = 4;
+  string root = 5;
+  string inputRoot = 6;
+  // 检索模式：纯文本或正则。
+  string pattern = 7;
+  bool regex = 8;
+  // optional 保证显式传入 false 时序列化不会省略该键（Python 端默认区分大小写）。
+  optional bool caseSensitive = 9;
+  // 默认 100，上限 500。
+  int32 maxMatches = 10;
+  // 单个文件最大字节数，上限 10 MiB；超过的文件跳过并计入 skippedFiles.
+  int64 maxFileBytes = 11;
+}
+
+message SandboxFileMatch {
+  string path = 1;
+  int32 lineNumber = 2;
+  // 命中行文本，截断到 500 字符。
+  string lineText = 3;
+}
+
+message SandboxSkippedReasons {
+  int32 binary = 1;
+  int32 tooLarge = 2;
+  int32 symlink = 3;
+  int32 special = 4;
+}
+
+message SearchSandboxFilesReply {
+  repeated SandboxFileMatch matches = 1;
+  int32 matchCount = 2;
+  bool truncated = 3;
+  // 遍历中跳过的文件总数：二进制、超过上限、符号链接、特殊文件四类合计。
+  int32 skippedFiles = 4;
+  // 可选：四类跳过各自计数。
+  optional SandboxSkippedReasons skippedReasons = 5;
+  SandboxFileError error = 6;
+}
+
+message GetSkillCatalogDigestRequest {
+}
+
+message GetSkillCatalogDigestReply {
+  // sha256:<十六进制>；技能根未配置或不存在时为空。
+  string digest = 1;
+  int64 fileCount = 2;
+  int64 totalBytes = 3;
+  bool configured = 4;
+  SandboxFileError error = 5;
+}
+
 service PythonSandboxService {
   rpc createTask(ExecuteRequest) returns (ExecuteResponse);
   rpc getTaskStatus(GetTaskStatusRequest) returns (TaskStatusResponse);
@@ -712,4 +947,15 @@ service PythonSandboxService {
       returns (ListWorkspaceVersionsResponse);
   rpc pruneWorkspaceVersions(PruneWorkspaceVersionsRequest)
       returns (PruneWorkspaceVersionsResponse);
+  // 平台 01 子项 A：受控单文件接口（权威执行方是沙箱服务，按目录 fd 与 O_NOFOLLOW 步进）。
+  rpc listSandboxFiles(ListSandboxFilesRequest) returns (ListSandboxFilesReply);
+  rpc readSandboxFileChunk(ReadSandboxFileChunkRequest) returns (ReadSandboxFileChunkReply);
+  rpc beginSandboxFileWrite(BeginSandboxFileWriteRequest) returns (BeginSandboxFileWriteReply);
+  rpc writeSandboxFileChunk(WriteSandboxFileChunkRequest) returns (WriteSandboxFileChunkReply);
+  rpc finishSandboxFileWrite(FinishSandboxFileWriteRequest) returns (FinishSandboxFileWriteReply);
+  rpc abortSandboxFileWrite(AbortSandboxFileWriteRequest) returns (AbortSandboxFileWriteReply);
+  rpc replaceSandboxFileText(ReplaceSandboxFileTextRequest) returns (ReplaceSandboxFileTextReply);
+  rpc deleteSandboxFile(DeleteSandboxFileRequest) returns (DeleteSandboxFileReply);
+  rpc searchSandboxFiles(SearchSandboxFilesRequest) returns (SearchSandboxFilesReply);
+  rpc getSkillCatalogDigest(GetSkillCatalogDigestRequest) returns (GetSkillCatalogDigestReply);
 }

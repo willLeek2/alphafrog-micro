@@ -25,10 +25,15 @@ import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
+import world.willfrog.agent.platform.form.FormDebugParams;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 @Service
@@ -44,6 +49,10 @@ public class LangchainFollowUpService {
     private final RunOwnershipGateway ownershipGateway;
     private final UserCapabilityResolver userCapabilityResolver;
     private final UserDao userDao;
+    /** 解析追问运行所属根运行编号，刷新权限快照时按根运行锁定形态计算允许工具交集。 */
+    private final ChildRunIntentStore childRunIntentStore;
+
+    private static final ObjectMapper DEBUG_PARAM_JSON = new ObjectMapper();
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private PlatformTransactionManager transactionManager;
@@ -164,8 +173,9 @@ public class LangchainFollowUpService {
                     "engine", "agentLangchainService"));
             stateStore.markRunStatus(runId, AgentRunStatus.RECEIVED.name());
 
+            String rootRunId = resolveRootRunId(runId);
             agentEventService.refreshCapabilitySnapshot(
-                    runId, userId, capabilities.toRunExtSnapshot());
+                    runId, userId, capabilities.toRunExtSnapshot(), rootRunId);
             AgentRun refreshed = runMapper.findByIdAndUser(runId, userId);
             if (refreshed == null) {
                 throw new IllegalStateException("追问准入后无法读取 Run");
@@ -240,9 +250,18 @@ public class LangchainFollowUpService {
             topLevel.put("debug_mode", true);
         }
         String contextOverride = request.getContextOverride();
+        // 架构调试参数只在创建运行的请求中有效：在权限判断之前拦截，keys 存在即算出现（值即使为 null 也算），
+        // 不论账号是否有调试权限一律以中文参数错误拒绝。
         if (contextOverride != null && !contextOverride.isBlank()) {
+            JsonNode overrideNode = parseContextOverrideQuietly(contextOverride);
+            if (overrideNode != null && FormDebugParams.containsAnyKey(overrideNode)) {
+                throw new IllegalArgumentException(FormDebugParams.FOLLOW_UP_REJECT_MESSAGE);
+            }
             topLevel.put("contextOverride", contextOverride);
             topLevel.put("context_override", contextOverride);
+        }
+        if (FormDebugParams.containsAnyKey(topLevel)) {
+            throw new IllegalArgumentException(FormDebugParams.FOLLOW_UP_REJECT_MESSAGE);
         }
         List<String> denied = DebugParamInspector.deniedFields(capabilities, topLevel, Map.of());
         if (!denied.isEmpty()) {
@@ -250,6 +269,29 @@ public class LangchainFollowUpService {
                     AgentPermissionDeniedException.ERROR_CODE + ": 当前角色无权使用 " + denied,
                     denied,
                     capabilities == null ? "" : capabilities.roleKey());
+        }
+    }
+
+    private String resolveRootRunId(String runId) {
+        if (childRunIntentStore == null) {
+            return runId;
+        }
+        try {
+            Optional<String> found = childRunIntentStore.rootRunIdOf(runId);
+            if (found != null && found.isPresent() && !found.get().isBlank()) {
+                return found.get().trim();
+            }
+        } catch (RuntimeException ignored) {
+            // 查询失败按当前运行编号处理，由刷新逻辑从当前 ext 的 root_run_id 回退解析。
+        }
+        return runId;
+    }
+
+    private static JsonNode parseContextOverrideQuietly(String contextOverride) {
+        try {
+            return DEBUG_PARAM_JSON.readTree(contextOverride);
+        } catch (Exception ignored) {
+            return null;
         }
     }
 

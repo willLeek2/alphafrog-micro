@@ -16,6 +16,9 @@ public class AgentLlmProperties {
     private String defaultModel;
     @JsonAlias({"prompt-set-experiment-id", "prompt_set_experiment_id"})
     private String promptSetExperimentId;
+    /** 形态实验编号：留空一律走旧形态；线上普通请求忽略外部传入的实验编号。 */
+    @JsonAlias({"architecture-experiment-id", "architecture_experiment_id"})
+    private String architectureExperimentId;
     private Map<String, Endpoint> endpoints = new HashMap<>();
     private List<String> models = new ArrayList<>();
     private Runtime runtime = new Runtime();
@@ -53,6 +56,15 @@ public class AgentLlmProperties {
 
     public void setPromptSetExperimentId(String promptSetExperimentId) {
         this.promptSetExperimentId = promptSetExperimentId;
+    }
+
+    /** 形态实验编号（热配置）；留空或空白表示旧形态。 */
+    public String getArchitectureExperimentId() {
+        return architectureExperimentId;
+    }
+
+    public void setArchitectureExperimentId(String architectureExperimentId) {
+        this.architectureExperimentId = architectureExperimentId;
     }
 
     public Map<String, Endpoint> getEndpoints() {
@@ -180,6 +192,9 @@ public class AgentLlmProperties {
          */
         @JsonAlias({"llm-call-cost", "llm_call_cost"})
         private LlmCallCost llmCallCost;
+        /** 单循环直接执行路径的形态专属上限（按根运行累计）。 */
+        @JsonAlias({"direct-loop", "direct_loop"})
+        private DirectLoop directLoop = new DirectLoop();
 
         public CallRawContent getCallRawContent() {
             return callRawContent;
@@ -227,6 +242,41 @@ public class AgentLlmProperties {
 
         public void setLlmCallCost(LlmCallCost llmCallCost) {
             this.llmCallCost = llmCallCost;
+        }
+
+        public DirectLoop getDirectLoop() {
+            return directLoop;
+        }
+
+        public void setDirectLoop(DirectLoop directLoop) {
+            this.directLoop = directLoop == null ? new DirectLoop() : directLoop;
+        }
+    }
+
+    /**
+     * 单循环直接执行路径的形态专属上限，对应 agent-llm.json 的 {@code agent.directLoop}。
+     * 两个上限都按根运行（根及其子运行）累计，追问不重置。
+     */
+    public static class DirectLoop {
+        @JsonAlias({"max-turns", "max_turns"})
+        private Integer maxTurns = 20;
+        @JsonAlias({"max-cost-usd", "max_cost_usd"})
+        private Double maxCostUsd = 5.0;
+
+        public Integer getMaxTurns() {
+            return maxTurns;
+        }
+
+        public void setMaxTurns(Integer maxTurns) {
+            this.maxTurns = maxTurns;
+        }
+
+        public Double getMaxCostUsd() {
+            return maxCostUsd;
+        }
+
+        public void setMaxCostUsd(Double maxCostUsd) {
+            this.maxCostUsd = maxCostUsd;
         }
     }
 

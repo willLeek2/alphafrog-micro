@@ -3,6 +3,7 @@ package world.willfrog.sandbox.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.protobuf.Message;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.apache.dubbo.rpc.RpcContext;
@@ -14,6 +15,7 @@ import org.springframework.web.util.UriComponentsBuilder;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 import world.willfrog.agent.platform.debug.DebugObservabilityJsonlAppender;
 import world.willfrog.agent.platform.debug.DebugObservabilityRpcKeys;
@@ -24,6 +26,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 @DubboService
 @Slf4j
@@ -2378,6 +2381,373 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         } catch (Exception ignored) {
             // debug path must not affect gateway RPC
         }
+    }
+
+    // ==================================================================
+    // 平台 01 子项 A：受控单文件接口（列表/分块读/分块写/替换/删除/检索/技能摘要）
+    //
+    // 10 个 RPC 把请求经 SandboxProtoJsonCodec 转成 snake_case JSON，POST 到沙箱
+    // 服务的 /workspace-files/* 路由，再把 HTTP 200 应答体（含业务错误 error 对象）
+    // 合并回对应 proto 回复。HTTP 客户端按方案 4.3 固定分档，复用既有三档 bean：
+    //   - short（10 秒）：listSandboxFiles / readSandboxFileChunk /
+    //     writeSandboxFileChunk / abortSandboxFileWrite
+    //   - workspace（120 秒）：beginSandboxFileWrite / finishSandboxFileWrite /
+    //     replaceSandboxFileText / deleteSandboxFile
+    //   - archive（600 秒）：searchSandboxFiles / getSkillCatalogDigest
+    // 不使用无超时的默认客户端。
+    //
+    // 错误模型：沙箱业务拒绝以 HTTP 200 + {"error":{"code","message","retryable"}}
+    // 返回，codec 直接写入回复的 error 字段（retryable 原样透传）；连接失败、超时、
+    // 5xx 等传输/系统故障由网关按既有 SandboxErrorDetail 类别归类，再合成
+    // reply.error（retryable=true，错误码 SANDBOX_UNAVAILABLE / SANDBOX_TIMEOUT /
+    // SANDBOX_OVERLOADED / DOWNSTREAM_FAILURE），不伪装成沙箱业务错误码。
+    // root / inputRoot 的取值与一致性只由沙箱服务校验，网关原样透传。
+    // ==================================================================
+
+    static final String FILE_ERROR_INVALID_ARGUMENT = "INVALID_ARGUMENT";
+    static final String FILE_ERROR_CONFLICT = "CONFLICT";
+    static final String FILE_ERROR_NOT_FOUND = "NOT_FOUND";
+    static final String FILE_ERROR_DOWNSTREAM_FAILURE = "DOWNSTREAM_FAILURE";
+    static final String FILE_ERROR_SANDBOX_UNAVAILABLE = "SANDBOX_UNAVAILABLE";
+    static final String FILE_ERROR_SANDBOX_TIMEOUT = "SANDBOX_TIMEOUT";
+    static final String FILE_ERROR_SANDBOX_OVERLOADED = "SANDBOX_OVERLOADED";
+
+    @Override
+    public ListSandboxFilesReply listSandboxFiles(ListSandboxFilesRequest request) {
+        if (request == null) {
+            return ListSandboxFilesReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("listSandboxFiles rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(shortHttpClient, "/workspace-files/list",
+                "listSandboxFiles", "FILE_LIST", request,
+                payload -> {
+                    ListSandboxFilesReply.Builder builder = ListSandboxFilesReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> ListSandboxFilesReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public ReadSandboxFileChunkReply readSandboxFileChunk(ReadSandboxFileChunkRequest request) {
+        if (request == null) {
+            return ReadSandboxFileChunkReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("readSandboxFileChunk rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(shortHttpClient, "/workspace-files/read",
+                "readSandboxFileChunk", "FILE_READ", request,
+                payload -> {
+                    ReadSandboxFileChunkReply.Builder builder = ReadSandboxFileChunkReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> ReadSandboxFileChunkReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public BeginSandboxFileWriteReply beginSandboxFileWrite(BeginSandboxFileWriteRequest request) {
+        if (request == null) {
+            return BeginSandboxFileWriteReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("beginSandboxFileWrite rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(workspaceHttpClient, "/workspace-files/write/begin",
+                "beginSandboxFileWrite", "FILE_WRITE_BEGIN", request,
+                payload -> {
+                    BeginSandboxFileWriteReply.Builder builder = BeginSandboxFileWriteReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> BeginSandboxFileWriteReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public WriteSandboxFileChunkReply writeSandboxFileChunk(WriteSandboxFileChunkRequest request) {
+        if (request == null) {
+            return WriteSandboxFileChunkReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("writeSandboxFileChunk rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(shortHttpClient, "/workspace-files/write/chunk",
+                "writeSandboxFileChunk", "FILE_WRITE_CHUNK", request,
+                payload -> {
+                    WriteSandboxFileChunkReply.Builder builder = WriteSandboxFileChunkReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> WriteSandboxFileChunkReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public FinishSandboxFileWriteReply finishSandboxFileWrite(FinishSandboxFileWriteRequest request) {
+        if (request == null) {
+            return FinishSandboxFileWriteReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("finishSandboxFileWrite rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(workspaceHttpClient, "/workspace-files/write/finish",
+                "finishSandboxFileWrite", "FILE_WRITE_FINISH", request,
+                payload -> {
+                    FinishSandboxFileWriteReply.Builder builder = FinishSandboxFileWriteReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> FinishSandboxFileWriteReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public AbortSandboxFileWriteReply abortSandboxFileWrite(AbortSandboxFileWriteRequest request) {
+        if (request == null) {
+            return AbortSandboxFileWriteReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("abortSandboxFileWrite rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(shortHttpClient, "/workspace-files/write/abort",
+                "abortSandboxFileWrite", "FILE_WRITE_ABORT", request,
+                payload -> {
+                    AbortSandboxFileWriteReply.Builder builder = AbortSandboxFileWriteReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> AbortSandboxFileWriteReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public ReplaceSandboxFileTextReply replaceSandboxFileText(ReplaceSandboxFileTextRequest request) {
+        if (request == null) {
+            return ReplaceSandboxFileTextReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("replaceSandboxFileText rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(workspaceHttpClient, "/workspace-files/replace",
+                "replaceSandboxFileText", "FILE_REPLACE", request,
+                payload -> {
+                    ReplaceSandboxFileTextReply.Builder builder = ReplaceSandboxFileTextReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> ReplaceSandboxFileTextReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public DeleteSandboxFileReply deleteSandboxFile(DeleteSandboxFileRequest request) {
+        if (request == null) {
+            return DeleteSandboxFileReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("deleteSandboxFile rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(workspaceHttpClient, "/workspace-files/delete",
+                "deleteSandboxFile", "FILE_DELETE", request,
+                payload -> {
+                    DeleteSandboxFileReply.Builder builder = DeleteSandboxFileReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> DeleteSandboxFileReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public SearchSandboxFilesReply searchSandboxFiles(SearchSandboxFilesRequest request) {
+        if (request == null) {
+            return SearchSandboxFilesReply.newBuilder()
+                    .setError(fileLocalInvalidArgument("searchSandboxFiles rejected: request is required"))
+                    .build();
+        }
+        return postSandboxFileJson(archiveHttpClient, "/workspace-files/search",
+                "searchSandboxFiles", "FILE_SEARCH", request,
+                payload -> {
+                    SearchSandboxFilesReply.Builder builder = SearchSandboxFilesReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> SearchSandboxFilesReply.newBuilder().setError(error).build());
+    }
+
+    @Override
+    public GetSkillCatalogDigestReply getSkillCatalogDigest(GetSkillCatalogDigestRequest request) {
+        if (request == null) {
+            request = GetSkillCatalogDigestRequest.getDefaultInstance();
+        }
+        return postSandboxFileJson(archiveHttpClient, "/workspace-files/skill-catalog-digest",
+                "getSkillCatalogDigest", "FILE_SKILL_DIGEST", request,
+                payload -> {
+                    GetSkillCatalogDigestReply.Builder builder = GetSkillCatalogDigestReply.newBuilder();
+                    SandboxProtoJsonCodec.mergeFromJson(payload, builder);
+                    return builder.build();
+                },
+                error -> GetSkillCatalogDigestReply.newBuilder().setError(error).build());
+    }
+
+    private static SandboxFileError fileLocalInvalidArgument(String message) {
+        return SandboxFileError.newBuilder()
+                .setCode(FILE_ERROR_INVALID_ARGUMENT)
+                .setMessage(message)
+                .setRetryable(false)
+                .build();
+    }
+
+    /**
+     * 把传输/系统故障的既有 SandboxErrorDetail 类别翻译成 proto 回复的稳定错误码。
+     * 所有传输类故障都带 retryable=true（与沙箱业务拒绝的 retryable 语义区分），
+     * 错误码刻意不使用任何沙箱业务错误码（如 PATH_TRAVERSAL、WORKSPACE_BUSY）。
+     */
+    static SandboxFileError fileTransportError(SandboxHttpErrorCategory category, String message) {
+        String code;
+        if (category == SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_GATEWAY_TIMEOUT) {
+            code = FILE_ERROR_SANDBOX_TIMEOUT;
+        } else if (category
+                == SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE) {
+            code = FILE_ERROR_SANDBOX_OVERLOADED;
+        } else if (category == SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_TRANSPORT_FAILURE) {
+            code = FILE_ERROR_SANDBOX_UNAVAILABLE;
+        } else {
+            code = FILE_ERROR_DOWNSTREAM_FAILURE;
+        }
+        return SandboxFileError.newBuilder()
+                .setCode(code)
+                .setMessage(nonBlankOr(message, "sandbox transport failure"))
+                .setRetryable(true)
+                .build();
+    }
+
+    /**
+     * 单文件接口的统一 HTTP 调用：按指定客户端 POST snake_case JSON，把成功应答
+     * 交给 successDecoder（HTTP 200 且是 JSON 对象），把业务错误原样保留在
+     * successDecoder 解码出的 reply.error 中；传输/HTTP 故障由 failureMapper
+     * 合成 reply.error。只在这里发一次 telemetry 记录。
+     */
+    private <R> R postSandboxFileJson(
+            RestTemplate httpClient,
+            String route,
+            String opName,
+            String telemetryPrefix,
+            Message request,
+            Function<JsonNode, R> successDecoder,
+            Function<SandboxFileError, R> failureMapper) {
+        String endpoint = sandboxUrl + route;
+        long startMs = System.currentTimeMillis();
+        int httpStatus;
+        long durationMs;
+        JsonNode payload;
+        try {
+            ObjectNode outboundJson = SandboxProtoJsonCodec.toJson(request, objectMapper);
+            ResponseEntity<JsonNode> response = httpClient.postForEntity(
+                    endpoint, outboundJson, JsonNode.class);
+            httpStatus = response.getStatusCode().value();
+            durationMs = System.currentTimeMillis() - startMs;
+            payload = response.getBody();
+        } catch (HttpClientErrorException.BadRequest | HttpClientErrorException.UnprocessableEntity e) {
+            return fileHttpFailure(e, endpoint, startMs, telemetryPrefix, opName,
+                    SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT,
+                    FILE_ERROR_INVALID_ARGUMENT, false, failureMapper);
+        } catch (HttpClientErrorException.Conflict e) {
+            return fileHttpFailure(e, endpoint, startMs, telemetryPrefix, opName,
+                    SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_CONFLICT,
+                    FILE_ERROR_CONFLICT, false, failureMapper);
+        } catch (HttpClientErrorException.NotFound e) {
+            return fileHttpFailure(e, endpoint, startMs, telemetryPrefix, opName,
+                    SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_NOT_FOUND,
+                    FILE_ERROR_NOT_FOUND, false, failureMapper);
+        } catch (HttpClientErrorException e) {
+            return fileHttpFailure(e, endpoint, startMs, telemetryPrefix, opName,
+                    SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED,
+                    FILE_ERROR_DOWNSTREAM_FAILURE, false, failureMapper);
+        } catch (HttpServerErrorException e) {
+            boolean overloaded = e.getStatusCode().value() == 503;
+            return fileHttpFailure(e, endpoint, startMs, telemetryPrefix, opName,
+                    overloaded
+                            ? SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE
+                            : SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE,
+                    overloaded ? FILE_ERROR_SANDBOX_OVERLOADED : FILE_ERROR_DOWNSTREAM_FAILURE,
+                    true, failureMapper);
+        } catch (ResourceAccessException e) {
+            SandboxErrorDetail detail = buildTransportErrorDetail(e);
+            emitSandboxHttp("POST", endpoint, -1, System.currentTimeMillis() - startMs,
+                    "ERROR", telemetryPrefix + "_" + detail.getCategory());
+            String message = nonBlankOr(e, opName + " transport failure");
+            log.warn("sandbox.{}: transport failure, category={}, error={}",
+                    opName, detail.getCategory(), message);
+            return failureMapper.apply(fileTransportError(detail.getCategory(), message));
+        } catch (RestClientException e) {
+            // 其他 RestTemplate 层级故障（例如 200 应答体无法按 JSON 解析）：
+            // 属于下游应答损坏，按可重试的 DOWNSTREAM_FAILURE 返回，不误报业务错误。
+            log.error("sandbox.{}: malformed response, endpoint=POST {}, error={}",
+                    opName, endpoint, e.getMessage(), e);
+            emitSandboxHttp("POST", endpoint, -1, System.currentTimeMillis() - startMs,
+                    "ERROR", telemetryPrefix + "_UNSPECIFIED");
+            return failureMapper.apply(SandboxFileError.newBuilder()
+                    .setCode(FILE_ERROR_DOWNSTREAM_FAILURE)
+                    .setMessage("Malformed " + opName + " response from sandbox")
+                    .setRetryable(true)
+                    .build());
+        } catch (Exception e) {
+            log.error("sandbox.{}: request failed, endpoint=POST {}, error={}",
+                    opName, endpoint, e.getMessage(), e);
+            emitSandboxHttp("POST", endpoint, -1, System.currentTimeMillis() - startMs,
+                    "ERROR", telemetryPrefix + "_UNSPECIFIED");
+            return failureMapper.apply(SandboxFileError.newBuilder()
+                    .setCode(FILE_ERROR_DOWNSTREAM_FAILURE)
+                    .setMessage(nonBlankOr(e, opName + " failed"))
+                    .setRetryable(false)
+                    .build());
+        }
+        if (httpStatus != 200 || payload == null || !payload.isObject()) {
+            emitSandboxHttp("POST", endpoint, httpStatus, durationMs, "ERROR",
+                    telemetryPrefix + "_UNSPECIFIED");
+            log.warn("sandbox.{}: invalid response, endpoint=POST {}, httpStatus={}",
+                    opName, endpoint, httpStatus);
+            return failureMapper.apply(SandboxFileError.newBuilder()
+                    .setCode(FILE_ERROR_DOWNSTREAM_FAILURE)
+                    .setMessage("Invalid " + opName + " response from sandbox")
+                    .setRetryable(true)
+                    .build());
+        }
+        R reply;
+        try {
+            reply = successDecoder.apply(payload);
+        } catch (Exception e) {
+            log.error("sandbox.{}: malformed response, endpoint=POST {}, error={}",
+                    opName, endpoint, e.getMessage(), e);
+            emitSandboxHttp("POST", endpoint, httpStatus, durationMs, "ERROR",
+                    telemetryPrefix + "_UNSPECIFIED");
+            return failureMapper.apply(SandboxFileError.newBuilder()
+                    .setCode(FILE_ERROR_DOWNSTREAM_FAILURE)
+                    .setMessage("Malformed " + opName + " response from sandbox")
+                    .setRetryable(true)
+                    .build());
+        }
+        emitSandboxHttp("POST", endpoint, httpStatus, durationMs, "OK", null);
+        log.info("sandbox.{}: endpoint=POST {}, httpStatus={}, durationMs={}",
+                opName, endpoint, httpStatus, durationMs);
+        return reply;
+    }
+
+    private <R> R fileHttpFailure(
+            RuntimeException e,
+            String endpoint,
+            long startMs,
+            String telemetryPrefix,
+            String opName,
+            SandboxHttpErrorCategory category,
+            String errorCode,
+            boolean retryable,
+            Function<SandboxFileError, R> failureMapper) {
+        int status = extractDownstreamHttpStatus(e);
+        SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
+                .setCategory(category)
+                .setDownstreamHttpStatus(status)
+                .build();
+        emitSandboxHttp("POST", endpoint, status, System.currentTimeMillis() - startMs,
+                "ERROR", telemetryPrefix + "_" + detail.getCategory());
+        log.warn("sandbox.{}: downstream HTTP failure, endpoint=POST {}, httpStatus={}, category={}",
+                opName, endpoint, status, detail.getCategory());
+        return failureMapper.apply(SandboxFileError.newBuilder()
+                .setCode(errorCode)
+                .setMessage(nonBlankOr(e, opName + " failed"))
+                .setRetryable(retryable)
+                .build());
     }
 
     // 协议镜像类已整体删除：请求/应答体的字段清单与编解码统一由

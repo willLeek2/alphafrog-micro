@@ -108,8 +108,35 @@ abstract class AgentRunEventServiceTestSupport {
                 .thenAnswer(invocation -> objectMapper.valueToTree(java.util.Map.of(
                         "root", java.util.Map.of("root_id", invocation.getArgument(0)),
                         "target", java.util.Map.of("target_scope_instance_id", "racing-main"))));
+        var formCoordinator = org.mockito.Mockito.mock(
+                world.willfrog.agent.platform.form.FormExperimentCoordinator.class);
+        ReflectionTestUtils.setField(built, "formExperimentCoordinator", formCoordinator);
+        org.mockito.Mockito.lenient().when(formCoordinator.freezeForm(anyString(), anyString()))
+                .thenAnswer(invocation -> legacyFreezeOutcome());
+        org.mockito.Mockito.lenient().when(formCoordinator.confirmFormExperiment(
+                        anyString(), anyString(), anyString(),
+                        org.mockito.ArgumentMatchers.any(world.willfrog.agent.platform.form.FreezeOutcome.class)))
+                .thenReturn(true);
+        var usageReporter = org.mockito.Mockito.mock(
+                world.willfrog.agent.platform.form.FormExperimentUsageReporter.class);
+        ReflectionTestUtils.setField(built, "formExperimentUsageReporter", usageReporter);
+        org.mockito.Mockito.lenient().when(runMapper.markFormCreateAccepted(anyString(), anyString()))
+                .thenReturn(1);
+        org.mockito.Mockito.lenient().when(runMapper.markUnacceptedCreateFailed(
+                anyString(), anyString(), anyString())).thenReturn(1);
+        org.mockito.Mockito.lenient().when(runMapper.markUnacceptedCreateFailedIfPending(
+                anyString(), anyString(), anyString())).thenReturn(1);
         stubCanonicalEventReadBack(eventMapper);
         return built;
+    }
+
+    /** 旧形态冻结结果：无实验、跳过上报、无待追加事件。 */
+    static world.willfrog.agent.platform.form.FreezeOutcome legacyFreezeOutcome() {
+        var record = new world.willfrog.agent.platform.form.FormExperimentRecord();
+        record.sourceKind = world.willfrog.agent.platform.form.FormExperimentRecord.SOURCE_HOT_DEFAULT;
+        record.usageStatus = world.willfrog.agent.platform.form.FormExperimentRecord.USAGE_SKIPPED;
+        record.skippedReason = world.willfrog.agent.platform.form.FormExperimentCoordinator.SKIPPED_NO_EXPERIMENT;
+        return new world.willfrog.agent.platform.form.FreezeOutcome(record, null, null, null, java.util.List.of());
     }
 
     /**

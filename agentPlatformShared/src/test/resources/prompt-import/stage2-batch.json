@@ -1,6 +1,6 @@
 {
   "baselineCommit" : "c241f5c0f2f04ab021faac354af274368543c039",
-  "memberCount" : 117,
+  "memberCount" : 129,
   "items" : [
     {
       "operation" : "CreatePrompt",
@@ -1292,6 +1292,108 @@
     },
     {
       "operation" : "CreatePrompt",
+      "key" : "tool.capability.deleteFile",
+      "request" : {
+        "name" : "tool.capability.deleteFile",
+        "initialVersion" : {
+          "body" : "删除沙箱工作区文件（/sandbox/workspace/... 或相对路径）；文件不存在也返回成功（deleted=false）；只读目录不允许删除；不跟随软链接；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "31249e500d4e0f3873e6f19478cbec42d07a025b97f57e77df5a2e45b8ef564a"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.capability.editFile",
+      "request" : {
+        "name" : "tool.capability.editFile",
+        "initialVersion" : {
+          "body" : "对沙箱工作区文本文件做精确文本替换；old_text 不能为空，new_text 可为空串，expected_replacements 默认 1 且必须与实际次数一致；按从左到右不重叠计数，不做换行归一化；只读目录不允许修改；不跟随软链接；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "fa356498cf69e536b2b7cc764fb29797d8a5dc54420c54cb70b45df7417e515a"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.capability.grepFiles",
+      "request" : {
+        "name" : "tool.capability.grepFiles",
+        "initialVersion" : {
+          "body" : "在沙箱文本文件中检索内容；path 规则同 listFiles；query 为检索文本，regex 默认纯文本，case_sensitive 默认区分大小写，max_matches 默认 100、上限 500；跳过二进制、超过 10 MiB、软链接与特殊文件并计入 skipped_files；不搜索隐藏、敏感与云端同步排除名单名字；不跟随软链接，不做换行归一化；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "2b7278774fde0d30042350b11e51e145990e115fc7d2cbf100a4f217dee1f2a9"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.capability.listFiles",
+      "request" : {
+        "name" : "tool.capability.listFiles",
+        "initialVersion" : {
+          "body" : "列出沙箱目录与文件名匹配：/sandbox/workspace/...（读写）、/sandbox/skills/... 与 /sandbox/input/<根名>/...（只读）；path 可相对工作区根，pattern 支持通配，max_entries 默认 200、上限 2000；不跟随软链接，不列出隐藏、敏感与云端同步排除名单名字；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "b601e8b8a063041f4b735be3bdff71ba48228491b1cfdda4bd8d8c22d880214d"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.capability.readFile",
+      "request" : {
+        "name" : "tool.capability.readFile",
+        "initialVersion" : {
+          "body" : "按行分页读取沙箱文本文件：/sandbox/workspace/...（读写）、/sandbox/skills/... 与 /sandbox/input/<根名>/...（只读）；offset 默认 1，limit 默认 200、上限 2000；返回内容超过上限时按 next_offset 续读，超长行用 byteOffset 续读；只接受 UTF-8 文本，不跟随软链接，不做换行归一化；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "d01b91d42b9268e56162fc5cf94cc374b6c45f04f53708584cead5ac2a04d746"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.capability.writeFile",
+      "request" : {
+        "name" : "tool.capability.writeFile",
+        "initialVersion" : {
+          "body" : "新建或覆盖写入沙箱工作区文本文件（/sandbox/workspace/... 或相对路径）；只读目录不允许写入；不跟随软链接；不写入隐藏文件、敏感文件与云端同步排除名单名字；单文件与工作区总量上限 30 MiB，且受工作区同步条目数上限约束。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "0935c9d0bc267ac866508b77bd8e59e9880139fba54feec198aa741b7f5a24ff"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
       "key" : "toolSummarySystemPrompt",
       "request" : {
         "name" : "toolSummarySystemPrompt",
@@ -1371,6 +1473,40 @@
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
             "sourceSha256" : "84247b8f24905eeb76091c20be8229adeb62dee416c6532f2e4dccd3be76e160"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.deleteFile",
+      "request" : {
+        "name" : "tool.description.deleteFile",
+        "initialVersion" : {
+          "body" : "删除沙箱工作区文件（/sandbox/workspace/... 或相对路径）；文件不存在也返回成功（deleted=false）。只读目录 /sandbox/skills/... 与 /sandbox/input/... 不允许删除；不跟随软链接，删除软链接或目录会被拒绝；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "216d5cb6f50ac1203026e26db2e9f51e648e1ad56c203c0056d68fc412e8f960"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.editFile",
+      "request" : {
+        "name" : "tool.description.editFile",
+        "initialVersion" : {
+          "body" : "对沙箱工作区文本文件做精确文本替换（/sandbox/workspace/... 或相对路径）。old_text 不能为空，new_text 可为空串表示删除；expected_replacements 为期望替换次数，默认 1，必须与实际出现次数一致否则失败。按从左到右不重叠计数；不做换行归一化，CRLF 文件里的回车需写进 old_text；只读目录不允许修改；隐藏、敏感与云端同步排除名单名字不可访问；不跟随软链接；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "5179b6496b22c7fa98b58a9ae10504f9142d4380acc3ff118007fb0a221a58fc"
           }
         }
       }
@@ -1615,6 +1751,23 @@
     },
     {
       "operation" : "CreatePrompt",
+      "key" : "tool.description.grepFiles",
+      "request" : {
+        "name" : "tool.description.grepFiles",
+        "initialVersion" : {
+          "body" : "在沙箱文本文件中检索内容。path 默认工作区根，规则同 listFiles：/sandbox/workspace/... 可读写，/sandbox/skills/... 与 /sandbox/input/<根名>/... 只读。query 为检索文本，regex 为是否按正则（默认纯文本）；case_sensitive 默认区分大小写；max_matches 默认 100、上限 500，每条命中行文本截断到 500 字符。跳过二进制文件、超过 10 MiB 的文件、软链接与特殊文件并计入 skipped_files；不搜索隐藏文件、敏感文件与云端同步排除名单名字；不跟随软链接；不做换行归一化；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "1c624b20f6e1ac7b23831f8443fc69731fe5aad1eb5b9395cdc33adbcb109c2b"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
       "key" : "tool.description.isTradingDay",
       "request" : {
         "name" : "tool.description.isTradingDay",
@@ -1626,6 +1779,23 @@
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
             "sourceSha256" : "65f03cc7b565d6db0ec05b51351fb38da2908520aa22e023ac08ce77ba47ab14"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.listFiles",
+      "request" : {
+        "name" : "tool.description.listFiles",
+        "initialVersion" : {
+          "body" : "列出沙箱目录内容或按文件名匹配。path 可写 /sandbox/workspace/...（可读写工作区）、/sandbox/skills/...（只读技能目录）、/sandbox/input/<根名>/...（只读输入数据）或相对路径（按工作区根解析）。pattern 为文件名通配，如 *.csv；recursive 为是否递归；max_entries 默认 200、上限 2000。不返回也不匹配隐藏文件、敏感文件与云端同步排除名单名字（.git、.env、node_modules、tmp、*.log 等）；不跟随、不列出软链接与特殊文件。单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "a2df56035e18a1d7c7bd762eee0527d9820f3a220ac63fe9dd96fcfb73fafe27"
           }
         }
       }
@@ -1745,6 +1915,23 @@
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
             "sourceSha256" : "e5cbdd1922dd63de1566ef1676cfc692b04a6d472c0cf2c023d3818ffc1fae8b"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.readFile",
+      "request" : {
+        "name" : "tool.description.readFile",
+        "initialVersion" : {
+          "body" : "按行分页读取沙箱文本文件。path 规则同 listFiles：/sandbox/workspace/... 可读写，/sandbox/skills/... 与 /sandbox/input/<根名>/... 只读。offset 为起始行（默认 1），limit 为行数（默认 200、上限 2000）；超长行用 byteOffset 在行内续读。返回 text、next_offset、next_byte_offset、truncated、line_truncated、size_bytes，单次最多返回 20 万字符，超出按 next_offset 继续读取。只接受 UTF-8 文本，二进制文件请用 executePython 处理；不做换行归一化（CRLF 原样保留）；不跟随软链接；只读目录不可写入；单文件与工作区总量上限 30 MiB。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "6cc4f6c5a3d83bf49d369c1136e476ad954d160f1caa5cc3d0e4bcea237f0934"
           }
         }
       }
@@ -1898,6 +2085,23 @@
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
             "sourceSha256" : "3f3dbce41422e3ffe80d96628b777ae4bf781749329862cce0df0dbaf19fe5dc"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.writeFile",
+      "request" : {
+        "name" : "tool.description.writeFile",
+        "initialVersion" : {
+          "body" : "新建或覆盖写入沙箱工作区文本文件（/sandbox/workspace/... 或相对路径）。只读目录 /sandbox/skills/... 与 /sandbox/input/... 不允许写入；隐藏文件、敏感文件与云端同步排除名单名字（.git、.env、node_modules、tmp、*.log 等）不允许创建；不跟随软链接；不做换行归一化；单文件与工作区总量上限 30 MiB。内容会按 UTF-8 编码分块上传并在结束时校验摘要。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "4e1e3b6c2271d8afd3d89d8d93fc73c99423c1d1a28d3b8c857f9908caeee09c"
           }
         }
       }

@@ -1,5 +1,6 @@
 package world.willfrog.agentlangchain.execution;
 
+import world.willfrog.agentlangchain.support.LegacyRunPermissionFixture;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.service.tool.ToolExecutor;
@@ -177,6 +178,7 @@ class LangchainNodeToolDispatcherTraceDetailTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        LegacyRunPermissionFixture.install(router);
         ReflectionTestUtils.setField(router, "runTraceDetailWriter", writer);
         ReflectionTestUtils.setField(router, "toolSummaryRefinerCoordinator", refiner);
         ToolRouterToolExecutor routerExecutor = new ToolRouterToolExecutor(router, objectMapper,

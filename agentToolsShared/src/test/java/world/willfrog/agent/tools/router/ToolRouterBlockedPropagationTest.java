@@ -150,6 +150,7 @@ class ToolRouterBlockedPropagationTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         ReflectionTestUtils.setField(router, "toolWeightedLimitService", limitService);
         ReflectionTestUtils.setField(router, "budgetService", null);
         ReflectionTestUtils.setField(router, "localConfigLoader", null);

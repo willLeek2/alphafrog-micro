@@ -96,7 +96,11 @@ class LangchainRunReadServiceTest {
             dataAnalysisSerializer,
             finalizationService,
             userDao,
-            userCapabilityResolver);
+            userCapabilityResolver,
+            mock(world.willfrog.agent.platform.mapper.AgentRunLlmCallCostMapper.class),
+            mock(world.willfrog.agent.platform.mapper.AgentRunEventMapper.class),
+            mock(world.willfrog.agent.platform.experiment.AgentExperimentClient.class,
+                    org.mockito.Mockito.withSettings().mockMaker("mock-maker-inline")));
 
     @BeforeEach
     void stubDataAnalysisQuery() {

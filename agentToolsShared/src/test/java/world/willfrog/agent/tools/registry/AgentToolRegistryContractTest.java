@@ -20,10 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AgentToolRegistryContractTest {
 
     @Test
-    void declaredToolNames_hasExactly31UniqueNames() {
+    void declaredToolNames_hasExactly37UniqueNames() {
         Set<String> names = AgentToolRegistry.declaredToolNames();
-        assertEquals(31, names.size(), "生产声明面应保持 31 个工具名");
-        assertEquals(31, names.stream().distinct().count(), "工具名必须唯一");
+        assertEquals(37, names.size(), "生产声明面应保持 37 个工具名（基线 31 + 技能形态六项文件工具）");
+        assertEquals(37, names.stream().distinct().count(), "工具名必须唯一");
     }
 
     @Test
@@ -208,6 +208,8 @@ class AgentToolRegistryContractTest {
                 AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.ADJ_FACTOR));
         assertEquals(Set.of("ragSearch", "loadDocument"),
                 AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.SMART_RETRIEVAL));
+        assertEquals(Set.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles"),
+                AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.SKILL_WORKSPACE));
     }
 
     @Test
@@ -286,7 +288,10 @@ class AgentToolRegistryContractTest {
                 "getFinancialReport",
                 "queryDataset",
                 "queryMarketDb",
-                "getUsMarketNews"
+                "getUsMarketNews",
+                "writeFile",
+                "editFile",
+                "deleteFile"
         );
         assertEquals(expected, AgentToolRegistry.namesRepeatGuarded());
     }
@@ -295,10 +300,10 @@ class AgentToolRegistryContractTest {
     void retrySafety_matchesFrozenGroundTruth() {
         assertEquals(Set.of("executePython", "queryDataset", "queryMarketDb"),
                 AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.IDEMPOTENT));
-        assertEquals(Set.of("spawnSubAgent", "promoteDatasetToPlatform"),
+        assertEquals(Set.of("spawnSubAgent", "promoteDatasetToPlatform", "writeFile", "editFile", "deleteFile"),
                 AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.UNSAFE));
-        assertEquals(26, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
-                "其余 26 个工具为 READ_ONLY");
+        assertEquals(29, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
+                "其余 29 个工具为 READ_ONLY");
     }
 
     @Test
@@ -375,9 +380,15 @@ class AgentToolRegistryContractTest {
                 Map.entry("listMyData", "查看我的数据"),
                 Map.entry("promoteDatasetToPlatform", "数据集转存平台"),
                 Map.entry("spawnSubAgent", "派发子任务"),
-                Map.entry("waitForSubAgent", "等待子任务")
+                Map.entry("waitForSubAgent", "等待子任务"),
+                Map.entry("listFiles", "列出文件"),
+                Map.entry("readFile", "读取文件"),
+                Map.entry("writeFile", "写入文件"),
+                Map.entry("editFile", "替换文件文本"),
+                Map.entry("deleteFile", "删除文件"),
+                Map.entry("grepFiles", "检索文件内容")
         );
-        assertEquals(31, expected.size(), "冻结表应覆盖 31 个内置工具");
+        assertEquals(37, expected.size(), "冻结表应覆盖 37 个内置工具");
         assertEquals(AgentToolRegistry.declaredToolNames(), expected.keySet(), "冻结表工具名应与声明面一致");
 
         Set<String> seenDisplayNames = new java.util.HashSet<>();
@@ -392,7 +403,7 @@ class AgentToolRegistryContractTest {
             assertEquals(displayName, AgentToolRegistry.displayName(declaration.name()));
             assertEquals(displayName, AgentToolRegistry.findDisplayName(declaration.name()).orElse(null));
         }
-        assertEquals(31, seenDisplayNames.size(), "31 个内置工具应各有不同的中文短名");
+        assertEquals(37, seenDisplayNames.size(), "37 个内置工具应各有不同的中文短名");
     }
 
     @Test

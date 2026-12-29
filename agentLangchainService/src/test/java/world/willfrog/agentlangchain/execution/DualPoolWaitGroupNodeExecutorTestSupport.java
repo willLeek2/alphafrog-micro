@@ -179,6 +179,44 @@ abstract class DualPoolWaitGroupNodeExecutorTestSupport {
                 pythonRepair);
     }
 
+    static final String DIRECT_NODE_ID = "__dual_pool_direct__";
+
+    JsonNode directPayload(int toolCallsUsed) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("kind", "DIRECT_LOOP");
+        payload.put("workflow", "direct");
+        payload.put("toolCallsUsed", toolCallsUsed);
+        return payload;
+    }
+
+    static NodeWorkItemIdentity directIdentity(int segmentSequence) {
+        return new NodeWorkItemIdentity(RUN_ID, GENERATION, DIRECT_NODE_ID, 0, segmentSequence);
+    }
+
+    DualPoolWaitGroupNodeExecutor.SegmentExecution directSegment(NodeWorkItemIdentity identity,
+                                                                 JsonNode payload,
+                                                                 List<ToolSpecification> specifications) {
+        return DualPoolWaitGroupNodeExecutor.SegmentExecution.direct(identity,
+                new NodeWorkItemVersions(0L, 0L, 1), CLAIMANT,
+                request(world.willfrog.agentlangchain.support.LangchainTestFixtures.archivedNodeModel(model),
+                        null, specifications),
+                payload);
+    }
+
+    DualPoolWaitGroupNodeExecutor.SegmentExecution firstDirectSegment(List<ToolSpecification> specifications) {
+        return directSegment(directIdentity(0), directPayload(0), specifications);
+    }
+
+    JsonNode directNextPayload(int previousSegment, int groupTurn) {
+        try {
+            String json = store.nextSegmentPayload(new WaitGroupIdentity(
+                    directIdentity(previousSegment), groupTurn));
+            return objectMapper.readTree(json);
+        } catch (Exception e) {
+            throw new IllegalStateException("direct 下一段载荷无法解析", e);
+        }
+    }
+
     /** 协调回合写进首段的载荷：工具调用累计 2 次，表示这个 Run 前面的节点已经用过两次工具。 */
     JsonNode startPayload() {
         ObjectNode payload = objectMapper.createObjectNode();

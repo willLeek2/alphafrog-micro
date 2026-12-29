@@ -19,6 +19,7 @@ import world.willfrog.agent.platform.coordination.RunCoordinationDeferReason;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.form.RootFormLock;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
 import world.willfrog.agent.platform.lease.RunServiceLease;
 import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
@@ -86,8 +87,10 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private static final String KIND_PLANNING = "PLANNING";
     private static final String KIND_TODO = "TODO";
     private static final String KIND_FINAL_ANSWER = "FINAL_ANSWER";
+    private static final String KIND_DIRECT_LOOP = "DIRECT_LOOP";
     private static final String PLANNING_NODE_ID = "__dual_pool_planning__";
     private static final String FINAL_ANSWER_NODE_ID = "__dual_pool_final_answer__";
+    private static final String DIRECT_NODE_ID = "__dual_pool_direct__";
     private static final int INITIAL_ATTEMPT = 0;
     private static final int INITIAL_SEGMENT = 0;
     private static final int RUN_LOCK_STRIPES = 256;
@@ -404,13 +407,22 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             return;
         }
         AgentRunStatus status = run.getStatus();
+        boolean directPlanning = isDirectPlanning(run);
         if (status == AgentRunStatus.RECEIVED) {
-            ensurePlanningWorkItem(run, turn);
+            if (directPlanning) {
+                ensureDirectLoopWorkItem(run, turn);
+            } else {
+                ensurePlanningWorkItem(run, turn);
+            }
             return;
         }
         if (status == AgentRunStatus.EXECUTING) {
             try {
-                advanceExecutingRun(run, turn);
+                if (directPlanning) {
+                    advanceDirectRun(run, turn);
+                } else {
+                    advanceExecutingRun(run, turn);
+                }
             } catch (RuntimeException e) {
                 // 冻结 Plan 损坏、结构不合法或模式判定失败时，不能只让 dispatcher 记日志后
                 // 把 Run 永久留在 EXECUTING。把协调异常转成同一套持久失败收尾。
@@ -483,6 +495,238 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         payload.put("workflow", "PENDING_PLAN");
         createAndHint(identity, 0L, value(run.getRunControlVersion()), payload,
                 run.getSchedulerVersion(), turn);
+    }
+
+    /** 读取根运行锁定的执行路径：direct 才走单循环直接执行；读取失败或没有锁定按 planned 处理。 */
+    private boolean isDirectPlanning(AgentRun run) {
+        if (run == null || run.getExt() == null || run.getExt().isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode ext = objectMapper.readTree(run.getExt());
+            return RootFormLock.isDirectPlanning(ext);
+        } catch (Exception failure) {
+            return false;
+        }
+    }
+
+    /**
+     * direct 运行的首个工作项：与规划工作项相同的代际推进、所有权与新增节点限制，
+     * 但不创建 PLANNING 工作项，直接创建 DIRECT_LOOP 分段。
+     */
+    private void ensureDirectLoopWorkItem(AgentRun run, CoordinationTurn turn) {
+        int expectedGeneration = run.getPlanGeneration() == null ? -1 : run.getPlanGeneration();
+        if (expectedGeneration >= 0) {
+            NodeWorkItem latestDirect = latestSegmentsByNode(run.getId(), expectedGeneration)
+                    .get(DIRECT_NODE_ID);
+            if (latestDirect != null && latestDirect.terminal()) {
+                // 首段在 RECEIVED 阶段失败时状态仍是 RECEIVED：交给协调收尾判断失败与终态，不再新建工作项。
+                advanceDirectRun(run, turn);
+                return;
+            }
+        }
+        List<NodeWorkItem> unfinished = workItemStore.listUnfinishedByRun(run.getId());
+        Optional<NodeWorkItem> existingDirect = unfinished.stream()
+                .filter(item -> DIRECT_NODE_ID.equals(item.getNodeId()))
+                .filter(item -> item.getPlanGeneration() != null
+                        && item.getPlanGeneration().equals(run.getPlanGeneration()))
+                .findFirst();
+        if (existingDirect.isPresent()) {
+            if (offerIfRunnable(existingDirect.get())) {
+                turn.served();
+            }
+            return;
+        }
+        for (NodeWorkItem old : unfinished) {
+            workItemStore.markStale(old.identity(), value(old.getContextVersion()),
+                    value(old.getRunControlVersion()), "new_plan_generation");
+        }
+        ServiceOwnershipFence fence = ownershipFence(run.getId());
+        if (fence == null) {
+            log.warn("没有服务所有权凭据，不开新计划: runId={}", run.getId());
+            return;
+        }
+        int observedWorkItemGeneration = workItemStore.maxPlanGenerationByRun(run.getId());
+        int generation;
+        if (expectedGeneration > observedWorkItemGeneration) {
+            generation = expectedGeneration;
+        } else {
+            Integer advanced = runMapper.advancePlanGeneration(
+                    run.getId(), run.getUserId(), AgentRunStatus.RECEIVED,
+                    expectedGeneration, observedWorkItemGeneration,
+                    fence.ownerInstanceId(), fence.fencingToken());
+            if (advanced == null) {
+                return;
+            }
+            generation = advanced;
+        }
+        if (newNodesAllowed(run.getId(), turn) == 0) {
+            return;
+        }
+        NodeWorkItemIdentity identity = identity(run.getId(), generation, DIRECT_NODE_ID);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("kind", KIND_DIRECT_LOOP);
+        payload.put("workflow", "direct");
+        createAndHint(identity, 0L, value(run.getRunControlVersion()), payload,
+                run.getSchedulerVersion(), turn);
+    }
+
+    /**
+     * direct 运行的协调推进：最新 DIRECT_LOOP 分段决定下一步——未终结则投递可领取分段；
+     * 挂起成功但未完成的已提交分段绝不判失败；非挂起的失败收尾写终态；成功则写完成结果。
+     */
+    private void advanceDirectRun(AgentRun run, CoordinationTurn turn) {
+        int generation = run.getPlanGeneration() == null ? -1 : run.getPlanGeneration();
+        if (generation < 0) {
+            persistDirectInfrastructureFailure(run, "dual_pool_plan_generation_missing", null, 0);
+            return;
+        }
+        Map<String, NodeWorkItem> latestSegments = latestSegmentsByNode(run.getId(), generation);
+        NodeWorkItem latest = latestSegments.get(DIRECT_NODE_ID);
+        if (latest == null) {
+            persistDirectInfrastructureFailure(run, "dual_pool_direct_work_item_missing", null, 0);
+            return;
+        }
+        if (!latest.terminal()) {
+            if (offerIfRunnable(latest)) {
+                turn.served();
+            }
+            return;
+        }
+        if (latest.stateEnum() == NodeWorkItemState.RESULT_COMMITTED
+                && !segmentSuccess(latest)
+                && segmentSuspended(latest)) {
+            // 这一段把整组工具交了出去，节点并没有失败：下一分段已生成则可领取，
+            // 尚未可见时等待下一轮协调，绝不写 FAILED。
+            offerIfRunnable(latest);
+            turn.served();
+            return;
+        }
+        if (latest.stateEnum() == NodeWorkItemState.RESULT_COMMITTED && segmentSuccess(latest)) {
+            JsonNode result = segmentResult(latest);
+            String finalAnswer = result.path("finalAnswer").asText("");
+            if (finalAnswer.isBlank()) {
+                finalAnswer = result.path("output").asText("");
+            }
+            persistDirectWorkflowResult(run, finalAnswer.trim(), directToolCallsUsed(latest));
+            return;
+        }
+        persistDirectInfrastructureFailure(run, segmentFailure(latest, "dual_pool_direct_failed"),
+                segmentFailureMetadata(latest), directToolCallsUsed(latest));
+    }
+
+    /** direct 运行最新分段已用掉的工具调用次数：先读结果补丁，读不到再看节点循环检查点。 */
+    private int directToolCallsUsed(NodeWorkItem latestSegment) {
+        if (latestSegment == null || latestSegment.getPayloadJson() == null) {
+            return 0;
+        }
+        JsonNode root;
+        try {
+            root = objectMapper.readTree(latestSegment.getPayloadJson());
+        } catch (Exception e) {
+            throw new IllegalStateException("dual_pool_segment_result_decode_failed", e);
+        }
+        JsonNode result = root.path("segmentResult");
+        if (result.isObject() && result.has("toolCallsUsed")) {
+            return result.path("toolCallsUsed").asInt(0);
+        }
+        return root.path("nodeLoopCheckpoint").path("toolCallsUsed").asInt(0);
+    }
+
+    /**
+     * direct 运行的成功收尾：用最小空计划重建上下文，按既有双池完成出口写终态、事件与消息。
+     */
+    private void persistDirectWorkflowResult(AgentRun run, String finalAnswer, int toolCallsUsed) {
+        LangchainLinearRunPipelineImpl.DualPoolNodeContext context = null;
+        try {
+            context = dualPoolRunContext.rebuildDualPoolNodeContext(run.getId());
+            if (context == null) {
+                AgentRun latest = runMapper.findById(run.getId());
+                if (latest != null && isTerminal(latest.getStatus())) {
+                    releaseRun(run.getId());
+                }
+                return;
+            }
+            boolean durable = dualPoolRunContext.persistDualPoolWorkflowResult(context,
+                    LangchainWorkflowResult.builder()
+                            .success(true)
+                            .finalAnswer(finalAnswer)
+                            .plan(context.plan())
+                            .completedTodos(List.of())
+                            .toolCallsUsed(toolCallsUsed)
+                            .build());
+            if (durable || terminalNow(run.getId())) {
+                releaseRun(run.getId());
+            }
+        } catch (Exception e) {
+            log.error("direct 成功结果接入失败: runId={} reason={}", run.getId(), e.getMessage(), e);
+        } finally {
+            dualPoolRunContext.clearDualPoolNodeContext(run.getId());
+        }
+    }
+
+    /**
+     * direct 运行的失败收尾：写终态前先重读运行状态，已是终态（例如 EXECUTING 阶段
+     * publishFailure 已写 FAILED）只释放占用、不再重复写终态；RECEIVED 阶段由这里写终态。
+     */
+    private void persistDirectInfrastructureFailure(AgentRun run,
+                                                    String reason,
+                                                    Map<String, Object> failureMetadata,
+                                                    int toolCallsUsed) {
+        if (run == null) {
+            return;
+        }
+        AgentRun latest = runMapper.findById(run.getId());
+        if (latest == null) {
+            return;
+        }
+        if (isTerminal(latest.getStatus())) {
+            releaseRun(run.getId());
+            return;
+        }
+        if (latest.getStatus() != AgentRunStatus.RECEIVED && latest.getStatus() != AgentRunStatus.EXECUTING) {
+            log.warn("direct 失败收尾跳过：运行状态不是 RECEIVED 或 EXECUTING: runId={} status={}",
+                    run.getId(), latest.getStatus());
+            return;
+        }
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        if (failureMetadata != null) {
+            metadata.putAll(failureMetadata);
+        }
+        metadata.put("tool_calls_used", toolCallsUsed);
+        try {
+            boolean durable;
+            if (latest.getStatus() == AgentRunStatus.RECEIVED) {
+                durable = dualPoolRunContext.persistDualPoolFailureWithoutPlan(
+                        latest, reason, metadata, toolCallsUsed, AgentRunStatus.RECEIVED);
+            } else {
+                LangchainLinearRunPipelineImpl.DualPoolNodeContext context =
+                        dualPoolRunContext.rebuildDualPoolNodeContextForFailure(latest.getId());
+                if (context == null) {
+                    durable = dualPoolRunContext.persistDualPoolFailureWithoutPlan(
+                            latest, reason, metadata, toolCallsUsed);
+                } else {
+                    durable = dualPoolRunContext.persistDualPoolWorkflowResult(context,
+                            LangchainWorkflowResult.builder()
+                                    .success(false)
+                                    .failureReason(reason)
+                                    .failureMetadata(metadata)
+                                    .plan(context.plan())
+                                    .completedTodos(List.of())
+                                    .toolCallsUsed(toolCallsUsed)
+                                    .build());
+                }
+            }
+            if (durable || terminalNow(run.getId())) {
+                if (cancelUnfinished(run.getId(), "run_failed")) {
+                    releaseRun(run.getId());
+                }
+            }
+        } catch (Exception e) {
+            log.error("direct 失败结果接入失败: runId={} reason={}", run.getId(), reason, e);
+        } finally {
+            dualPoolRunContext.clearDualPoolNodeContext(run.getId());
+        }
     }
 
     private void advanceExecutingRun(AgentRun run, CoordinationTurn turn) {
@@ -944,13 +1188,19 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             return;
         }
         boolean planning = PLANNING_NODE_ID.equals(identity.nodeId());
+        boolean directLoop = DIRECT_NODE_ID.equals(identity.nodeId());
+        boolean statusAllowed = planning
+                ? run != null && run.getStatus() == AgentRunStatus.RECEIVED
+                : directLoop
+                    ? run != null && (run.getStatus() == AgentRunStatus.EXECUTING
+                            || (run.getStatus() == AgentRunStatus.RECEIVED && identity.segmentSequence() == 0))
+                    : run != null && run.getStatus() == AgentRunStatus.EXECUTING;
         if (run == null || !schedulerVersionPolicy.isDualPoolFamily(run)
                 || run.getPlanGeneration() == null
                 || run.getPlanGeneration() != identity.planGeneration()
                 || run.getRunControlVersion() == null
                 || run.getRunControlVersion() != value(item.getRunControlVersion())
-                || (planning && run.getStatus() != AgentRunStatus.RECEIVED)
-                || (!planning && run.getStatus() != AgentRunStatus.EXECUTING)) {
+                || !statusAllowed) {
             // 计划代际或 Run 状态已经变化：旧提示不得领取。协调回合会把旧行标为 STALE/CANCELED。
             return;
         }
@@ -1040,6 +1290,16 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                         return;
                     }
                     resultPatch = waitGroupPatch.get();
+                } else if (KIND_DIRECT_LOOP.equals(kind)) {
+                    if (!waitGroupVersion) {
+                        throw new IllegalStateException("dual_pool_direct_requires_wait_group_version");
+                    }
+                    Optional<Map<String, Object>> directPatch =
+                            executeDirectSegment(identity, submitted, payload);
+                    if (directPatch.isEmpty()) {
+                        return;
+                    }
+                    resultPatch = directPatch.get();
                 } else {
                     resultPatch = switch (kind) {
                         case KIND_PLANNING -> executePlanning(identity.runId());
@@ -1243,6 +1503,71 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         DualPoolWaitGroupNodeExecutor.Outcome.NotOwned notOwned =
                 (DualPoolWaitGroupNodeExecutor.Outcome.NotOwned) outcome;
         log.warn("节点分段已经不在本 Worker 手里，没有提交任何结果：segment={} detail={}",
+                identity.describe(), notOwned.detail());
+        return Optional.empty();
+    }
+
+    /**
+     * 单循环直接执行分段：与待办节点分段共用模型与工具循环，但不带待办上下文、不发节点事件，
+     * 不做修复回合判定。返回空表示这一段把整组工具交了出去或已不在本 Worker 手里。
+     */
+    private Optional<Map<String, Object>> executeDirectSegment(NodeWorkItemIdentity identity,
+                                                               NodeWorkItemVersions versions,
+                                                               JsonNode payload) throws Exception {
+        var terminalBlock = waitGroupNodeExecutor.resumeSendBlock(identity, payload);
+        if (terminalBlock != null) {
+            var failure = LangchainTodoNodeResult.failure(terminalBlock.code(),
+                    world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks.failureMetadata(terminalBlock));
+            var checkpoint = NodeSegmentCheckpoint.read(payload);
+            failure.setToolCallsUsed(checkpoint == null ? 0 : checkpoint.toolCallsUsed());
+            return Optional.of(nodeResultPatch(KIND_DIRECT_LOOP, failure,
+                    payload.path("toolCallsUsed").asInt(0) + failure.getToolCallsUsed()));
+        }
+        if (identity.segmentSequence() == 0) {
+            AgentRun current = runMapper.findById(identity.runId());
+            if (current != null && current.getStatus() == AgentRunStatus.RECEIVED) {
+                if (!dualPoolRunContext.prepareDualPoolDirectRun(current)) {
+                    AgentRun latest = runMapper.findById(identity.runId());
+                    String reason = latest != null && latest.getLastError() != null
+                            && !latest.getLastError().isBlank()
+                            ? latest.getLastError() : "dual_pool_direct_prepare_failed";
+                    var failure = LangchainTodoNodeResult.failure(reason);
+                    failure.setToolCallsUsed(0);
+                    return Optional.of(nodeResultPatch(KIND_DIRECT_LOOP, failure,
+                            payload.path("toolCallsUsed").asInt(0)));
+                }
+            }
+        }
+        LangchainLinearRunPipelineImpl.DualPoolNodeContext context =
+                dualPoolRunContext.rebuildDualPoolNodeContext(identity.runId());
+        if (context == null) {
+            throw new IllegalStateException("dual_pool_run_not_executing");
+        }
+        AgentContext.setPhase("direct_execution");
+        AgentContext.setStage("direct_loop");
+        AgentContext.setWorkflow("direct");
+        AgentContext.setWebSearchEnabled(
+                Boolean.TRUE.equals(context.workflowRequest().getWebSearchEnabled()));
+        AgentContext.setWebSearchSources(context.workflowRequest().getWebSearchSources());
+        AgentContext.setSmartRetrievalEnabled(
+                Boolean.TRUE.equals(context.workflowRequest().getSmartRetrievalEnabled()));
+        AgentContext.setRetrievalSources(context.workflowRequest().getRetrievalSources());
+        AgentContext.setMarketQueryVisible(
+                Boolean.TRUE.equals(context.workflowRequest().getMarketQueryVisible()));
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = waitGroupNodeExecutor.executeSegment(
+                DualPoolWaitGroupNodeExecutor.SegmentExecution.direct(
+                        identity, versions, claimant, context.workflowRequest(), payload));
+        if (outcome instanceof DualPoolWaitGroupNodeExecutor.Outcome.Completed completedOutcome) {
+            return Optional.of(completedOutcome.resultPatch());
+        }
+        if (outcome instanceof DualPoolWaitGroupNodeExecutor.Outcome.Suspended suspended) {
+            log.info("direct 分段把整组工具交了出去：segment={} group={} turn={} members={}",
+                    identity.describe(), suspended.groupId(), suspended.modelTurn(), suspended.memberCount());
+            return Optional.empty();
+        }
+        DualPoolWaitGroupNodeExecutor.Outcome.NotOwned notOwned =
+                (DualPoolWaitGroupNodeExecutor.Outcome.NotOwned) outcome;
+        log.warn("direct 分段已经不在本 Worker 手里，没有提交任何结果：segment={} detail={}",
                 identity.describe(), notOwned.detail());
         return Optional.empty();
     }

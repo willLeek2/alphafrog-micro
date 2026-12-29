@@ -82,4 +82,43 @@
         WHERE record_id = #{recordId}
         LIMIT 1
     </select>
+
+    <resultMap id="AgentRunLlmCallCostTreeAggregateResultMap"
+               type="world.willfrog.agent.platform.entity.AgentRunLlmCallCostTreeAggregate">
+        <result property="inputTokens" column="input_tokens"/>
+        <result property="outputTokens" column="output_tokens"/>
+        <result property="cachedTokens" column="cached_tokens"/>
+        <result property="costAmount" column="cost_amount"/>
+        <result property="providerActualCost" column="provider_actual_cost"/>
+        <result property="providerCacheDiscount" column="provider_cache_discount"/>
+        <result property="turns" column="turns"/>
+        <result property="abnormalBillingCount" column="abnormal_billing_count"/>
+        <result property="llmCallFailureCount" column="llm_call_failure_count"/>
+    </resultMap>
+
+    <!-- 根运行范围：根运行自身与 alphafrog_agent_run_child_intent.root_run_id 指向它的子运行。 -->
+    <sql id="runTreeScope">
+        (run_id = #{rootRunId}
+         OR run_id IN (SELECT child_run_id FROM alphafrog_agent_run_child_intent WHERE root_run_id = #{rootRunId}))
+    </sql>
+
+    <select id="countByRunTree" resultType="long">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_llm_call_cost
+        WHERE <include refid="runTreeScope"/>
+    </select>
+
+    <select id="sumCostByRunTree" resultMap="AgentRunLlmCallCostTreeAggregateResultMap">
+        SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+               COALESCE(SUM(COALESCE(cost_amount, 0)), 0) AS cost_amount,
+               COALESCE(SUM(COALESCE(provider_actual_cost, 0)), 0) AS provider_actual_cost,
+               COALESCE(SUM(COALESCE(provider_cache_discount, 0)), 0) AS provider_cache_discount,
+               COUNT(*) AS turns,
+               COUNT(*) FILTER (WHERE billing_status &lt;&gt; 'OK') AS abnormal_billing_count,
+               COUNT(*) FILTER (WHERE billing_status IN ('PROVIDER_ERROR', 'TIMEOUT')) AS llm_call_failure_count
+        FROM alphafrog_agent_run_llm_call_cost
+        WHERE <include refid="runTreeScope"/>
+    </select>
 </mapper>

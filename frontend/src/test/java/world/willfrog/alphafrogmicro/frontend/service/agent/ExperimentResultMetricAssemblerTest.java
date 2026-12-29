@@ -25,12 +25,14 @@ import static org.mockito.Mockito.when;
 class ExperimentResultMetricAssemblerTest {
 
     private AgentDubboService runs;
+    private AgentAuthSupport authSupport;
     private ExperimentResultMetricAssembler assembler;
 
     @BeforeEach
     void setUp() {
         runs = mock(AgentDubboService.class);
-        assembler = new ExperimentResultMetricAssembler(mock(AgentAuthSupport.class));
+        authSupport = mock(AgentAuthSupport.class);
+        assembler = new ExperimentResultMetricAssembler(authSupport);
         ReflectionTestUtils.setField(assembler, "runs", runs);
     }
 
@@ -104,6 +106,107 @@ class ExperimentResultMetricAssemblerTest {
         assertEquals(1, metrics.size());
         assertEquals(false, metrics.get("r1").signedIn());
         verify(runs, never()).batchGetRunMetrics(any());
+    }
+
+    @Test
+    void loadsNewMetricsFieldsAndScoreLabelFromBatchItem() {
+        when(runs.batchGetRunMetrics(any(BatchGetRunMetricsRequest.class))).thenReturn(
+                BatchGetRunMetricsResponse.newBuilder()
+                        .addItems(AgentRunMetricsItem.newBuilder()
+                                .setId("r1").setFound(true).setStatus("COMPLETED")
+                                .setStartedAt("2026-12-01T01:00:00Z")
+                                .setCompletedAt("2026-12-01T01:05:00Z")
+                                .setTotalCost(0.12).setHasTotalCost(true)
+                                .setInputTokens(100).setOutputTokens(50).setCachedTokens(20)
+                                .setCostAmount(0.11).setProviderActualCost(0.10)
+                                .setProviderCacheDiscount(0.01)
+                                .setAbnormalBillingCount(2).setHasAbnormalBilling(true)
+                                .setTurns(3).setCallFailureCount(4)
+                                .setLlmCallFailureCount(1).setToolCallFailureCount(3)
+                                .setJudgeScore(87.5).setHasJudgeScore(true)
+                                .setJudgeMaxScore(100).setScoreLabel("87.5/100")
+                                .build())
+                        .build());
+
+        ExperimentResultMetricAssembler.RootRunMetrics own =
+                assembler.loadByRoots(caller("u1", false), List.of("r1")).get("r1");
+
+        assertEquals(100L, own.inputTokens());
+        assertEquals(50L, own.outputTokens());
+        assertEquals(20L, own.cachedTokens());
+        assertEquals(0.11, own.costAmount());
+        assertEquals(0.10, own.providerActualCost());
+        assertEquals(0.01, own.providerCacheDiscount());
+        assertEquals(2, own.abnormalBillingCount());
+        assertEquals(true, own.hasAbnormalBilling());
+        assertEquals(3, own.turns());
+        assertEquals(4, own.callFailureCount());
+        assertEquals(1, own.llmCallFailureCount());
+        assertEquals(3, own.toolCallFailureCount());
+        assertEquals(87.5, own.judgeScore());
+        assertEquals(100.0, own.judgeMaxScore());
+        assertEquals("87.5/100", own.scoreLabel());
+    }
+
+    @Test
+    void zeroTurnsLeavesNewCostFieldsNullAndFallsBackToUnrated() {
+        when(runs.batchGetRunMetrics(any(BatchGetRunMetricsRequest.class))).thenReturn(
+                BatchGetRunMetricsResponse.newBuilder()
+                        .addItems(AgentRunMetricsItem.newBuilder()
+                                .setId("r1").setFound(true).setStatus("COMPLETED")
+                                .build())
+                        .build());
+
+        ExperimentResultMetricAssembler.RootRunMetrics own =
+                assembler.loadByRoots(caller("u1", false), List.of("r1")).get("r1");
+
+        assertEquals(ExperimentResultMetricAssembler.UNRATED, own.scoreLabel());
+        assertNull(own.inputTokens());
+        assertNull(own.outputTokens());
+        assertNull(own.cachedTokens());
+        assertNull(own.costAmount());
+        assertNull(own.providerActualCost());
+        assertNull(own.providerCacheDiscount());
+        assertNull(own.abnormalBillingCount());
+        assertNull(own.hasAbnormalBilling());
+        assertNull(own.turns());
+        assertNull(own.callFailureCount());
+        assertNull(own.llmCallFailureCount());
+        assertNull(own.toolCallFailureCount());
+        assertNull(own.judgeScore());
+        assertNull(own.judgeMaxScore());
+    }
+
+    @Test
+    void readOneUsesBatchPathAndKeepsBlankAndUnsignedShortCircuits() {
+        when(runs.batchGetRunMetrics(any(BatchGetRunMetricsRequest.class))).thenReturn(
+                BatchGetRunMetricsResponse.newBuilder()
+                        .addItems(foundItem("r1", "COMPLETED", "2026-12-01T01:00:00Z",
+                                "2026-12-01T01:05:00Z", 0.25))
+                        .build());
+        when(authSupport.resolve(any())).thenReturn(caller("u1", false));
+
+        ExperimentResultMetricAssembler.RootRunMetrics loaded =
+                assembler.loadByRoot(mock(org.springframework.security.core.Authentication.class), "r1");
+        assertEquals("COMPLETED", loaded.status());
+        assertEquals(0.25, loaded.totalCost());
+        assertTrue(loaded.signedIn());
+        verify(runs, times(1)).batchGetRunMetrics(any(BatchGetRunMetricsRequest.class));
+        verify(runs, never()).getRun(any());
+        verify(runs, never()).getRunCost(any());
+
+        ExperimentResultMetricAssembler.RootRunMetrics blank =
+                assembler.loadByRoot(mock(org.springframework.security.core.Authentication.class), "  ");
+        assertNull(blank.status());
+        assertTrue(blank.signedIn());
+
+        when(authSupport.resolve(any())).thenReturn(
+                new AgentAuthSupport.AgentAuthContext(null, null, false, false, null));
+        ExperimentResultMetricAssembler.RootRunMetrics unsigned =
+                assembler.loadByRoot(mock(org.springframework.security.core.Authentication.class), "r1");
+        assertNull(unsigned.status());
+        assertTrue(!unsigned.signedIn());
+        verify(runs, times(1)).batchGetRunMetrics(any(BatchGetRunMetricsRequest.class));
     }
 
     private static AgentAuthSupport.AgentAuthContext caller(String userId, boolean admin) {

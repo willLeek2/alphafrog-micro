@@ -256,15 +256,19 @@ class ToolRouterThrottleRejectionContractTest {
     }
 
     @Test
-    void cacheScope_noUserNoRun_blankScopeForFailClosed() {
+    void cacheScope_noUserNoRun_permissionCheckFailsClosedBeforeCache() throws Exception {
         AgentContext.clear();
         ToolRouter router = createRouter(passingLimitService("getStockInfo"));
         stubCachePassthrough("getStockInfo");
 
-        router.invokeWithMeta("getStockInfo", Map.of("tsCode", "000001.SZ"));
+        ToolRouter.ToolInvocationResult result = router.invokeWithMeta("getStockInfo", Map.of("tsCode", "000001.SZ"));
 
-        // blank scope 交给缓存层 fail-closed；Router 自身不得改写为 global
-        assertEquals("", captureScopeFor("getStockInfo"));
+        // 没有运行上下文时读不到权限信息：权限二次校验失败关闭，不进入缓存层
+        assertEquals(false, result.isExecuted());
+        assertEquals("TOOL_PERMISSION_CHECK_UNAVAILABLE",
+                new com.fasterxml.jackson.databind.ObjectMapper().readTree(result.getOutput())
+                        .path("error").path("code").asText());
+        verify(cacheService, never()).executeWithCache(anyString(), any(), anyString(), any());
     }
 
     private ToolWeightedLimitService passingLimitService(String toolName) {
@@ -316,6 +320,7 @@ class ToolRouterThrottleRejectionContractTest {
                 meterRegistry,
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         // 非 final 依赖通过反射注入
         org.springframework.test.util.ReflectionTestUtils.setField(router, "toolWeightedLimitService", limitService);
         org.springframework.test.util.ReflectionTestUtils.setField(router, "budgetService", null);

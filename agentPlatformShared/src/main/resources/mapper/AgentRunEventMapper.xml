@@ -130,4 +130,37 @@
             )
     </select>
 
+    <!-- 按运行与事件类型读取事件（如技能文档已读事件）。 -->
+    <select id="listByRunIdAndType" resultMap="AgentRunEventResultMap">
+        SELECT id,
+               run_id,
+               seq,
+               event_type,
+               payload_json::text AS payload_json,
+               created_at
+        FROM alphafrog_agent_run_event
+        WHERE run_id = #{runId}
+          AND event_type = #{eventType}
+        ORDER BY seq ASC
+    </select>
+
+    <!-- 根树范围内工具调用失败次数：TOOL_CALL_FINISHED 且负载 success=false。 -->
+    <select id="countToolFailuresByRunIds" resultType="int">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_event
+        WHERE event_type = 'TOOL_CALL_FINISHED'
+          AND payload_json ->> 'success' = 'false'
+          AND (run_id = #{rootRunId}
+               OR run_id IN (SELECT child_run_id FROM alphafrog_agent_run_child_intent WHERE root_run_id = #{rootRunId}))
+    </select>
+
+    <!-- 根树范围内某类事件计数：根运行与 alphafrog_agent_run_child_intent.root_run_id 对应的子运行。 -->
+    <select id="countEventsByTypeForRootTree" resultType="int">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_event
+        WHERE event_type = #{eventType}
+          AND (run_id = #{rootRunId}
+               OR run_id IN (SELECT child_run_id FROM alphafrog_agent_run_child_intent WHERE root_run_id = #{rootRunId}))
+    </select>
+
 </mapper>

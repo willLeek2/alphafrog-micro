@@ -1,5 +1,6 @@
 package world.willfrog.agentlangchain.tools;
 
+import world.willfrog.agentlangchain.support.LegacyRunPermissionFixture;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -94,6 +95,7 @@ class CompactedToolSummaryConsistencyTest {
                 new ObjectMapper(),
                 new SimpleMeterRegistry(),
                 new StressTestProperties());
+        LegacyRunPermissionFixture.install(router);
 
         AgentRunEventService eventService = mock(AgentRunEventService.class);
         ToolRouterToolExecutor executor = new ToolRouterToolExecutor(router, new ObjectMapper(), eventService,

@@ -16,6 +16,7 @@ import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.agent.platform.channel.SourceSelectionValidator;
+import world.willfrog.agent.platform.form.FormExperimentCoordinator;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentCreditService;
@@ -116,6 +117,9 @@ public class AgentLangchainRunService {
         // 通过后把规范化后的来源写回 context_json，再创建 Run。
         String validatedContextJson = validateAndNormalizeSourceSelection(
                 request.getContextJson(), user, capabilities);
+        // 步骤 1：插入之前的纯本地参数校验——三个架构调试参数只能取「只给覆盖值」或
+        // 「实验编号与指定候选同时给出」两种组合，覆盖值必须是合法三元组；不写任何库。
+        FormExperimentCoordinator.validateCreateParams(validatedContextJson, objectMapper);
 
         LangchainLinearRunPipeline pipeline = linearRunPipelineProvider.getIfAvailable();
         AgentRun run = null;

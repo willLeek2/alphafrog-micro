@@ -76,6 +76,33 @@ final class LangchainTodoUserMessageBuilder {
         return PromptText.concat(parts);
     }
 
+    /**
+     * 单循环直接执行的用户消息：复用待办节点用户消息里不依赖待办的部分——阶段正文与能力说明、
+     * 动态上下文前缀、用户目标、可见工具清单与追问历史；不追加「当前任务」等待办专属段落。
+     */
+    static PromptText buildDirectUserPrompt(AgentPromptService promptService,
+                                            String userGoal,
+                                            PromptText dialogueContextPrompt,
+                                            List<ToolSpecification> toolSpecifications,
+                                            PromptText renderedToolCapabilities) {
+        List<PromptText> parts = new java.util.ArrayList<>();
+        parts.add(promptService.dagReactStageInstructionText(renderedToolCapabilities));
+        parts.add(PromptText.runtimeData("\n\n"));
+        parts.add(promptService.dynamicContextPrefixText());
+        StringBuilder facts = new StringBuilder("\n\n用户目标：").append(safe(userGoal)).append("\n\n");
+        Set<String> toolNames = resolveToolNames(toolSpecifications);
+        if (!toolNames.isEmpty()) facts.append("当前可用工具：").append(String.join(", ", toolNames)).append("\n\n");
+        if (hasDialogueContext(dialogueContextPrompt)) {
+            parts.add(PromptText.runtimeData(facts.toString()));
+            facts.setLength(0);
+            parts.add(PromptText.runtimeData("历史对话压缩内容：\n"));
+            parts.add(dialogueContextPrompt);
+            parts.add(PromptText.runtimeData("\n\n"));
+        }
+        parts.add(PromptText.runtimeData(facts.toString()));
+        return PromptText.concat(parts);
+    }
+
     /** 只呈现保存报告中的检查事实；执行规则由原根的阶段正文提供。 */
     static PromptText dependencyCheckFacts(PlanDependencyCheckReport report,
                                           Integer currentPlanGeneration, String todoId) {

@@ -76,6 +76,8 @@ from .backend_policy import InputStats, decide_backend, measure_inputs
 from .cloud.executor import run_in_cloud_sandbox
 from .cloud.settings import ALIYUN_IMAGE_PREFIX, load_cloud_settings
 from .archive_pack import reap_restore_staging_dirs
+from .file_ops import FileOpsService
+from .file_ops_http import build_file_ops_router
 from .security import (
     WorkspaceMount,
     reconcile_workspace_containers,
@@ -374,6 +376,43 @@ async def _release_workspace_after_completion(final_task: Task) -> None:
         workspace_deferrals.purge(request.workspace_id)
 
 
+# 文件写操作占用槽释放后的立即唤醒入口（方案 4.2、S10）。文件接口在线程里运行，
+# 通过事件循环线程安全地调度一次既有的 _readmit_workspace_head；事件循环尚未
+# 启动（导入阶段或裸路由测试）时静默跳过，由延后清扫器兜底。
+_event_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _schedule_readmit_workspace_head(workspace_id: str) -> None:
+    asyncio.create_task(_readmit_workspace_head(workspace_id))
+
+
+def wake_deferred_workspace_tasks(workspace_id: str) -> None:
+    """占用槽释放后主动唤醒一次该工作区的延后排队任务（可从任意线程调用）。"""
+    loop = _event_loop
+    if loop is None or loop.is_closed():
+        return
+    try:
+        loop.call_soon_threadsafe(_schedule_readmit_workspace_head, workspace_id)
+    except RuntimeError:
+        return
+
+
+# 受控单文件接口服务：路径安全与文件系统操作在沙箱服务宿主机侧完成；上限来自
+# CloudSettings.upload_max_bytes（与云端上传同源），条目上限读 Nacos 热配置同一份快照。
+file_ops_service = FileOpsService(
+    persistent_workspace_root=config.persistent_workspace_root,
+    staging_root=config.file_staging_root or (config.persistent_workspace_root / ".file-staging"),
+    skill_root=config.skill_root,
+    input_roots=config.input_roots,
+    upload_max_bytes=cloud_settings.upload_max_bytes,
+    chunk_bytes=config.file_chunk_bytes,
+    holder_ttl_seconds=config.file_holder_ttl_seconds,
+    archive_max_entries=lambda: dynamic_config.archive_snapshot()["archiveMaxEntries"],
+    store_provider=lambda: task_store,
+    wake=wake_deferred_workspace_tasks,
+)
+
+
 _DEFERRAL_SWEEP_INTERVAL_SECONDS = 5.0
 
 
@@ -619,6 +658,29 @@ async def _retention_sweep_loop():
             break
         except Exception:
             logger.exception("retention sweep error")
+
+
+# 文件写租约过期清理与孤儿暂存回收的周期（秒）。规则见方案 4.2「租约过期清理」
+# 与「过期判定分两类」：租约表按 expires_at <= now()，无元数据孤儿暂存按 mtime 24 小时。
+_SANDBOX_FILE_STAGING_CLEANUP_INTERVAL_SECONDS = 15.0
+
+
+async def _sandbox_file_staging_cleanup_loop():
+    """周期清理过期的文件写租约与暂存；不按本实例内存判断，多实例安全。"""
+    while True:
+        try:
+            await asyncio.sleep(_SANDBOX_FILE_STAGING_CLEANUP_INTERVAL_SECONDS)
+            report = await asyncio.to_thread(file_ops_service.cleanup_expired_staging)
+            if (
+                report.get("expired_holders")
+                or report.get("removed_uploads")
+                or report.get("removed_orphans")
+            ):
+                logger.info("SANDBOX_FILE_STAGING_CLEANUP %s", report)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("sandbox file staging cleanup error")
 
 
 async def worker(worker_id: int):
@@ -986,6 +1048,8 @@ async def lifespan(app: FastAPI):
             " postgresql://user@127.0.0.1:5432/af_sandbox），服务拒绝在"
             "没有存储的情况下启动。"
         )
+    global _event_loop
+    _event_loop = asyncio.get_running_loop()
     worker_count = max(1, config.max_concurrency)
 
     # 260814 scheduler-03: in local-image-id mode the configured Image ID must
@@ -1061,6 +1125,23 @@ async def lifespan(app: FastAPI):
     except Exception as reap_error:
         logger.warning("WORKSPACE_RESTORE_STAGING_REAP_FAILED error=%s", reap_error)
 
+    # 启动清理：文件写租约过期项（按 expires_at <= now()）与无元数据孤儿暂存
+    # （按 mtime 24 小时）都按持久事实判断，不按本实例内存。
+    try:
+        file_cleanup_report = await asyncio.to_thread(
+            file_ops_service.cleanup_expired_staging
+        )
+        if (
+            file_cleanup_report.get("expired_holders")
+            or file_cleanup_report.get("removed_uploads")
+            or file_cleanup_report.get("removed_orphans")
+        ):
+            logger.info("SANDBOX_FILE_STAGING_CLEANUP %s", file_cleanup_report)
+    except Exception as file_cleanup_error:
+        logger.warning(
+            "SANDBOX_FILE_STAGING_CLEANUP_FAILED error=%s", file_cleanup_error
+        )
+
     # Start Nacos config listener for hot-reloadable values.
     start_nacos_listener(config, dynamic_config)
 
@@ -1083,6 +1164,7 @@ async def lifespan(app: FastAPI):
     lease_renew_task = asyncio.create_task(_lease_renew_loop())
     lease_expiry_task = asyncio.create_task(_lease_expiry_loop())
     retention_task = asyncio.create_task(_retention_sweep_loop())
+    file_staging_cleanup_task = asyncio.create_task(_sandbox_file_staging_cleanup_loop())
     # 启动对账放行的在途容器里，持有实例随后停止的那部分要等租约过期后才能回收：
     # 启动后隔一段时间的补做对账（见 _delayed_reconciliation）。
     delayed_sweep_task = asyncio.create_task(_delayed_reconciliation())
@@ -1094,6 +1176,7 @@ async def lifespan(app: FastAPI):
         lease_renew_task,
         lease_expiry_task,
         retention_task,
+        file_staging_cleanup_task,
         delayed_sweep_task,
     ):
         background_task.cancel()
@@ -1105,10 +1188,12 @@ async def lifespan(app: FastAPI):
         lease_renew_task,
         lease_expiry_task,
         retention_task,
+        file_staging_cleanup_task,
         delayed_sweep_task,
         return_exceptions=True
     )
 
+    _event_loop = None
     stop_nacos_listener(timeout_seconds=5.0)
 
     # D11 (task #108): stop accepting cancel-marker writes.  wait=False:
@@ -1117,6 +1202,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="alphafrog-python-sandbox", version="0.3.0", lifespan=lifespan)
+app.include_router(build_file_ops_router(file_ops_service))
 
 
 @app.exception_handler(Exception)

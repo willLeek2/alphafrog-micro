@@ -27,8 +27,18 @@ import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.platform.idempotency.RunIdempotencyConflictException;
 import world.willfrog.agent.platform.idempotency.RunRequestDigest;
 import world.willfrog.agent.platform.idempotency.RunRequestFingerprint;
+import world.willfrog.agent.platform.idempotency.RunUnacceptedCreateClosedException;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
+import world.willfrog.agent.platform.form.FormArchitecture;
+import world.willfrog.agent.platform.form.FormExperimentCoordinator;
+import world.willfrog.agent.platform.form.FormExperimentException;
+import world.willfrog.agent.platform.form.FormExperimentUsageReporter;
+import world.willfrog.agent.platform.form.FormToolPolicy;
+import world.willfrog.agent.platform.form.FreezeOutcome;
+import world.willfrog.agent.platform.form.PendingRunEvent;
+import world.willfrog.agent.platform.form.RootFormLock;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
+import world.willfrog.agent.platform.lease.RunServiceLease;
 import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
 import world.willfrog.agent.platform.entity.WorkspaceArchiveVersion;
 import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
@@ -169,6 +179,18 @@ public class AgentRunEventService {
      */
     @Autowired(required = false)
     private WorkspaceArchiveVersionMapper workspaceArchiveVersionMapper;
+
+    /**
+     * 形态冻结协调器（方案 1.4 步骤 4）。生产由容器注入；直接构造本类的单元测试未注入时按旧形态处理。
+     */
+    @Autowired(required = false)
+    private FormExperimentCoordinator formExperimentCoordinator;
+
+    /**
+     * 使用上报器（方案 3.6）：创建失败收尾第三段同步上报一次，以及冻结记录未写库时的内存重载。
+     */
+    @Autowired(required = false)
+    private FormExperimentUsageReporter formExperimentUsageReporter;
 
     /**
      * 旧参数构造重载：直接构造本类的测试与调用方不提供子运行控制绑定，按「普通请求」处理。
@@ -424,8 +446,7 @@ public class AgentRunEventService {
                 log.info("[AgentRunEventService] 幂等键命中，读回原来的 Run: userId={}, runId={}",
                         userId, existing.getId());
                 return new RunCreation(
-                        reprojectReceivedFact(requireSameRequestDigest(existing, requestDigest, userId)),
-                        false);
+                        reprojectReceivedFact(handleIdempotentReadback(existing, requestDigest, userId)), false);
             }
         }
         log.info("[AgentRunEventService] 创建 Run: userId={}, stageConfigJson={}, isAdmin={}, schedulerVersion={}",
@@ -455,6 +476,9 @@ public class AgentRunEventService {
         ext.put("is_admin", isAdmin);
         world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(ext, capabilitySnapshot);
         ext.put("turn_generation", 1);
+        // 受理标记：创建尚未走完受理流程时为 PENDING，步骤 8 用专属语句清除；关闭与幂等读回都靠它区分
+        // 「尚未受理就被关闭」与「已受理后执行失败」。
+        ext.put(RootFormLock.FORM_CREATE_STATE, RootFormLock.CREATE_STATE_PENDING);
         ext.put("generate_artifacts", generateArtifacts);
         FrozenWorkspaceRestore frozenRestore = freezeWorkspaceRestore(
                 userId, workspaceRestoreVersionId, workspaceRestoreLogicalWorkspaceId);
@@ -575,21 +599,25 @@ public class AgentRunEventService {
             log.warn("Failed to create initial message for runId={}, but continuing: {}", runId, e.getMessage());
         }
 
-        // 根记录独立提交后，用真实根身份建立并保存选择，再返回可启动结果。
+        // 步骤 4 到步骤 8 放进同一个 try 块：任何失败都走统一的创建失败收尾（三段各自 try/catch、互不阻断）。
+        FreezeOutcome freezeOutcome = null;
+        RuntimeException preparationFailure = null;
         try {
-            prepareExperimentRunContext(runId);
-        } catch (RuntimeException failure) {
-            var blocked = ModelSendBlocks.find(failure);
-            String reason = blocked.map(value -> value.code()).orElse("PROMPT_UNREADABLE");
+            freezeOutcome = freezeRootForm(runId, userId);
+            confirmFormExperimentOrThrow(runId, userId, ext, freezeOutcome);
+            appendPendingEvents(runId, userId, freezeOutcome);
             try {
-                closeUnacceptedCreate(runId, userId, reason);
-                if (blocked.isPresent()) {
-                    append(runId, userId, "EXPERIMENT_PREPARATION_FAILED",
-                            ModelSendBlocks.failureMetadata(blocked.get()));
-                }
-            } catch (RuntimeException persistenceFailure) {
-                log.error("新根提示词准备失败后未能确认关闭运行: runId={}", runId);
+                prepareExperimentRunContext(runId);
+            } catch (RuntimeException failure) {
+                preparationFailure = failure;
+                throw failure;
             }
+            int accepted = runMapper.markFormCreateAccepted(runId, userId);
+            if (accepted <= 0) {
+                throw new IllegalStateException("运行受理标记未能写入，创建未完成: runId=" + runId);
+            }
+        } catch (RuntimeException failure) {
+            cleanupFailedCreate(runId, userId, failure, freezeOutcome, preparationFailure);
             throw failure;
         }
 
@@ -628,20 +656,257 @@ public class AgentRunEventService {
         Objects.requireNonNull(runId, "runId");
         Objects.requireNonNull(userId, "userId");
         Objects.requireNonNull(reason, "reason");
-        int updated = runMapper.updateStatus(
-                runId, userId, AgentRunStatus.RECEIVED, AgentRunStatus.FAILED);
+        // 事务边界：类内自调用加 @Transactional 不生效，这里显式用事务模板（传播级别 REQUIRED）包住
+        // 「标记失败 + 追加 RUN_ENQUEUE_FAILED + 释放服务所有权」三步；任一步抛错整体回滚。
+        return Boolean.TRUE.equals(transactionTemplate().execute(status ->
+                closeUnacceptedCreateInTransaction(runId, userId, reason, false)));
+    }
+
+    /**
+     * 幂等读回路径专用的关闭：只关闭仍带 PENDING 受理标记的未受理运行（已受理的运行受影响 0 行，不会被误关）。
+     */
+    boolean closeUnacceptedCreateForReadback(String runId, String userId, String reason) {
+        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(userId, "userId");
+        Objects.requireNonNull(reason, "reason");
+        return Boolean.TRUE.equals(transactionTemplate().execute(status ->
+                closeUnacceptedCreateInTransaction(runId, userId, reason, true)));
+    }
+
+    private boolean closeUnacceptedCreateInTransaction(String runId, String userId, String reason, boolean requirePending) {
+        int updated = requirePending
+                ? runMapper.markUnacceptedCreateFailedIfPending(runId, userId, reason)
+                : runMapper.markUnacceptedCreateFailed(runId, userId, reason);
         if (updated == 0) {
             return false;
         }
         append(runId, userId, "RUN_ENQUEUE_FAILED", Map.of(
                 "engine", "agentLangchainService",
                 "reason", reason));
+        releaseOwnedServiceLease(runId);
+        return true;
+    }
+
+    private void releaseOwnedServiceLease(String runId) {
         leaseStore.find(runId)
                 .filter(lease -> instanceIdentity.value().equals(lease.ownerInstanceId())
                         && lease.fencingToken() > 0)
                 .ifPresent(lease -> leaseStore.release(
                         runId, lease.ownerInstanceId(), lease.fencingToken()));
-        return true;
+    }
+
+    /**
+     * 入口幂等读回：指纹一致后区分「已关闭的未受理创建」「共享受理标记约束的未受理残留」「正常读回」。
+     */
+    private AgentRun handleIdempotentReadback(AgentRun existing, String requestDigest, String userId) {
+        AgentRun verified = requireSameRequestDigest(existing, requestDigest, userId);
+        if (verified.getStatus() == AgentRunStatus.FAILED) {
+            String closedMessage = closedCreateFailureMessage(verified.getLastError());
+            if (closedMessage != null) {
+                throw new RunUnacceptedCreateClosedException(closedMessage);
+            }
+            return verified;
+        }
+        if (verified.getStatus() != AgentRunStatus.RECEIVED || !isCreateStatePending(verified.getExt())) {
+            return verified;
+        }
+        // RECEIVED 且仍带 PENDING 受理标记：先判定「确实无人创建」才重新关闭。
+        String runId = verified.getId();
+        boolean leaseActive;
+        try {
+            RunServiceLease lease = leaseStore.find(runId).orElse(null);
+            leaseActive = lease != null && !lease.expiredAt(OffsetDateTime.now());
+        } catch (RuntimeException leaseFailure) {
+            log.warn("幂等读回判定服务所有权租约失败，按仍可能有创建方处理: runId={}, error={}",
+                    runId, leaseFailure.getMessage());
+            leaseActive = true;
+        }
+        if (leaseActive) {
+            return verified;
+        }
+        boolean closed = closeUnacceptedCreateForReadback(runId, userId, "上一次创建未完成受理");
+        if (closed) {
+            throw new RunUnacceptedCreateClosedException(closedCreateFailureMessage(
+                    FormExperimentCoordinator.UNACCEPTED_CREATE_CLOSED_PREFIX + "上一次创建未完成受理"));
+        }
+        AgentRun reread = runMapper.findByIdAndUser(runId, userId);
+        if (reread == null) {
+            return verified;
+        }
+        if (reread.getStatus() == AgentRunStatus.FAILED) {
+            String closedMessage = closedCreateFailureMessage(reread.getLastError());
+            if (closedMessage != null) {
+                throw new RunUnacceptedCreateClosedException(closedMessage);
+            }
+        }
+        return reread;
+    }
+
+    private static String closedCreateFailureMessage(String lastError) {
+        if (lastError == null) {
+            return null;
+        }
+        String prefix = FormExperimentCoordinator.UNACCEPTED_CREATE_CLOSED_PREFIX;
+        if (!lastError.startsWith(prefix)) {
+            return null;
+        }
+        String reason = lastError.substring(prefix.length()).trim();
+        if (reason.isEmpty()) {
+            reason = "未知原因";
+        }
+        return "相同幂等键的上一次创建已失败关闭：" + reason + "，请重新发起新的请求";
+    }
+
+    private boolean isCreateStatePending(String extJson) {
+        if (extJson == null || extJson.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode ext = RootFormLock.parseExtNode(objectMapper, extJson);
+            return RootFormLock.CREATE_STATE_PENDING.equals(RootFormLock.formCreateState(ext));
+        } catch (RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 创建流程步骤 4 到步骤 8 与统一失败收尾
+    // ------------------------------------------------------------------
+
+    private FreezeOutcome freezeRootForm(String runId, String userId) {
+        if (formExperimentCoordinator == null) {
+            // 直接构造本类的测试未注入协调器：按旧形态处理，不写冻结记录。
+            world.willfrog.agent.platform.form.FormExperimentRecord record =
+                    new world.willfrog.agent.platform.form.FormExperimentRecord();
+            record.sourceKind = world.willfrog.agent.platform.form.FormExperimentRecord.SOURCE_HOT_DEFAULT;
+            record.usageStatus = world.willfrog.agent.platform.form.FormExperimentRecord.USAGE_SKIPPED;
+            record.skippedReason = FormExperimentCoordinator.SKIPPED_NO_EXPERIMENT;
+            return new FreezeOutcome(record, null, null, null, List.of());
+        }
+        return formExperimentCoordinator.freezeForm(runId, userId);
+    }
+
+    private void confirmFormExperimentOrThrow(String runId, String userId, Map<String, Object> ext,
+                                              FreezeOutcome outcome) {
+        if (formExperimentCoordinator == null) {
+            return;
+        }
+        Object bindingNode = ext.get(ExperimentRunBindingStore.CONTEXT_FIELD);
+        String bindingJson = bindingNode == null ? null : writeJson(bindingNode);
+        boolean confirmed = formExperimentCoordinator.confirmFormExperiment(runId, userId, bindingJson, outcome);
+        if (!confirmed) {
+            throw new IllegalStateException("形态冻结记录写入失败，创建未完成: runId=" + runId);
+        }
+    }
+
+    private void appendPendingEvents(String runId, String userId, FreezeOutcome outcome) {
+        if (outcome == null || outcome.pendingEvents() == null) {
+            return;
+        }
+        for (PendingRunEvent pending : outcome.pendingEvents()) {
+            if (pending == null) {
+                continue;
+            }
+            appendOnce(runId, userId, pending.eventType(), pending.dedupeKey(), pending.payload());
+        }
+    }
+
+    /**
+     * 创建失败收尾：三段各自 try/catch、互不阻断，最后抛出原始异常。
+     *
+     * <p>第 1 段关闭未受理运行（步骤 7 失败且关闭调用未抛错时追加 EXPERIMENT_PREPARATION_FAILED）；
+     * 第 2 段补投待追加事件（幂等去重）；第 3 段同步尝试一次使用上报。</p>
+     */
+    private void cleanupFailedCreate(String runId, String userId, RuntimeException failure,
+                                     FreezeOutcome freezeOutcome, RuntimeException preparationFailure) {
+        // 步骤 4 直接抛业务异常时，异常对象上挂着的 FreezeOutcome 既用于同步上报，也用于补投其 pendingEvents。
+        FreezeOutcome effectiveOutcome = freezeOutcome;
+        if (effectiveOutcome == null && failure instanceof FormExperimentException formFailure
+                && formFailure.hasReportableOutcome()) {
+            effectiveOutcome = formFailure.freezeOutcome();
+        }
+        // 第 1 段：关闭未受理运行
+        try {
+            String reason = createFailureCloseReason(failure);
+            boolean closed = closeUnacceptedCreate(runId, userId, reason);
+            if (!closed) {
+                log.info("创建失败收尾关闭未受理运行返回 false（已被并发关闭或已受理）: runId={}", runId);
+            }
+            if (preparationFailure != null) {
+                var blocked = ModelSendBlocks.find(preparationFailure);
+                if (blocked.isPresent()) {
+                    appendOnce(runId, userId, "EXPERIMENT_PREPARATION_FAILED",
+                            "form-create:" + runId + ":EXPERIMENT_PREPARATION_FAILED",
+                            ModelSendBlocks.failureMetadata(blocked.get()));
+                }
+            }
+        } catch (RuntimeException closeFailure) {
+            log.error("创建失败收尾关闭未受理运行异常: runId={}", runId, closeFailure);
+            addSuppressedQuietly(failure, closeFailure);
+        }
+        // 第 2 段：待追加事件（已落库的由去重键跳过）
+        try {
+            appendPendingEvents(runId, userId, effectiveOutcome);
+        } catch (RuntimeException appendFailure) {
+            log.error("创建失败收尾补投形态事件异常: runId={}", runId, appendFailure);
+            addSuppressedQuietly(failure, appendFailure);
+        }
+        // 第 3 段：同步尝试一次使用上报
+        try {
+            reportUsageAfterCreateFailure(runId, userId, effectiveOutcome);
+        } catch (RuntimeException reportFailure) {
+            log.error("创建失败收尾同步使用上报异常: runId={}", runId, reportFailure);
+            addSuppressedQuietly(failure, reportFailure);
+        }
+    }
+
+    private void reportUsageAfterCreateFailure(String runId, String userId, FreezeOutcome effectiveOutcome) {
+        if (formExperimentUsageReporter == null) {
+            return;
+        }
+        if (extHasFormExperiment(runId, userId)) {
+            formExperimentUsageReporter.reportRootSync(runId);
+            return;
+        }
+        if (effectiveOutcome != null) {
+            formExperimentUsageReporter.reportRootSync(runId, effectiveOutcome);
+        }
+    }
+
+    private boolean extHasFormExperiment(String runId, String userId) {
+        AgentRun fresh = runMapper.findByIdAndUser(runId, userId);
+        if (fresh == null || fresh.getExt() == null || fresh.getExt().isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode node = RootFormLock.parseExtNode(objectMapper, fresh.getExt());
+            return RootFormLock.hasFormExperiment(node);
+        } catch (RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    private static String createFailureCloseReason(RuntimeException failure) {
+        var blocked = ModelSendBlocks.find(failure);
+        if (blocked.isPresent()) {
+            return blocked.get().code();
+        }
+        String message = failure == null ? null : failure.getMessage();
+        if (message != null && !message.isBlank()) {
+            return message;
+        }
+        return failure == null ? "unknown" : failure.getClass().getSimpleName();
+    }
+
+    private static void addSuppressedQuietly(Throwable primary, Throwable suppressed) {
+        if (primary == null || suppressed == null || primary == suppressed) {
+            return;
+        }
+        try {
+            primary.addSuppressed(suppressed);
+        } catch (RuntimeException ignored) {
+            // 某些异常禁止附加 suppressed，忽略即可。
+        }
     }
 
     /**
@@ -1429,8 +1694,22 @@ public class AgentRunEventService {
 
     /**
      * 追问时按最新角色刷新权限快照，并把提问轮次加一。新一轮单工具次数从零开始。
+     *
+     * <p>最终 {@code allowed_tools} 按根运行锁定的工具形态与最新角色权限求交集：技能形态使用
+     * {@link FormToolPolicy#intersectAllowedTools(String, Map)}，旧形态保持角色允许工具；根运行 ext
+     * 严格解析失败或查不到时抛异常失败关闭，不把全量工具写回去。</p>
      */
     public void refreshCapabilitySnapshot(String runId, String userId, Map<String, Object> capabilitySnapshot) {
+        refreshCapabilitySnapshot(runId, userId, capabilitySnapshot, null);
+    }
+
+    /**
+     * 带根运行编号的刷新重载：追问入口传入解析好的根运行编号；为空时从当前运行 ext 的
+     * {@code root_run_id} 解析（两处口径一致）。
+     */
+    public void refreshCapabilitySnapshot(String runId, String userId,
+                                          Map<String, Object> capabilitySnapshot,
+                                          String rootRunIdHint) {
         if (runId == null || runId.isBlank() || userId == null || userId.isBlank()) {
             throw new IllegalArgumentException("refreshCapabilitySnapshot requires runId and userId");
         }
@@ -1438,11 +1717,43 @@ public class AgentRunEventService {
         if (run == null) {
             throw new IllegalArgumentException("run not found: " + runId);
         }
-        Map<String, Object> ext = world.willfrog.agent.platform.capability.RunCapabilitySnapshot
-                .parseExt(run.getExt(), objectMapper);
-        Map<String, Object> writable = new HashMap<>(ext);
+        Map<String, Object> writable;
+        try {
+            writable = new HashMap<>(world.willfrog.agent.platform.capability.RunCapabilitySnapshot
+                    .parseExtStrict(run.getExt(), objectMapper));
+        } catch (RuntimeException invalid) {
+            throw new IllegalStateException("当前运行权限快照解析失败，拒绝刷新: runId=" + runId, invalid);
+        }
+        String rootId = rootRunIdHint == null || rootRunIdHint.isBlank()
+                ? world.willfrog.agent.platform.capability.RunCapabilitySnapshot.rootRunId(writable, runId)
+                : rootRunIdHint.trim();
+        Map<String, Object> rootExt;
+        if (rootId.equals(runId)) {
+            rootExt = writable;
+        } else {
+            AgentRun root = runMapper.findByIdAndUser(rootId, userId);
+            if (root == null) {
+                throw new IllegalStateException("根运行不存在，拒绝刷新权限快照: rootRunId=" + rootId);
+            }
+            try {
+                rootExt = world.willfrog.agent.platform.capability.RunCapabilitySnapshot
+                        .parseExtStrict(root.getExt(), objectMapper);
+            } catch (RuntimeException invalid) {
+                throw new IllegalStateException("根运行权限快照解析失败，拒绝刷新: rootRunId=" + rootId, invalid);
+            }
+        }
+        String lockedMode;
+        try {
+            lockedMode = RootFormLock.lockedModeStrict(rootExt);
+        } catch (RuntimeException invalid) {
+            throw new IllegalStateException("根运行形态锁定结构无法识别，拒绝刷新: rootRunId=" + rootId, invalid);
+        }
         int nextTurn = world.willfrog.agent.platform.capability.RunCapabilitySnapshot.turnGeneration(writable) + 1;
         world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(writable, capabilitySnapshot);
+        if (FormArchitecture.MODE_SKILL_ON_DEMAND.equals(lockedMode)) {
+            List<String> allowed = FormToolPolicy.intersectAllowedTools(lockedMode, capabilitySnapshot);
+            writable.put("allowed_tools", allowed == null ? List.of() : allowed);
+        }
         writable.put("turn_generation", nextTurn);
         if (runMapper.updateExt(runId, userId, writeJson(writable)) <= 0) {
             throw new IllegalStateException("未能刷新运行权限快照: " + runId);

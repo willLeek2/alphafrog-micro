@@ -4,6 +4,9 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
 
+/**
+ * 棱镜（AlphaLens）。
+ */
 @Component
 public class AgentLangchainOrchestrator {
 

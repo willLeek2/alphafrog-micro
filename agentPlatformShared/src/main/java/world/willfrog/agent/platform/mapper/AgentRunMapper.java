@@ -189,6 +189,51 @@ public interface AgentRunMapper {
                                    @Param("bindingJson") String bindingJson,
                                    @Param("freezeJson") String freezeJson);
 
+    /**
+     * 形态冻结专属写入：一条语句写 form_experiment 与三个可选键（顶层提示词业务标识、调试覆盖标记、技能形态允许工具清单）。
+     * 可选参数为空时不剔除旧键、不写空值；只对仍处于 RECEIVED 且绑定未变的根运行生效。
+     */
+    int confirmFormExperiment(@Param("id") String id,
+                              @Param("userId") String userId,
+                              @Param("bindingJson") String bindingJson,
+                              @Param("formExperimentJson") String formExperimentJson,
+                              @Param("promptBusinessName") String promptBusinessName,
+                              @Param("debugOverrideJson") String debugOverrideJson,
+                              @Param("allowedToolsJson") String allowedToolsJson);
+
+    /** 使用上报字段合并补丁：按 usage_attempt_id 核对，usage_first_attempt_at 只在原值为空时兜底写入。 */
+    int confirmFormExperimentUsage(@Param("id") String id,
+                                   @Param("userId") String userId,
+                                   @Param("usageAttemptId") String usageAttemptId,
+                                   @Param("formPatchJson") String formPatchJson,
+                                   @Param("firstAttemptAt") String firstAttemptAt);
+
+    /** 上报入口第一步固化首次尝试时间：原值非空时不生效。 */
+    int markUsageFirstAttempt(@Param("id") String id,
+                              @Param("userId") String userId,
+                              @Param("usageAttemptId") String usageAttemptId,
+                              @Param("firstAttemptAt") String firstAttemptAt);
+
+    /** 未受理创建被关闭：写入固定前缀的关闭原因并清除受理标记。 */
+    int markUnacceptedCreateFailed(@Param("id") String id,
+                                   @Param("userId") String userId,
+                                   @Param("reason") String reason);
+
+    /** 仅幂等读回路径使用：只关闭仍带 PENDING 受理标记的未受理运行。 */
+    int markUnacceptedCreateFailedIfPending(@Param("id") String id,
+                                            @Param("userId") String userId,
+                                            @Param("reason") String reason);
+
+    /** 清除受理标记：创建流程走完受理步骤后调用，受影响 0 行按失败处理。 */
+    int markFormCreateAccepted(@Param("id") String id, @Param("userId") String userId);
+
+    /** 补偿任务扫描：终态、根运行、使用状态 PENDING/UNCONFIRMED，按首次尝试时间做 7 天窗口。 */
+    List<AgentRun> selectRootsWithPendingFormUsage(@Param("limit") int limit,
+                                                   @Param("usageWindowStart") String usageWindowStart);
+
+    /** 超期统计：首次尝试时间已固化且早于 7 天窗口、仍待上报的根数量。 */
+    int countExpiredPendingFormUsage(@Param("usageWindowStart") String usageWindowStart);
+
     int updateSnapshot(@Param("id") String id,
                        @Param("userId") String userId,
                        @Param("status") AgentRunStatus status,

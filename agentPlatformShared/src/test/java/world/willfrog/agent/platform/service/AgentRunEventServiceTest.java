@@ -927,6 +927,115 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
     }
 
     @Test
+    void refreshCapabilitySnapshotInSkillModeIntersectsWhitelistWithRoleSnapshot() throws Exception {
+        AgentRun existing = run("r1", "u1");
+        existing.setExt(objectMapper.writeValueAsString(Map.of(
+                "turn_generation", 1,
+                "form_experiment", Map.of("applied", Map.of("mode", "SKILL_ON_DEMAND")))));
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(existing);
+        when(runMapper.updateExt(eq("r1"), eq("u1"), anyString())).thenReturn(1);
+
+        service.refreshCapabilitySnapshot("r1", "u1", Map.of(
+                "role_key", "strategy_backtest",
+                "allowed_tools", List.of("searchWeb", "queryMarketDb"),
+                "denied_tools", List.of("searchWeb")));
+
+        ArgumentCaptor<String> extCaptor = ArgumentCaptor.forClass(String.class);
+        verify(runMapper).updateExt(eq("r1"), eq("u1"), extCaptor.capture());
+        Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
+        assertEquals(List.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles"),
+                ext.get("allowed_tools"));
+        assertEquals(2, ext.get("turn_generation"));
+        assertEquals("strategy_backtest", ext.get("role_key"));
+    }
+
+    @Test
+    void refreshCapabilitySnapshotInSkillModeKeepsBaseToolsAllowedBySnapshot() throws Exception {
+        AgentRun existing = run("r1", "u1");
+        existing.setExt(objectMapper.writeValueAsString(Map.of(
+                "form_experiment", Map.of("applied", Map.of("mode", "SKILL_ON_DEMAND")))));
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(existing);
+        when(runMapper.updateExt(eq("r1"), eq("u1"), anyString())).thenReturn(1);
+
+        service.refreshCapabilitySnapshot("r1", "u1", Map.of(
+                "allowed_tools", List.of("executePython", "queryMarketDb")));
+
+        ArgumentCaptor<String> extCaptor = ArgumentCaptor.forClass(String.class);
+        verify(runMapper).updateExt(eq("r1"), eq("u1"), extCaptor.capture());
+        Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
+        assertEquals(List.of("executePython", "listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles"),
+                ext.get("allowed_tools"));
+    }
+
+    @Test
+    void refreshCapabilitySnapshotChildRunUsesRootFormModeAndKeepsRootLink() throws Exception {
+        AgentRun child = run("child-1", "u1");
+        child.setExt(objectMapper.writeValueAsString(Map.of(
+                "root_run_id", "root-1",
+                "turn_generation", 3)));
+        AgentRun root = run("root-1", "u1");
+        root.setExt(objectMapper.writeValueAsString(Map.of(
+                "form_experiment", Map.of("applied", Map.of("mode", "SKILL_ON_DEMAND")))));
+        when(runMapper.findByIdAndUser("child-1", "u1")).thenReturn(child);
+        when(runMapper.findByIdAndUser("root-1", "u1")).thenReturn(root);
+        when(runMapper.updateExt(eq("child-1"), eq("u1"), anyString())).thenReturn(1);
+
+        service.refreshCapabilitySnapshot("child-1", "u1", Map.of(
+                "allowed_tools", List.of("searchWeb"),
+                "denied_tools", List.of("readFile")));
+
+        ArgumentCaptor<String> extCaptor = ArgumentCaptor.forClass(String.class);
+        verify(runMapper).updateExt(eq("child-1"), eq("u1"), extCaptor.capture());
+        Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
+        assertEquals("root-1", ext.get("root_run_id"));
+        assertEquals(List.of("searchWeb", "listFiles", "writeFile", "editFile", "deleteFile", "grepFiles"),
+                ext.get("allowed_tools"));
+        assertEquals(4, ext.get("turn_generation"));
+    }
+
+    @Test
+    void refreshCapabilitySnapshotLegacyModeKeepsSnapshotAllowedToolsAsIs() throws Exception {
+        AgentRun existing = run("r1", "u1");
+        existing.setExt(objectMapper.writeValueAsString(Map.of("turn_generation", 1)));
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(existing);
+        when(runMapper.updateExt(eq("r1"), eq("u1"), anyString())).thenReturn(1);
+
+        service.refreshCapabilitySnapshot("r1", "u1", Map.of(
+                "allowed_tools", List.of("queryMarketDb", "searchWeb")));
+
+        ArgumentCaptor<String> extCaptor = ArgumentCaptor.forClass(String.class);
+        verify(runMapper).updateExt(eq("r1"), eq("u1"), extCaptor.capture());
+        Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
+        assertEquals(List.of("queryMarketDb", "searchWeb"), ext.get("allowed_tools"));
+    }
+
+    @Test
+    void refreshCapabilitySnapshotRejectsMalformedRootFormWithoutWriting() throws Exception {
+        AgentRun existing = run("r1", "u1");
+        existing.setExt(objectMapper.writeValueAsString(Map.of(
+                "form_experiment", Map.of("applied", Map.of("mode", "mystery_mode")))));
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(existing);
+
+        IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
+                () -> service.refreshCapabilitySnapshot("r1", "u1", Map.of("allowed_tools", List.of("searchWeb"))));
+
+        assertTrue(failure.getMessage().contains("拒绝刷新"));
+        verify(runMapper, org.mockito.Mockito.never()).updateExt(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void refreshCapabilitySnapshotRejectsMalformedCurrentExtWithoutWriting() {
+        AgentRun existing = run("r1", "u1");
+        existing.setExt("not-json");
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(existing);
+
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> service.refreshCapabilitySnapshot("r1", "u1", Map.of("allowed_tools", List.of("searchWeb"))));
+
+        verify(runMapper, org.mockito.Mockito.never()).updateExt(anyString(), anyString(), anyString());
+    }
+
+    @Test
     void extractRunConfig_shouldIntersectSavedSourcesWithPermissionSnapshot() throws Exception {
         String contextJson = objectMapper.writeValueAsString(Map.of(
                 "config", Map.of(

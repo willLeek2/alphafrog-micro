@@ -57,6 +57,7 @@ class ToolRouterRegistryConsistencyTest {
     @BeforeEach
     void enableCapabilities() {
         // searchWeb 需要显式开启；其余门控默认关闭的会在构造 Router 的属性里打开
+        AgentContext.setRunId("run-registry-test");
         AgentContext.setWebSearchEnabled(true);
     }
 
@@ -105,6 +106,7 @@ class ToolRouterRegistryConsistencyTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         assertEquals(AgentToolRegistry.declaredToolNames(), router.supportedTools(),
                 "supportedTools 必须精确等于注册表声明面");
     }
@@ -207,6 +209,7 @@ class ToolRouterRegistryConsistencyTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         ReflectionTestUtils.setField(router, "promoteDatasetTool", new PromoteDatasetTool(new ObjectMapper()));
 
         Map<String, Object> params = toolSpecificParams(toolName);

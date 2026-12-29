@@ -282,6 +282,21 @@ public final class LangchainTestFixtures {
         public <T> T configureDualPool(T executor) {
             org.springframework.test.util.ReflectionTestUtils.setField(executor, "promptTexts", reader);
             org.springframework.test.util.ReflectionTestUtils.setField(executor, "toolPrompts", new ToolPromptCatalog(reader));
+            if (org.springframework.test.util.ReflectionTestUtils.getField(executor, "agentRunMapper") == null) {
+                // 旧形态运行的扩展信息：没有 form_experiment 与 allowed_tools，工具目录按旧形态全量可见。
+                world.willfrog.agent.platform.mapper.AgentRunMapper runs =
+                        org.mockito.Mockito.mock(world.willfrog.agent.platform.mapper.AgentRunMapper.class);
+                org.mockito.Mockito.when(runs.findById(org.mockito.ArgumentMatchers.anyString()))
+                        .thenAnswer(invocation -> {
+                            world.willfrog.agent.platform.entity.AgentRun run =
+                                    new world.willfrog.agent.platform.entity.AgentRun();
+                            run.setId(invocation.getArgument(0));
+                            run.setUserId("user-1");
+                            run.setExt("{}");
+                            return run;
+                        });
+                org.springframework.test.util.ReflectionTestUtils.setField(executor, "agentRunMapper", runs);
+            }
             return executor;
         }
 

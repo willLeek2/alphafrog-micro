@@ -31,6 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -98,6 +99,23 @@ class AgentRunEventServiceIdempotencyTest {
                 .thenAnswer(invocation -> objectMapper.valueToTree(java.util.Map.of(
                         "root", java.util.Map.of("root_id", invocation.getArgument(0)),
                         "target", java.util.Map.of("target_scope_instance_id", "racing-main"))));
+        var formCoordinator = org.mockito.Mockito.mock(
+                world.willfrog.agent.platform.form.FormExperimentCoordinator.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,
+                "formExperimentCoordinator", formCoordinator);
+        org.mockito.Mockito.lenient().when(formCoordinator.freezeForm(anyString(), anyString()))
+                .thenAnswer(invocation -> AgentRunEventServiceTestSupport.legacyFreezeOutcome());
+        org.mockito.Mockito.lenient().when(formCoordinator.confirmFormExperiment(
+                        anyString(), anyString(), anyString(),
+                        org.mockito.ArgumentMatchers.any(world.willfrog.agent.platform.form.FreezeOutcome.class)))
+                .thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,
+                "formExperimentUsageReporter",
+                org.mockito.Mockito.mock(world.willfrog.agent.platform.form.FormExperimentUsageReporter.class));
+        org.mockito.Mockito.lenient().when(runMapper.markFormCreateAccepted(anyString(), anyString()))
+                .thenReturn(1);
+        org.mockito.Mockito.lenient().when(runMapper.markUnacceptedCreateFailed(
+                anyString(), anyString(), anyString())).thenReturn(1);
         org.mockito.Mockito.lenient().when(mockPromptService.snapshotDataFreshness()).thenReturn(null);
         stubCanonicalEventReadBack(eventMapper);
     }
@@ -273,6 +291,154 @@ class AgentRunEventServiceIdempotencyTest {
         assertThat(creation.created()).isFalse();
         verify(eventRedisStore).repairMissing(received);
         verify(redisTemplate, never()).convertAndSend(anyString(), anyString());
+    }
+
+    @Test
+    void failedRunClosedBeforeAcceptanceReportsExplicitFailure() {
+        AgentRun existing = existingRun("r-closed", digest("hello", "{}"));
+        existing.setStatus(world.willfrog.agent.platform.model.AgentRunStatus.FAILED);
+        existing.setLastError("unaccepted_create_closed:步骤 4 冻结失败");
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+
+        assertThatThrownBy(() -> service.createRun(USER, "hello", "{}", KEY, "m", "e", false,
+                "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false))
+                .isInstanceOf(world.willfrog.agent.platform.idempotency.RunUnacceptedCreateClosedException.class)
+                .hasMessageContaining("步骤 4 冻结失败");
+        verify(runMapper, never()).markUnacceptedCreateFailed(anyString(), anyString(), anyString());
+        verify(runMapper, never()).markUnacceptedCreateFailedIfPending(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void failedRunAcceptedBeforeFailureIsReadBackAsNormal() {
+        AgentRun existing = existingRun("r-failed", digest("hello", "{}"));
+        existing.setStatus(world.willfrog.agent.platform.model.AgentRunStatus.FAILED);
+        existing.setLastError("模型调用失败");
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+
+        AgentRunEventService.RunCreation creation = service.createRun(USER, "hello", "{}", KEY, "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false);
+
+        assertThat(creation.run()).isSameAs(existing);
+        assertThat(creation.created()).isFalse();
+        verify(runMapper, never()).markUnacceptedCreateFailedIfPending(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void receivedPendingRunWithActiveLeaseIsReadBackWithoutClosing() {
+        AgentRun existing = pendingReceivedRun("r-active");
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+        when(leaseStore.find("r-active")).thenReturn(Optional.of(new RunServiceLease(
+                "r-active", "other-instance", 1L,
+                OffsetDateTime.now(), OffsetDateTime.now(), OffsetDateTime.now().plusMinutes(5))));
+
+        AgentRunEventService.RunCreation creation = service.createRun(USER, "hello", "{}", KEY, "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false);
+
+        assertThat(creation.run()).isSameAs(existing);
+        assertThat(creation.created()).isFalse();
+        verify(runMapper, never()).markUnacceptedCreateFailedIfPending(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void receivedPendingRunWithExpiredLeaseIsClosedAndThrowsExplicitFailure() {
+        AgentRun existing = pendingReceivedRun("r-expired");
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+        when(leaseStore.find("r-expired")).thenReturn(Optional.of(new RunServiceLease(
+                "r-expired", "dead-instance", 1L,
+                OffsetDateTime.now().minusMinutes(10), OffsetDateTime.now().minusMinutes(10),
+                OffsetDateTime.now().minusMinutes(5))));
+        when(runMapper.markUnacceptedCreateFailedIfPending(eq("r-expired"), eq(USER), anyString()))
+                .thenReturn(1);
+
+        assertThatThrownBy(() -> service.createRun(USER, "hello", "{}", KEY, "m", "e", false,
+                "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false))
+                .isInstanceOf(world.willfrog.agent.platform.idempotency.RunUnacceptedCreateClosedException.class)
+                .hasMessageContaining("上一次创建未完成受理");
+        verify(runMapper).markUnacceptedCreateFailedIfPending(eq("r-expired"), eq(USER), anyString());
+        verify(runMapper, never()).markUnacceptedCreateFailed(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void receivedPendingRunWithoutLeaseIsClosedAndThrowsExplicitFailure() {
+        AgentRun existing = pendingReceivedRun("r-no-lease");
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+        when(leaseStore.find("r-no-lease")).thenReturn(Optional.empty());
+        when(runMapper.markUnacceptedCreateFailedIfPending(eq("r-no-lease"), eq(USER), anyString()))
+                .thenReturn(1);
+
+        assertThatThrownBy(() -> service.createRun(USER, "hello", "{}", KEY, "m", "e", false,
+                "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false))
+                .isInstanceOf(world.willfrog.agent.platform.idempotency.RunUnacceptedCreateClosedException.class);
+        verify(runMapper).markUnacceptedCreateFailedIfPending(eq("r-no-lease"), eq(USER), anyString());
+    }
+
+    @Test
+    void readbackCloseZeroRowsRereadsClosedRunAndReportsExplicitFailure() {
+        AgentRun existing = pendingReceivedRun("r-raced");
+        AgentRun closed = pendingReceivedRun("r-raced");
+        closed.setStatus(world.willfrog.agent.platform.model.AgentRunStatus.FAILED);
+        closed.setLastError("unaccepted_create_closed:并发的创建已关闭");
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+        when(leaseStore.find("r-raced")).thenReturn(Optional.empty());
+        when(runMapper.markUnacceptedCreateFailedIfPending(eq("r-raced"), eq(USER), anyString()))
+                .thenReturn(0);
+        when(runMapper.findByIdAndUser("r-raced", USER)).thenReturn(closed);
+
+        assertThatThrownBy(() -> service.createRun(USER, "hello", "{}", KEY, "m", "e", false,
+                "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false))
+                .isInstanceOf(world.willfrog.agent.platform.idempotency.RunUnacceptedCreateClosedException.class)
+                .hasMessageContaining("并发的创建已关闭");
+    }
+
+    @Test
+    void readbackCloseZeroRowsRereadsAcceptedRunAsNormalReadback() {
+        AgentRun existing = pendingReceivedRun("r-raced");
+        AgentRun accepted = pendingReceivedRun("r-raced");
+        accepted.setExt("{}");
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+        when(leaseStore.find("r-raced")).thenReturn(Optional.empty());
+        when(runMapper.markUnacceptedCreateFailedIfPending(eq("r-raced"), eq(USER), anyString()))
+                .thenReturn(0);
+        when(runMapper.findByIdAndUser("r-raced", USER)).thenReturn(accepted);
+
+        AgentRunEventService.RunCreation creation = service.createRun(USER, "hello", "{}", KEY, "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false);
+
+        assertThat(creation.run()).isSameAs(accepted);
+        assertThat(creation.created()).isFalse();
+    }
+
+    @Test
+    void leaseLookupFailureTreatsCreateAsStillOwnedAndDoesNotClose() {
+        AgentRun existing = pendingReceivedRun("r-lease-error");
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+        when(leaseStore.find("r-lease-error")).thenThrow(new IllegalStateException("Redis 暂时不可用"));
+
+        AgentRunEventService.RunCreation creation = service.createRun(USER, "hello", "{}", KEY, "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false);
+
+        assertThat(creation.run()).isSameAs(existing);
+        verify(runMapper, never()).markUnacceptedCreateFailedIfPending(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void digestMismatchDoesNotCloseExistingRun() {
+        AgentRun existing = pendingReceivedRun("r-mismatch");
+        existing.setStatus(world.willfrog.agent.platform.model.AgentRunStatus.COMPLETED);
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(existing);
+
+        assertThatThrownBy(() -> service.createRun(USER, "other message", "{}", KEY, "m", "e", false,
+                "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false))
+                .isInstanceOf(RunIdempotencyConflictException.class);
+        verify(runMapper, never()).markUnacceptedCreateFailed(anyString(), anyString(), anyString());
+        verify(runMapper, never()).markUnacceptedCreateFailedIfPending(anyString(), anyString(), anyString());
+    }
+
+    private static AgentRun pendingReceivedRun(String runId) {
+        AgentRun run = existingRun(runId, digest("hello", "{}"));
+        run.setStatus(world.willfrog.agent.platform.model.AgentRunStatus.RECEIVED);
+        run.setExt("{\"form_create_state\":\"PENDING\"}");
+        return run;
     }
 
     /**

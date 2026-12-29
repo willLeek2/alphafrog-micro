@@ -664,7 +664,8 @@
     <update id="updateExt">
         UPDATE alphafrog_agent_run
         SET ext = (CASE WHEN ext -&gt; 'experiment_context' IS NOT NULL
-                       THEN (CAST(#{ext} AS jsonb) - 'experiment_context' - 'prompt_selection' - 'prompt_reference_date' - 'prompt_overlay_freeze')
+                       THEN (CAST(#{ext} AS jsonb) - 'experiment_context' - 'prompt_selection' - 'prompt_reference_date' - 'prompt_overlay_freeze'
+                                                               - 'form_experiment' - 'prompt_business_name' - 'debug_override' - 'form_create_state')
                             || jsonb_build_object('experiment_context', ext -&gt; 'experiment_context')
                             || CASE WHEN ext -&gt; 'prompt_reference_date' IS NOT NULL
                                     THEN jsonb_build_object('prompt_reference_date', ext -&gt; 'prompt_reference_date')
@@ -675,9 +676,22 @@
                             || CASE WHEN ext -&gt; 'prompt_overlay_freeze' IS NOT NULL
                                     THEN jsonb_build_object('prompt_overlay_freeze', ext -&gt; 'prompt_overlay_freeze')
                                     ELSE '{}'::jsonb END
-                       ELSE CAST(#{ext} AS jsonb) END - 'prompt_set_experiment_id')
+                       ELSE (CAST(#{ext} AS jsonb) - 'prompt_set_experiment_id'
+                                                      - 'form_experiment' - 'prompt_business_name' - 'debug_override' - 'form_create_state') END)
                   || CASE WHEN ext -&gt; 'prompt_set_experiment_id' IS NOT NULL
                           THEN jsonb_build_object('prompt_set_experiment_id', ext -&gt; 'prompt_set_experiment_id')
+                          ELSE '{}'::jsonb END
+                  || CASE WHEN ext -&gt; 'form_experiment' IS NOT NULL
+                          THEN jsonb_build_object('form_experiment', ext -&gt; 'form_experiment')
+                          ELSE '{}'::jsonb END
+                  || CASE WHEN ext -&gt; 'prompt_business_name' IS NOT NULL
+                          THEN jsonb_build_object('prompt_business_name', ext -&gt; 'prompt_business_name')
+                          ELSE '{}'::jsonb END
+                  || CASE WHEN ext -&gt; 'debug_override' IS NOT NULL
+                          THEN jsonb_build_object('debug_override', ext -&gt; 'debug_override')
+                          ELSE '{}'::jsonb END
+                  || CASE WHEN ext -&gt; 'form_create_state' IS NOT NULL
+                          THEN jsonb_build_object('form_create_state', ext -&gt; 'form_create_state')
                           ELSE '{}'::jsonb END,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = #{id}
@@ -705,6 +719,132 @@
           AND (ext -&gt; 'prompt_overlay_freeze' IS NULL
                OR ext -&gt; 'prompt_overlay_freeze' = CAST(#{freezeJson} AS jsonb))
     </update>
+
+    <!-- 形态冻结专属写入：同一条语句写 form_experiment 与三个可选键；可选参数为空时不剔除旧键、不写空值。 -->
+    <update id="confirmFormExperiment">
+        UPDATE alphafrog_agent_run
+        SET ext = (
+              SELECT COALESCE(jsonb_object_agg(k, v), '{}'::jsonb)
+                FROM jsonb_each(ext) AS e(k, v)
+               WHERE NOT (
+                     k = 'form_experiment'
+                     OR (k = 'allowed_tools' AND NULLIF(#{allowedToolsJson,jdbcType=VARCHAR}, '') IS NOT NULL)
+                     OR (k = 'debug_override' AND NULLIF(#{debugOverrideJson,jdbcType=VARCHAR}, '') IS NOT NULL)
+                     OR (k = 'prompt_business_name' AND NULLIF(#{promptBusinessName,jdbcType=VARCHAR}, '') IS NOT NULL)
+               )
+            )
+            || jsonb_build_object('form_experiment', CAST(#{formExperimentJson,jdbcType=VARCHAR} AS jsonb))
+            || CASE WHEN NULLIF(#{promptBusinessName,jdbcType=VARCHAR}, '') IS NOT NULL
+                    THEN jsonb_build_object('prompt_business_name',
+                                            to_jsonb(CAST(#{promptBusinessName,jdbcType=VARCHAR} AS text)))
+                    ELSE '{}'::jsonb END
+            || CASE WHEN NULLIF(#{debugOverrideJson,jdbcType=VARCHAR}, '') IS NOT NULL
+                    THEN jsonb_build_object('debug_override', CAST(#{debugOverrideJson,jdbcType=VARCHAR} AS jsonb))
+                    ELSE '{}'::jsonb END
+            || CASE WHEN NULLIF(#{allowedToolsJson,jdbcType=VARCHAR}, '') IS NOT NULL
+                    THEN jsonb_build_object('allowed_tools', CAST(#{allowedToolsJson,jdbcType=VARCHAR} AS jsonb))
+                    ELSE '{}'::jsonb END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+          AND status = 'RECEIVED'
+          AND ext -&gt; 'experiment_context' = CAST(#{bindingJson,jdbcType=VARCHAR} AS jsonb)
+          AND (ext -&gt; 'form_experiment' IS NULL
+               OR ext -&gt; 'form_experiment' = CAST(#{formExperimentJson,jdbcType=VARCHAR} AS jsonb))
+    </update>
+
+    <!-- 使用上报字段合并补丁：按 usage_attempt_id 防止误改；usage_first_attempt_at 只在原值为空时兜底写入。 -->
+    <update id="confirmFormExperimentUsage">
+        UPDATE alphafrog_agent_run
+        SET ext = jsonb_set(ext, '{form_experiment}',
+                            (ext -&gt; 'form_experiment')
+                            || CAST(#{formPatchJson,jdbcType=VARCHAR} AS jsonb)
+                            || CASE WHEN NULLIF(ext -&gt; 'form_experiment' -&gt;&gt; 'usage_first_attempt_at', '') IS NULL
+                                    THEN jsonb_build_object('usage_first_attempt_at', CAST(#{firstAttemptAt,jdbcType=VARCHAR} AS text))
+                                    ELSE '{}'::jsonb END, true),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+          AND ext -&gt; 'form_experiment' IS NOT NULL
+          AND ext -&gt; 'form_experiment' -&gt;&gt; 'usage_attempt_id' = #{usageAttemptId}
+    </update>
+
+    <!-- 上报入口第一步固化首次尝试时间：原值非空时不生效。 -->
+    <update id="markUsageFirstAttempt">
+        UPDATE alphafrog_agent_run
+        SET ext = jsonb_set(ext, '{form_experiment}',
+                            (ext -&gt; 'form_experiment')
+                            || jsonb_build_object('usage_first_attempt_at', CAST(#{firstAttemptAt,jdbcType=VARCHAR} AS text)), true),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+          AND ext -&gt; 'form_experiment' IS NOT NULL
+          AND ext -&gt; 'form_experiment' -&gt;&gt; 'usage_attempt_id' = #{usageAttemptId}
+          AND NULLIF(ext -&gt; 'form_experiment' -&gt;&gt; 'usage_first_attempt_at', '') IS NULL
+    </update>
+
+    <!-- 未受理创建被关闭：写入带固定前缀的关闭标记并清除受理标记。 -->
+    <update id="markUnacceptedCreateFailed">
+        UPDATE alphafrog_agent_run
+           SET status = 'FAILED',
+               last_error = CONCAT('unaccepted_create_closed:', #{reason}),
+               ext = ext - 'form_create_state',
+               updated_at = CURRENT_TIMESTAMP
+         WHERE id = #{id}
+           AND user_id = #{userId}
+           AND status = 'RECEIVED'
+    </update>
+
+    <!-- 仅幂等读回路径使用：只关闭仍带 PENDING 受理标记的未受理运行。 -->
+    <update id="markUnacceptedCreateFailedIfPending">
+        UPDATE alphafrog_agent_run
+           SET status = 'FAILED',
+               last_error = CONCAT('unaccepted_create_closed:', #{reason}),
+               ext = ext - 'form_create_state',
+               updated_at = CURRENT_TIMESTAMP
+         WHERE id = #{id}
+           AND user_id = #{userId}
+           AND status = 'RECEIVED'
+           AND ext -&gt;&gt; 'form_create_state' = 'PENDING'
+    </update>
+
+    <!-- 清除受理标记：创建流程走完步骤 8 后调用；受影响 0 行按失败处理。 -->
+    <update id="markFormCreateAccepted">
+        UPDATE alphafrog_agent_run
+           SET ext = ext - 'form_create_state', updated_at = CURRENT_TIMESTAMP
+         WHERE id = #{id}
+           AND user_id = #{userId}
+           AND status = 'RECEIVED'
+           AND ext -&gt;&gt; 'form_create_state' = 'PENDING'
+    </update>
+
+    <!-- 补偿任务扫描：只选根运行、终态、使用状态 PENDING/UNCONFIRMED，按首次尝试时间做 7 天窗口。 -->
+    <select id="selectRootsWithPendingFormUsage" resultMap="AgentRunResultMap">
+        SELECT id, user_id, ext, updated_at
+          FROM alphafrog_agent_run
+         WHERE status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
+           AND ext -&gt; 'form_experiment' IS NOT NULL
+           AND ext -&gt; 'form_experiment' -&gt;&gt; 'usage_status' IN ('PENDING', 'UNCONFIRMED')
+           AND COALESCE(ext -&gt;&gt; 'child_run', '') &lt;&gt; 'true'
+           AND (COALESCE(ext -&gt;&gt; 'root_run_id', '') = '' OR ext -&gt;&gt; 'root_run_id' = id::text)
+           AND (NULLIF(ext -&gt; 'form_experiment' -&gt;&gt; 'usage_first_attempt_at', '') IS NULL
+                OR CAST(ext -&gt; 'form_experiment' -&gt;&gt; 'usage_first_attempt_at' AS timestamptz) &gt;= CAST(#{usageWindowStart} AS timestamptz))
+         ORDER BY updated_at ASC
+         LIMIT #{limit}
+    </select>
+
+    <!-- 超期统计：首次尝试时间已固化且早于 7 天窗口、仍待上报的根数量。 -->
+    <select id="countExpiredPendingFormUsage" resultType="int">
+        SELECT COUNT(*)
+          FROM alphafrog_agent_run
+         WHERE status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
+           AND ext -&gt; 'form_experiment' IS NOT NULL
+           AND ext -&gt; 'form_experiment' -&gt;&gt; 'usage_status' IN ('PENDING', 'UNCONFIRMED')
+           AND COALESCE(ext -&gt;&gt; 'child_run', '') &lt;&gt; 'true'
+           AND (COALESCE(ext -&gt;&gt; 'root_run_id', '') = '' OR ext -&gt;&gt; 'root_run_id' = id::text)
+           AND NULLIF(ext -&gt; 'form_experiment' -&gt;&gt; 'usage_first_attempt_at', '') IS NOT NULL
+           AND CAST(ext -&gt; 'form_experiment' -&gt;&gt; 'usage_first_attempt_at' AS timestamptz) &lt; CAST(#{usageWindowStart} AS timestamptz)
+    </select>
 
     <update id="updateSnapshot">
         UPDATE alphafrog_agent_run

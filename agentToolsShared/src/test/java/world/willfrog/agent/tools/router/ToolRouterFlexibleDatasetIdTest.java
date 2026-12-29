@@ -3,6 +3,7 @@ package world.willfrog.agent.tools.router;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StressTestProperties;
@@ -34,6 +35,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class ToolRouterFlexibleDatasetIdTest {
+
+    @BeforeEach
+    void setRunContext() {
+        AgentContext.setRunId("run-flexible-test");
+    }
 
     @AfterEach
     void clear() {
@@ -139,6 +145,7 @@ class ToolRouterFlexibleDatasetIdTest {
                 new ObjectMapper(),
                 new SimpleMeterRegistry(),
                 new StressTestProperties());
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         org.springframework.test.util.ReflectionTestUtils.setField(router, "promoteDatasetTool", promoteDatasetTool);
         return router;
     }

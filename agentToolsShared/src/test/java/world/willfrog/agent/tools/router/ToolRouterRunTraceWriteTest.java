@@ -149,6 +149,7 @@ class ToolRouterRunTraceWriteTest {
                 new SimpleMeterRegistry(),
                 stressTestProperties
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         ReflectionTestUtils.setField(router, "runTraceDetailWriter", writer);
         ReflectionTestUtils.setField(router, "toolOutputRefService", toolOutputRefService);
         return router;

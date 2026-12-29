@@ -1,5 +1,6 @@
 package world.willfrog.agentlangchain.tools;
 
+import world.willfrog.agentlangchain.support.LegacyRunPermissionFixture;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
@@ -131,6 +132,7 @@ class ToolCallTraceRejectedPathsTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        LegacyRunPermissionFixture.install(router);
         ReflectionTestUtils.setField(router, "runTraceDetailWriter", writer);
         return router;
     }

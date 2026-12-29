@@ -1,6 +1,9 @@
 package world.willfrog.agent.platform.capability;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import world.willfrog.agent.platform.form.RootFormLock;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -13,6 +16,8 @@ import java.util.Map;
  * 没有该键的历史运行仍按创建时的管理员标记处理行情库查询。
  */
 public final class RunCapabilitySnapshot {
+
+    private static final Logger log = LoggerFactory.getLogger(RunCapabilitySnapshot.class);
 
     public static final String QUERY_MARKET_DB = "queryMarketDb";
     public static final String INTERNAL_CAPTURE_LLM_REQUESTS = "internal_capture_llm_requests";
@@ -39,6 +44,63 @@ public final class RunCapabilitySnapshot {
         } catch (Exception ignored) {
             return Map.of();
         }
+    }
+
+    /**
+     * 严格解析运行扩展信息：JSON 为空、非法、不是对象，或 {@code allowed_tools} 类型不对，
+     * 或 {@code form_experiment} 存在但结构不可识别时抛 {@link IllegalArgumentException}，
+     * 由调用方按失败关闭处理（不能当成「没有工具清单」放行）。
+     */
+    public static Map<String, Object> parseExtStrict(String extJson, ObjectMapper objectMapper) {
+        if (extJson == null || extJson.isBlank()) {
+            throw new IllegalArgumentException("运行扩展信息为空");
+        }
+        if (objectMapper == null) {
+            throw new IllegalArgumentException("缺少 JSON 解析工具");
+        }
+        Map<String, Object> ext = RootFormLock.parseExtMapStrict(objectMapper, extJson);
+        if (ext.containsKey("allowed_tools")) {
+            Object allowed = ext.get("allowed_tools");
+            if (!(allowed instanceof Collection<?> items)) {
+                throw new IllegalArgumentException("allowed_tools 必须是字符串数组");
+            }
+            for (Object item : items) {
+                if (!(item instanceof String text) || text.isBlank()) {
+                    throw new IllegalArgumentException("allowed_tools 只能包含非空字符串");
+                }
+            }
+        }
+        if (ext.containsKey(RootFormLock.FORM_EXPERIMENT)) {
+            // 校验 form_experiment 结构与 applied.mode 可识别；不合法时抛出异常，由调用方失败关闭。
+            RootFormLock.lockedModeStrict(ext);
+        }
+        return ext;
+    }
+
+    /**
+     * 严格解析版本的工具清单过滤：解析失败、技能形态缺 {@code allowed_tools} 都按失败关闭返回空列表；
+     * 有 {@code form_experiment} 但锁定为旧形态且缺 {@code allowed_tools} 时按旧形态放行全部工具；
+     * 无 {@code form_experiment} 且无 {@code allowed_tools} 的历史运行保持原行为放行全部工具。
+     */
+    public static List<String> filterToolNames(List<String> toolNames, String extJson, ObjectMapper objectMapper) {
+        Map<String, Object> ext;
+        try {
+            ext = parseExtStrict(extJson, objectMapper);
+        } catch (RuntimeException invalid) {
+            log.warn("运行扩展信息严格解析失败，工具清单按失败关闭返回空: {}", invalid.getMessage());
+            return List.of();
+        }
+        if (toolNames == null || toolNames.isEmpty()) {
+            return toolNames == null ? List.of() : List.copyOf(toolNames);
+        }
+        if (hasAllowedTools(ext)) {
+            return filterToolNames(toolNames, ext);
+        }
+        if (ext.containsKey(RootFormLock.FORM_EXPERIMENT) && RootFormLock.isSkillModeStrict(ext)) {
+            log.warn("运行锁定为技能形态但缺少 allowed_tools，工具清单按失败关闭返回空");
+            return List.of();
+        }
+        return List.copyOf(toolNames);
     }
 
     public static boolean hasAllowedTools(Map<String, Object> ext) {

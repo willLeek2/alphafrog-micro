@@ -66,18 +66,18 @@ public final class PromptSelectionCoordinator {
                         "根运行保留旧摘要或未知选择结构，需要补录真实集合版本");
                 PromptRunSelection local = PromptRunSelection.fromExt(saved);
                 check(referenceDate.equals(local.referenceDate()), "根运行固定日期与已保存选择不一致");
-                requireSelection(local.racingSelection(), confirmedContext);
+                requireSelection(local.racingSelection(), confirmedContext, settings.businessName());
                 return local;
             }
             TargetIdentity target = confirmedContext.getTarget();
             PromptSelection actual = prompts.resolveSelection(ResolvePromptSelectionRequest.newBuilder()
                     .setContext(confirmedContext).setSelectionKey(SELECTION_KEY)
                     .setExperimentId(settings.experimentId())
-                    .setPromptSetDefault(PromptSetDefaultChoice.newBuilder().setBusinessName(BUSINESS_NAME)
+                    .setPromptSetDefault(PromptSetDefaultChoice.newBuilder().setBusinessName(settings.businessName())
                             .setScope(PromptScope.newBuilder().setEnvironment(target.getEnvironment())
                                     .setScopeInstanceId(target.getTargetScopeInstanceId())))
                     .build());
-            requireSelection(actual, confirmedContext);
+            requireSelection(actual, confirmedContext, settings.businessName());
             PromptRunSelection result = PromptRunSelection.fromRacing(actual, referenceDate);
             FrozenPromptOverlay freeze = overlayLoader.snapshotForRun(
                     target.getEnvironment(), target.getTargetScopeInstanceId());
@@ -108,7 +108,9 @@ public final class PromptSelectionCoordinator {
             check(experiment == null || experiment.isTextual(), "根运行的提示词实验编号无效");
             String experimentId = experiment == null ? "" : experiment.textValue();
             check(experimentId.isEmpty() || !experimentId.isBlank(), "根运行的提示词实验编号无效");
-            return new RootPromptSettings(LocalDate.parse(date.textValue()), experimentId);
+            // 业务场景标识取根运行锁定值：显式顶层 prompt_business_name → form_experiment.applied → 默认值。
+            String businessName = world.willfrog.agent.platform.form.RootFormLock.promptBusinessName(ext);
+            return new RootPromptSettings(LocalDate.parse(date.textValue()), experimentId, businessName);
         } catch (ModelSendBlockedException failure) {
             throw failure;
         } catch (Exception failure) {
@@ -116,7 +118,7 @@ public final class PromptSelectionCoordinator {
         }
     }
 
-    private static void requireSelection(PromptSelection selection, RuntimeCallContext context) {
+    private static void requireSelection(PromptSelection selection, RuntimeCallContext context, String businessName) {
         check(selection.hasRoot() && selection.getRoot().equals(context.getRoot()), "平台根选择归属不一致");
         check(selection.hasTarget() && sameLogicalTarget(selection.getTarget(), context.getTarget()),
                 "平台根选择逻辑目标不一致");
@@ -124,7 +126,7 @@ public final class PromptSelectionCoordinator {
         check(selection.hasSelectedTarget() && selection.getSelectedTarget().hasPromptSetVersion(),
                 "根运行提示词准备只接受明确集合");
         check(selection.getSelectedTarget().getPromptSetVersion().getVersion() > 0, "根运行提示词准备缺少集合版本");
-        check(selection.hasOrigin() && BUSINESS_NAME.equals(selection.getOrigin().getBusinessName()),
+        check(selection.hasOrigin() && businessName.equals(selection.getOrigin().getBusinessName()),
                 "平台根选择的业务默认来源不一致");
         check(selection.getOrigin().hasValueSource() || selection.getOrigin().hasExperiment(),
                 "根选择缺少普通默认或实验来源");
@@ -134,7 +136,7 @@ public final class PromptSelectionCoordinator {
         }
     }
 
-    private record RootPromptSettings(LocalDate referenceDate, String experimentId) { }
+    private record RootPromptSettings(LocalDate referenceDate, String experimentId, String businessName) { }
 
     private static void requireBinding(RuntimeCallContext saved, RuntimeCallContext confirmed) {
         check(saved != null && saved.hasRoot() && saved.hasTarget()

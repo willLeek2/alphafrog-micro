@@ -37,6 +37,13 @@ VERSION_MIGRATIONS = (
     / "upgrades"
     / "v1.7"
     / "021_sandbox_workspace_restore_columns.sql",
+    # V1.8 平台 01 子项 A：文件写占用租约表 alphafrog_sandbox_file_holder
+    REPO_ROOT
+    / "migrate"
+    / "migrations"
+    / "upgrades"
+    / "v1.8"
+    / "011_sandbox_file_holder.sql",
 )
 
 
@@ -46,7 +53,7 @@ def needs_db() -> None:
 
 
 def ensure_store_schema() -> None:
-    """执行 033、020、021 号建表迁移（幂等），保证任务表、工作区表与归档版本表存在。
+    """执行 033、020、021、011 号建表迁移（幂等），保证任务表、工作区表、归档版本表与文件占用租约表存在。
 
     每个需要这些表的测试类都在自己的 setUpClass 里调用一次：这样同一个提交
     在空数据库和已有测试库上得到相同的结果，不依赖测试类的执行顺序。

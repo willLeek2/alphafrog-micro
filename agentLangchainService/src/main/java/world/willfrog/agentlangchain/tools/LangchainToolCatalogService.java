@@ -24,6 +24,7 @@ import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
 import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
+import world.willfrog.agent.tools.python.SandboxFileTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.search.SearchTools;
 import world.willfrog.alphafrogmicro.agent.idl.AgentToolMessage;
@@ -49,6 +50,8 @@ public class LangchainToolCatalogService {
     private final LoadToolGuideTool loadToolGuideTool;
     private final RereadToolHandler rereadToolHandler;
     private final ObjectMapper objectMapper;
+    /** 技能形态六项文件工具实现；可空。对外目录不传技能形态开关，六项新工具不出现在全量目录中。 */
+    private final SandboxFileTools sandboxFileTools;
 
     /**
      * 返回对外 API 可见的工具目录。
@@ -98,7 +101,9 @@ public class LangchainToolCatalogService {
                 rereadToolHandler,
                 true,
                 true,
-                true
+                true,
+                sandboxFileTools,
+                false
         );
 
         List<AgentToolMessage> messages = new ArrayList<>();

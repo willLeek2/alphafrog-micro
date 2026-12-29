@@ -9,7 +9,10 @@ import dev.langchain4j.service.tool.ToolProviderRequest;
 import dev.langchain4j.service.tool.ToolProviderResult;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.ObjectProvider;
+import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.form.FormArchitecture;
+import world.willfrog.agent.platform.form.RootFormLock;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentRunEventService;
@@ -24,6 +27,7 @@ import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
 import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
+import world.willfrog.agent.tools.python.SandboxFileTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -99,6 +103,8 @@ public class ToolRouterToolProvider implements ToolProvider {
     private final ToolExecutorPromptPreparation promptPreparation;
     private final AgentRunMapper agentRunMapper;
     private final RootTreeCallBudget rootTreeCallBudget;
+    /** 技能形态六项文件工具实现；可空，为空时六项新工具不会进入目录。 */
+    private final SandboxFileTools sandboxFileTools;
 
     /** 兼容装配缺少正文准备组件，托管执行入口会停止发送。 */
     public ToolRouterToolProvider(ToolRouter toolRouter, MarketDataTools marketDataTools, RagTools ragTools,
@@ -113,7 +119,7 @@ public class ToolRouterToolProvider implements ToolProvider {
         this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper,
                 agentEventService, toolThrottle, pythonSandboxDispatchStore, subAgentBridge, promptService, null,
-                null, null);
+                null, null, null);
     }
 
     /** 保留旧调度器现有的独立构造调用点；生产构造由配置类传入持久子代理桥接。 */
@@ -168,6 +174,7 @@ public class ToolRouterToolProvider implements ToolProvider {
         );
         // 智能检索开启但没有可用知识库来源时，知识库工具同样不暴露给模型。
         boolean retrievalToolsEnabled = smartRetrievalEnabled && !retrievalSources.isEmpty();
+        String runId = AgentContext.getRunId();
 
         List<ToolSpecification> specifications = ToolCatalogBuilder.buildSpecifications(
                 marketDataTools,
@@ -182,12 +189,13 @@ public class ToolRouterToolProvider implements ToolProvider {
                 rereadToolHandler,
                 webSearchEnabled,
                 codeInterpreterEnabled,
-                retrievalToolsEnabled
+                retrievalToolsEnabled,
+                sandboxFileTools,
+                resolveSkillWorkspaceEnabled(runId)
         );
         boolean subAgentEnabled = promptService != null && promptService.subAgentEnabled();
         PersistentSubAgentToolBridge bridge = !subAgentEnabled || subAgentBridge == null
                 ? null : subAgentBridge.getIfAvailable();
-        String runId = AgentContext.getRunId();
         if (!subAgentEnabled
                 || PHASE_SUB_AGENT.equals(AgentContext.getPhase())
                 || (bridge != null && runId != null && !runId.isBlank() && bridge.isChildRun(runId))) {
@@ -232,6 +240,37 @@ public class ToolRouterToolProvider implements ToolProvider {
      * 生产环境有 runId 时回退到 AgentContext 的开关值，参数未透传时也能跟随运行
      * 上下文获取当前值。</p>
      */
+    /**
+     * 按根运行读取锁定形态并换算技能形态文件工具开关：只有锁定的工具形态为技能形态才为 true；
+     * 运行编号缺失、运行或根运行查不到、ext 严格解析失败、形态结构不可识别时都按 false 处理
+     * （目录不展示六项新工具；执行入口的权限二次校验会另行失败关闭）。
+     */
+    private boolean resolveSkillWorkspaceEnabled(String runId) {
+        if (runId == null || runId.isBlank() || agentRunMapper == null) {
+            return false;
+        }
+        try {
+            AgentRun run = agentRunMapper.findById(runId);
+            if (run == null) {
+                return false;
+            }
+            Map<String, Object> runExt = RunCapabilitySnapshot.parseExtStrict(run.getExt(), objectMapper);
+            String rootRunId = RootFormLock.resolveRootRunId(
+                    RootFormLock.parseExtNode(objectMapper, run.getExt()), runId);
+            Map<String, Object> rootExt = runExt;
+            if (!rootRunId.equals(runId)) {
+                AgentRun root = agentRunMapper.findById(rootRunId);
+                if (root == null) {
+                    return false;
+                }
+                rootExt = RunCapabilitySnapshot.parseExtStrict(root.getExt(), objectMapper);
+            }
+            return FormArchitecture.MODE_SKILL_ON_DEMAND.equals(RootFormLock.lockedModeStrict(rootExt));
+        } catch (RuntimeException failure) {
+            return false;
+        }
+    }
+
     private String currentRunExt(String runId) {
         if (agentRunMapper == null || runId == null || runId.isBlank()) {
             return null;

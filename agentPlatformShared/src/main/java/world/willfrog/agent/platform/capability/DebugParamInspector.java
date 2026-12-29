@@ -24,7 +24,13 @@ public final class DebugParamInspector {
             "contextOverride",
             "context_override",
             "debugObservability",
-            "debug_observability"
+            "debug_observability",
+            "architectureOverride",
+            "architecture_override",
+            "architectureExperimentId",
+            "architecture_experiment_id",
+            "pinnedCandidateId",
+            "pinned_candidate_id"
     );
 
     private static final List<String> CUSTOM_PROVIDER_FIELDS = List.of(
@@ -112,6 +118,13 @@ public final class DebugParamInspector {
                 if (source.containsKey("debug_observability")) {
                     denied.add("debug_observability");
                 }
+            }
+        }
+        // 管理员本地架构调试参数：六个字段名逐一判断，「出现」采用「键存在且值不为 null」——
+        // 空字符串、空对象、false 都算出现，因此无调试权限的账号带空值也会被拒；不看真假值。
+        for (String field : world.willfrog.agent.platform.form.FormDebugParams.ALL_FIELDS) {
+            if (isPresent(field, source) && (capabilities == null || !capabilities.allowDebugMode())) {
+                denied.add(field);
             }
         }
     }

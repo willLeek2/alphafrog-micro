@@ -8,6 +8,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.form.FormToolPolicy;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
@@ -85,7 +86,8 @@ class LangchainToolCatalogServiceConsistencyTest {
                 promoteDatasetTool,
                 loadToolGuideTool,
                 rereadToolHandler,
-                objectMapper
+                objectMapper,
+                null
         );
     }
 
@@ -108,15 +110,20 @@ class LangchainToolCatalogServiceConsistencyTest {
                 rereadToolHandler,
                 true,
                 true,
-                true
+                true,
+                null,
+                false
         ).stream()
                 .map(dev.langchain4j.agent.tool.ToolSpecification::name)
                 .collect(Collectors.toSet());
 
         assertEquals(runtimeNames, apiNames,
                 "API 目录应与运行时 builder 在能力门控全开时的结果一致");
-        assertEquals(AgentToolRegistry.declaredToolNames(), apiNames,
-                "API 全量视图应包含注册表全部 31 个声明");
+        Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
+                .filter(name -> !FormToolPolicy.SKILL_WORKSPACE_FILE_TOOLS.contains(name))
+                .collect(Collectors.toSet());
+        assertEquals(expected, apiNames,
+                "API 全量视图应包含旧形态 31 个声明，不包含技能形态六项文件工具");
     }
 
     @Test

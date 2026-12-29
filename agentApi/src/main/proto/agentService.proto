@@ -158,6 +158,22 @@ message AgentRunMetricsItem {
   string completed_at = 5;
   double total_cost = 6;
   bool has_total_cost = 7;
+  int64 input_tokens = 8;
+  int64 output_tokens = 9;
+  int64 cached_tokens = 10;
+  double cost_amount = 11;
+  double provider_actual_cost = 12;
+  double provider_cache_discount = 13;
+  int32 abnormal_billing_count = 14;
+  bool has_abnormal_billing = 15;
+  int32 turns = 16;
+  int32 call_failure_count = 17;
+  int32 llm_call_failure_count = 18;
+  int32 tool_call_failure_count = 19;
+  double judge_score = 20;
+  bool has_judge_score = 21;
+  double judge_max_score = 22;
+  string score_label = 23;
 }
 
 message BatchGetRunMetricsResponse {

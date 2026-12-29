@@ -16,6 +16,7 @@ import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
 import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
+import world.willfrog.agent.tools.python.SandboxFileTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.registry.AgentToolRegistry.CapabilityGate;
@@ -47,7 +48,9 @@ final class ToolCatalogBuilder {
                                                        RereadToolHandler rereadToolHandler,
                                                        boolean webSearchEnabled,
                                                        boolean codeInterpreterEnabled,
-                                                       boolean smartRetrievalEnabled) {
+                                                       boolean smartRetrievalEnabled,
+                                                       SandboxFileTools sandboxFileTools,
+                                                       boolean skillWorkspaceEnabled) {
         List<ToolSpecification> specifications = new ArrayList<>();
         addSpecsIfPresent(specifications, marketDataTools);
         addSpecsIfPresent(specifications, ragTools);
@@ -59,10 +62,11 @@ final class ToolCatalogBuilder {
         addSpecsIfPresent(specifications, promoteDatasetTool);
         addSpecsIfPresent(specifications, loadToolGuideTool);
         addSpecsIfPresent(specifications, rereadToolHandler);
+        addSpecsIfPresent(specifications, sandboxFileTools);
 
         List<ToolSpecification> filtered = specifications.stream()
                 .filter(spec -> isCapabilityEnabled(AgentToolRegistry.require(spec.name()).capabilityGate(),
-                        webSearchEnabled, codeInterpreterEnabled, smartRetrievalEnabled))
+                        webSearchEnabled, codeInterpreterEnabled, smartRetrievalEnabled, skillWorkspaceEnabled))
                 .collect(Collectors.toCollection(ArrayList::new));
 
         List<ToolSpecification> merged = MarketDataAdvancedToolCatalog.mergeCanonical(filtered);
@@ -94,12 +98,14 @@ final class ToolCatalogBuilder {
     private static boolean isCapabilityEnabled(CapabilityGate gate,
                                                boolean webSearchEnabled,
                                                boolean codeInterpreterEnabled,
-                                               boolean smartRetrievalEnabled) {
+                                               boolean smartRetrievalEnabled,
+                                               boolean skillWorkspaceEnabled) {
         return switch (gate) {
             case NONE -> true;
             case WEB_SEARCH -> webSearchEnabled;
             case CODE_INTERPRETER -> codeInterpreterEnabled;
             case SMART_RETRIEVAL -> smartRetrievalEnabled;
+            case SKILL_WORKSPACE -> skillWorkspaceEnabled;
             case ADJ_FACTOR -> true;
         };
     }

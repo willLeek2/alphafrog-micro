@@ -1120,3 +1120,177 @@ class CancelTaskResponse(BaseModel):
     status: Optional[TaskStatus] = None
     error: Optional[str] = None
 # === end D11 (task #108) ===
+
+
+# === V1.8 平台 01 子项 A：受控单文件接口（与 pythonSandbox.proto 新增消息对齐） ===
+# HTTP JSON 键名与 proto 字段经 SandboxProtoJsonCodec 转 snake_case 后一致；
+# 业务拒绝走 HTTP 200 + error（code/message/retryable），成功回复 error 为 None。
+
+
+class SandboxFileError(BaseModel):
+    """文件接口统一错误体：稳定错误码、中文消息、是否可重试。"""
+
+    code: str
+    message: str
+    retryable: bool = False
+
+
+class _SandboxFilePathRequest(BaseModel):
+    """工作区类与只读根路径请求的公共字段（path 是唯一权威路径）。"""
+
+    run_id: str = ""
+    workspace_id: str = ""
+    workspace_generation: Optional[str] = None
+    path: str = ""
+    root: str = ""
+    input_root: str = ""
+
+
+class ListSandboxFilesRequest(_SandboxFilePathRequest):
+    pattern: str = ""
+    recursive: bool = False
+    max_entries: int = 200
+
+
+class SandboxFileEntry(BaseModel):
+    name: str = ""
+    # file 或 dir；符号链接、FIFO 等特殊文件不列出。
+    type: str = ""
+    size: int = 0
+    # Unix 秒。
+    mtime: int = 0
+    path: str = ""
+
+
+class ListSandboxFilesReply(BaseModel):
+    entries: List[SandboxFileEntry] = Field(default_factory=list)
+    truncated: bool = False
+    error: Optional[SandboxFileError] = None
+
+
+class ReadSandboxFileChunkRequest(_SandboxFilePathRequest):
+    start_line: int = 1
+    start_byte_offset: int = 0
+    max_lines: int = 200
+    max_bytes: int = 1048576
+
+
+class ReadSandboxFileChunkReply(BaseModel):
+    text: str = ""
+    start_line: int = 0
+    start_byte_offset: int = 0
+    line_count: int = 0
+    total_lines: int = 0
+    total_bytes: int = 0
+    next_line: int = 0
+    next_byte_offset: int = 0
+    eof: bool = False
+    truncated_by_bytes: bool = False
+    line_truncated: bool = False
+    error: Optional[SandboxFileError] = None
+
+
+class BeginSandboxFileWriteRequest(_SandboxFilePathRequest):
+    total_size: int = 0
+    expected_sha256: str = ""
+
+
+class BeginSandboxFileWriteReply(BaseModel):
+    upload_id: str = ""
+    error: Optional[SandboxFileError] = None
+
+
+class WriteSandboxFileChunkRequest(BaseModel):
+    upload_id: str = ""
+    offset: int = 0
+    # 原始字节的标准 Base64 文本（proto bytes 经 codec 进入 HTTP JSON 的形态）。
+    data: str = ""
+
+
+class WriteSandboxFileChunkReply(BaseModel):
+    bytes_written: int = 0
+    error: Optional[SandboxFileError] = None
+
+
+class FinishSandboxFileWriteRequest(BaseModel):
+    upload_id: str = ""
+    sha256: str = ""
+
+
+class FinishSandboxFileWriteReply(BaseModel):
+    path: str = ""
+    size_bytes: int = 0
+    created: bool = False
+    error: Optional[SandboxFileError] = None
+
+
+class AbortSandboxFileWriteRequest(BaseModel):
+    upload_id: str = ""
+
+
+class AbortSandboxFileWriteReply(BaseModel):
+    error: Optional[SandboxFileError] = None
+
+
+class ReplaceSandboxFileTextRequest(_SandboxFilePathRequest):
+    old_text: str = ""
+    new_text: str = ""
+    expected_replacements: int = 1
+
+
+class ReplaceSandboxFileTextReply(BaseModel):
+    replacements: int = 0
+    size_bytes: int = 0
+    error: Optional[SandboxFileError] = None
+
+
+class DeleteSandboxFileRequest(_SandboxFilePathRequest):
+    pass
+
+
+class DeleteSandboxFileReply(BaseModel):
+    deleted: bool = False
+    path: str = ""
+    error: Optional[SandboxFileError] = None
+
+
+class SearchSandboxFilesRequest(_SandboxFilePathRequest):
+    pattern: str = ""
+    regex: bool = False
+    case_sensitive: bool = True
+    max_matches: int = 100
+    max_file_bytes: int = 10485760
+
+
+class SandboxFileMatch(BaseModel):
+    path: str = ""
+    line_number: int = 0
+    line_text: str = ""
+
+
+class SandboxSkippedReasons(BaseModel):
+    binary: int = 0
+    too_large: int = 0
+    symlink: int = 0
+    special: int = 0
+
+
+class SearchSandboxFilesReply(BaseModel):
+    matches: List[SandboxFileMatch] = Field(default_factory=list)
+    match_count: int = 0
+    truncated: bool = False
+    skipped_files: int = 0
+    skipped_reasons: Optional[SandboxSkippedReasons] = None
+    error: Optional[SandboxFileError] = None
+
+
+class GetSkillCatalogDigestRequest(BaseModel):
+    pass
+
+
+class GetSkillCatalogDigestReply(BaseModel):
+    digest: str = ""
+    file_count: int = 0
+    total_bytes: int = 0
+    configured: bool = False
+    error: Optional[SandboxFileError] = None

@@ -2,6 +2,8 @@ package world.willfrog.agent.tools.router;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StressTestProperties;
@@ -34,6 +36,16 @@ import static org.mockito.Mockito.when;
  * ToolRouter 对 resolveFinanceMethods 的路由测试。
  */
 class ToolRouterFinanceMethodRouteTest {
+
+    @BeforeEach
+    void setRunContext() {
+        AgentContext.setRunId("run-finance-test");
+    }
+
+    @AfterEach
+    void clearRunContext() {
+        AgentContext.clear();
+    }
 
     @SuppressWarnings("unchecked")
     @Test
@@ -70,6 +82,7 @@ class ToolRouterFinanceMethodRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
                 "resolveFinanceMethods",
@@ -99,6 +112,7 @@ class ToolRouterFinanceMethodRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         assertTrue(router.supportedTools().contains("resolveFinanceMethods"));
         assertEquals(1, router.supportedTools().stream().filter("resolveFinanceMethods"::equals).count());
     }

@@ -19,6 +19,7 @@ import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.debug.DebugObservabilityRequest;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.form.RootFormLock;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentCreditService;
@@ -219,6 +220,75 @@ public class LangchainLinearRunPipelineImpl {
     }
 
     /**
+     * 单循环直接执行（direct 形态）的首段准备：不走两阶段规划，只完成运行前检查与环境解析，
+     * 落一份最小空计划并发出 PLAN_READY，随后由本分段继续执行首个模型回合。
+     *
+     * <p>返回 false 表示准备没有完成：调用方不执行模型回合，按失败结果提交分段；终态由协调侧
+     * 重读运行状态后统一收尾。本方法不抛异常。</p>
+     */
+    public boolean prepareDualPoolDirectRun(AgentRun initialRun) {
+        if (initialRun == null || isBlank(initialRun.getId())) {
+            return false;
+        }
+        AgentRun run = findLocalRun(initialRun.getId());
+        if (run == null || run.getStatus() != AgentRunStatus.RECEIVED) {
+            return false;
+        }
+        String runId = run.getId();
+        String userId = run.getUserId();
+        String userGoal = "";
+        String stage = "prepare_run_context";
+        try {
+            if (!prepareRunContext(run)) {
+                return false;
+            }
+            stage = "precheck_runnable";
+            if (!precheckRunnable(run)) {
+                return false;
+            }
+            emitExecutionStarted(run);
+            stage = "resolve_stage_inputs";
+            StageInputs inputs = resolveStageInputs(run);
+            userGoal = inputs.userGoal();
+            stage = "persist_direct_plan";
+            LangchainTodoPlan plan = LangchainTodoPlan.builder()
+                    .analysis("direct")
+                    .items(List.of())
+                    .executionMode(PlanExecutionMode.LINEAR)
+                    .dependencyCheck(null)
+                    .build();
+            if (!persistPlan(runId, userId, plan)) {
+                return false;
+            }
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("execution_mode", PlanExecutionMode.LINEAR.name());
+            payload.put("requested_execution_mode", inputs.requestedExecutionMode().name());
+            payload.put("planned_execution_mode", "");
+            payload.put("effective_execution_mode", PlanExecutionMode.LINEAR.name());
+            payload.put("workflow", "direct");
+            payload.put("planning_mode", PlanningMode.DIRECT.wireValue());
+            payload.put("todo_count", 0);
+            payload.put("plan", planReadyEventPlan(plan));
+            payload.put("reason", "direct_loop");
+            eventService.append(runId, userId, "PLAN_READY", payload);
+            return true;
+        } catch (Exception e) {
+            log.error("direct Run 的准备回合失败: runId={}", runId, e);
+            publishFailure(runId, userId, userGoal,
+                    LangchainWorkflowResult.builder()
+                            .success(false)
+                            .failureReason(e.getMessage())
+                            .toolCallsUsed(0)
+                            .build(),
+                    e, stage);
+            tryScheduleSettlement(runId, userId);
+            return false;
+        } finally {
+            AgentContext.clear();
+        }
+    }
+
+    /**
      * 节点 Worker 在每个执行分段开始前从 Run 的持久化配置重建模型、工具和对话上下文。
      * 不重新规划，也不改变 Run 状态。
      */
@@ -364,7 +434,20 @@ public class LangchainLinearRunPipelineImpl {
                                                      String reason,
                                                      Map<String, Object> failureMetadata,
                                                      int toolCallsUsed) {
-        if (run == null || run.getStatus() != AgentRunStatus.EXECUTING) {
+        return persistDualPoolFailureWithoutPlan(run, reason, failureMetadata, toolCallsUsed,
+                AgentRunStatus.EXECUTING);
+    }
+
+    /**
+     * 没有计划可写时直接写失败终态，允许指定期望的当前状态：两阶段协调一般期望 EXECUTING；
+     * direct 首段准备在进入 EXECUTING 之前（仍为 RECEIVED）失败时由协调侧以 RECEIVED 收尾。
+     */
+    public boolean persistDualPoolFailureWithoutPlan(AgentRun run,
+                                                     String reason,
+                                                     Map<String, Object> failureMetadata,
+                                                     int toolCallsUsed,
+                                                     AgentRunStatus expectedStatus) {
+        if (run == null || expectedStatus == null || run.getStatus() != expectedStatus) {
             return false;
         }
         boolean durable = publishFailureInternal(
@@ -375,7 +458,7 @@ public class LangchainLinearRunPipelineImpl {
                         .failureMetadata(failureMetadata)
                         .toolCallsUsed(Math.max(0, toolCallsUsed))
                         .build(),
-                null, "dual_pool_coordination");
+                null, "dual_pool_coordination", expectedStatus);
         if (durable) {
             tryScheduleSettlement(run.getId(), run.getUserId());
         }
@@ -515,6 +598,9 @@ public class LangchainLinearRunPipelineImpl {
             eventService.append(runId, userId, "EXECUTION_BLOCKED",
                     Map.of("reason", reason, "by", "credit_pre_check", "engine", "agentLangchainService"));
             markRunStatus(runId, AgentRunStatus.FAILED);
+            if (finalizationService != null) {
+                finalizationService.publishFinalizedEvent(runId, userId, AgentRunStatus.FAILED.name());
+            }
             return false;
         }
         if (updateStatusForLocal(runId, userId, AgentRunStatus.RECEIVED, AgentRunStatus.EXECUTING) != 1) {
@@ -527,17 +613,32 @@ public class LangchainLinearRunPipelineImpl {
 
     /** 阶段三：先写 EXECUTION_STARTED，让前端和压测脚本知道 run 已经从队列进入执行线程。 */
     private void emitExecutionStarted(AgentRun run) {
-        // 此时还没完成 planning，所以 workflow 先标当前形态（pending_plan / frozen_plan_restart），PLAN_READY 再给出 linear/dag。
-        boolean frozenRestart = "frozen_plan_restart".equals(formKind());
+        boolean direct = lockedDirectPlanning(run);
+        // planning_mode 读根运行锁定的形态：direct 由形态实验或调试覆盖锁定后启用，没有锁定的运行（含旧形态）仍为 planned。
+        PlanningMode lockedPlanningMode = direct ? PlanningMode.DIRECT : PlanningMode.PLANNED;
+        // 此时还没完成 planning，所以 workflow 先标当前形态（pending_plan / frozen_plan_restart / direct），PLAN_READY 再给出 linear/dag。
+        boolean frozenRestart = !direct && "frozen_plan_restart".equals(formKind());
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("run_id", run.getId());
         payload.put("engine", "agentLangchainService");
-        payload.put("workflow", formKind());
-        // 当前真实执行形态一律先拆解计划（冻结计划恢复同样属于有计划）；direct 执行路径待 frog 裁定后再启用。
-        payload.put("planning_mode", PlanningMode.PLANNED.wireValue());
+        payload.put("workflow", direct ? "direct" : formKind());
+        payload.put("planning_mode", lockedPlanningMode.wireValue());
         payload.put("service_restart", frozenRestart);
         payload.put("restart_attempt", run.getRestartAttempt() == null ? 0 : run.getRestartAttempt());
         eventService.append(run.getId(), run.getUserId(), "EXECUTION_STARTED", payload);
+    }
+
+    /** 宽松读取根运行锁定的执行路径：direct 才启用单循环直接执行，读取失败按 planned 处理。 */
+    private boolean lockedDirectPlanning(AgentRun run) {
+        if (run == null || isBlank(run.getExt())) {
+            return false;
+        }
+        try {
+            JsonNode ext = objectMapper.readTree(run.getExt());
+            return RootFormLock.isDirectPlanning(ext);
+        } catch (Exception failure) {
+            return false;
+        }
     }
 
     /**
@@ -1172,6 +1273,17 @@ public class LangchainLinearRunPipelineImpl {
                                            LangchainWorkflowResult result,
                                            Throwable throwable,
                                            String stage) {
+        return publishFailureInternal(runId, userId, userGoal, result, throwable, stage,
+                AgentRunStatus.EXECUTING);
+    }
+
+    private boolean publishFailureInternal(String runId,
+                                           String userId,
+                                           String userGoal,
+                                           LangchainWorkflowResult result,
+                                           Throwable throwable,
+                                           String stage,
+                                           AgentRunStatus expectedStatus) {
         if (abortIfStopped(runId, userId, "before_failure_persist")) {
             return hasDurableStopState(runId);
         }
@@ -1193,7 +1305,7 @@ public class LangchainLinearRunPipelineImpl {
                 AgentRunStatus.FAILED,
                 decision.getObservabilityFailureType(),
                 decision.getReason());
-        int updated = updateTerminalForLocal(runId, userId, AgentRunStatus.EXECUTING,
+        int updated = updateTerminalForLocal(runId, userId, expectedStatus,
                 AgentRunStatus.FAILED, snapshot, true, decision.getReason());
         if (updated != 1) {
             log.warn("FAILED snapshot was not persisted for run={} failureReason={}",

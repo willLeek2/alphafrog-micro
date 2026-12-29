@@ -1,7 +1,9 @@
 package world.willfrog.agent.platform.capability;
 
 import org.junit.jupiter.api.Test;
+import world.willfrog.agent.platform.form.FormDebugParams;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -55,5 +57,61 @@ class DebugParamInspectorTest {
                 Map.of()
         );
         assertEquals(List.of(), denied);
+    }
+
+    @Test
+    void sixArchitectureDebugFieldsDeniedForContextAndTopLevelWithPresenceSemantics() {
+        UserCapabilities caps = UserCapabilities.builder()
+                .roleKey("general_research")
+                .build();
+        Object[] presentValues = new Object[] {"", Map.of(), false, "candidate-1", Map.of("mode", "SKILL_ON_DEMAND")};
+        for (String field : FormDebugParams.ALL_FIELDS) {
+            for (Object value : presentValues) {
+                List<String> inContext = DebugParamInspector.deniedFields(caps, Map.of(), Map.of(field, value));
+                assertEquals(List.of(field), inContext, "context " + field + "=" + value);
+                List<String> inTopLevel = DebugParamInspector.deniedFields(caps, Map.of(field, value), Map.of());
+                assertEquals(List.of(field), inTopLevel, "topLevel " + field + "=" + value);
+            }
+            Map<String, Object> withNull = new HashMap<>();
+            withNull.put(field, null);
+            assertEquals(List.of(), DebugParamInspector.deniedFields(caps, Map.of(), withNull),
+                    "null value in context is not present: " + field);
+            assertEquals(List.of(), DebugParamInspector.deniedFields(caps, withNull, Map.of()),
+                    "null value in topLevel is not present: " + field);
+        }
+        assertEquals(List.of(), DebugParamInspector.deniedFields(caps, Map.of(), Map.of()),
+                "absent fields are allowed");
+    }
+
+    @Test
+    void sixArchitectureDebugFieldsAllowedWithDebugModePermission() {
+        UserCapabilities caps = UserCapabilities.builder()
+                .roleKey("internal_admin")
+                .allowDebugMode(true)
+                .build();
+        Map<String, Object> context = new HashMap<>();
+        for (String field : FormDebugParams.ALL_FIELDS) {
+            context.put(field, "");
+        }
+        context.put("architectureOverride", Map.of("mode", "SKILL_ON_DEMAND"));
+        context.put("architectureExperimentId", "exp-1");
+        context.put("pinnedCandidateId", "candidate-1");
+        assertEquals(List.of(), DebugParamInspector.deniedFields(caps, Map.of(), context));
+    }
+
+    @Test
+    void architectureDebugFieldsDeniedListCollectsAllFieldsPresentAcrossBothMaps() {
+        UserCapabilities caps = UserCapabilities.builder()
+                .roleKey("general_research")
+                .build();
+        Map<String, Object> context = new HashMap<>();
+        context.put("architecture_override", Map.of());
+        context.put("pinned_candidate_id", null);
+        context.put("pinnedCandidateId", "c1");
+        List<String> denied = DebugParamInspector.deniedFields(
+                caps,
+                Map.of("architectureExperimentId", "exp-1"),
+                context);
+        assertEquals(List.of("architectureExperimentId", "architecture_override", "pinnedCandidateId"), denied);
     }
 }

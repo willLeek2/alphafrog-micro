@@ -29,7 +29,8 @@ public class RacingClientConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public RacingExperimentClient racingExperimentClient(RacingTransport transport) {
-        return new RacingExperimentClient(transport);
+    public RacingExperimentClient racingExperimentClient(RacingTransport transport,
+                                                         RacingClientSettings settings) {
+        return new RacingExperimentClient(transport, settings);
     }
 }

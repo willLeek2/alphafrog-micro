@@ -94,38 +94,41 @@ public class ExperimentResultMetricAssembler {
         Double cost = item.getHasTotalCost() ? item.getTotalCost() : null;
         String startedAt = blankToNull(item.getStartedAt());
         String completedAt = blankToNull(item.getCompletedAt());
+        String scoreLabel = blankToNull(item.getScoreLabel());
+        // 模型调用轮数为 0 表示没有计费数据：新增的费用与失败计数字段保持 null，不写成 0。
+        boolean hasTurnMetrics = item.getTurns() > 0;
+        boolean hasJudgeScore = item.getHasJudgeScore();
         return new RootRunMetrics(blankToNull(item.getStatus()), startedAt, completedAt,
-                durationMillis(startedAt, completedAt), cost, UNRATED, true);
+                durationMillis(startedAt, completedAt), cost, scoreLabel == null ? UNRATED : scoreLabel, true,
+                hasTurnMetrics ? item.getInputTokens() : null,
+                hasTurnMetrics ? item.getOutputTokens() : null,
+                hasTurnMetrics ? item.getCachedTokens() : null,
+                hasTurnMetrics ? item.getCostAmount() : null,
+                hasTurnMetrics ? item.getProviderActualCost() : null,
+                hasTurnMetrics ? item.getProviderCacheDiscount() : null,
+                hasTurnMetrics ? item.getAbnormalBillingCount() : null,
+                hasTurnMetrics ? item.getHasAbnormalBilling() : null,
+                hasTurnMetrics ? item.getTurns() : null,
+                hasTurnMetrics ? item.getCallFailureCount() : null,
+                hasTurnMetrics ? item.getLlmCallFailureCount() : null,
+                hasTurnMetrics ? item.getToolCallFailureCount() : null,
+                hasJudgeScore ? item.getJudgeScore() : null,
+                hasJudgeScore ? item.getJudgeMaxScore() : null);
     }
 
+    /**
+     * 单个根运行与批量路径共用同一份批量读取结果，避免单根与批量两套口径。
+     * 未登录返回 unsigned()、空白编号返回 unavailable()，这两种情况在进入批量路径前直接短路。
+     */
     private RootRunMetrics readOne(AgentAuthSupport.AgentAuthContext caller, String rootRunId) {
-        AgentRunMessage run;
-        try {
-            run = runs.getRun(GetAgentRunRequest.newBuilder()
-                    .setUserId(caller.userId())
-                    .setId(rootRunId)
-                    .setIsAdmin(caller.admin())
-                    .build());
-        } catch (RpcException failure) {
+        if (caller == null || caller.userId() == null) {
+            return RootRunMetrics.unsigned();
+        }
+        if (rootRunId == null || rootRunId.isBlank()) {
             return RootRunMetrics.unavailable();
         }
-        Double cost = null;
-        try {
-            AgentRunCostMessage loaded = runs.getRunCost(GetAgentRunCostRequest.newBuilder()
-                    .setUserId(caller.userId())
-                    .setId(rootRunId)
-                    .setIsAdmin(caller.admin())
-                    .build());
-            if (loaded.getHasTotalCost()) {
-                cost = loaded.getTotalCost();
-            }
-        } catch (RpcException failure) {
-            cost = null;
-        }
-        String startedAt = blankToNull(run.getStartedAt());
-        String completedAt = blankToNull(run.getCompletedAt());
-        return new RootRunMetrics(blankToNull(run.getStatus()), startedAt, completedAt,
-                durationMillis(startedAt, completedAt), cost, UNRATED, true);
+        RootRunMetrics loaded = loadByRoots(caller, List.of(rootRunId)).get(rootRunId);
+        return loaded == null ? RootRunMetrics.unavailable() : loaded;
     }
 
     private static Long durationMillis(String startedAt, String completedAt) {
@@ -145,13 +148,22 @@ public class ExperimentResultMetricAssembler {
     }
 
     public record RootRunMetrics(String status, String startedAt, String completedAt, Long durationMillis,
-            Double totalCost, String scoreLabel, boolean signedIn) {
+            Double totalCost, String scoreLabel, boolean signedIn,
+            Long inputTokens, Long outputTokens, Long cachedTokens,
+            Double costAmount, Double providerActualCost, Double providerCacheDiscount,
+            Integer abnormalBillingCount, Boolean hasAbnormalBilling,
+            Integer turns, Integer callFailureCount, Integer llmCallFailureCount, Integer toolCallFailureCount,
+            Double judgeScore, Double judgeMaxScore) {
         public static RootRunMetrics unsigned() {
-            return new RootRunMetrics(null, null, null, null, null, UNRATED, false);
+            return new RootRunMetrics(null, null, null, null, null, UNRATED, false,
+                    null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null);
         }
 
         public static RootRunMetrics unavailable() {
-            return new RootRunMetrics(null, null, null, null, null, UNRATED, true);
+            return new RootRunMetrics(null, null, null, null, null, UNRATED, true,
+                    null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null);
         }
     }
 }

@@ -14,6 +14,7 @@ import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.agent.platform.form.FormDebugParams;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
@@ -23,6 +24,7 @@ import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -49,7 +51,8 @@ class LangchainFollowUpServiceTest {
             world.willfrog.agentlangchain.gateway.GatewayTestFixtures.
                     withIdentity(runMapper, "stable", GENERATION),
             userCapabilityResolver,
-            mock(UserDao.class));
+            mock(UserDao.class),
+            mock(world.willfrog.agent.platform.childrun.ChildRunIntentStore.class));
 
     {
         lenient().when(userCapabilityResolver.resolve(nullable(User.class))).thenReturn(defaultCapabilities());
@@ -126,8 +129,88 @@ class LangchainFollowUpServiceTest {
         assertEquals("accepted", response.getStatus());
         verify(runMapper).admitFollowUpForDeployment(
                 eq("r1"), eq("u1"), eq("stable"), isNull(), any());
-        verify(eventService).refreshCapabilitySnapshot(eq("r1"), eq("u1"), anyMap());
+        verify(eventService).refreshCapabilitySnapshot(eq("r1"), eq("u1"), anyMap(), eq("r1"));
         verify(pipeline).launchAsync(received);
+    }
+
+    @Test
+    void sendMessageRefreshesCapabilitySnapshotWithRootRunIdFromChildRunIntentStore() {
+        world.willfrog.agent.platform.childrun.ChildRunIntentStore childStore =
+                mock(world.willfrog.agent.platform.childrun.ChildRunIntentStore.class);
+        when(childStore.rootRunIdOf("child-1")).thenReturn(java.util.Optional.of(" root-1 "));
+        LangchainFollowUpService childService = new LangchainFollowUpService(
+                readService, runMapper, eventService, messageService, stateStore, pipeline,
+                world.willfrog.agentlangchain.gateway.GatewayTestFixtures.
+                        withIdentity(runMapper, "stable", GENERATION),
+                userCapabilityResolver,
+                mock(UserDao.class),
+                childStore);
+        AgentRun completed = run(AgentRunStatus.COMPLETED);
+        AgentRun received = run(AgentRunStatus.RECEIVED);
+        AgentRunMessage userMessage = new AgentRunMessage();
+        userMessage.setId(99L);
+        userMessage.setSeq(2);
+        when(readService.requireWritableRun("child-1", "u1")).thenReturn(completed);
+        when(runMapper.findByIdAndUserForDeployment("child-1", "u1", "stable", null))
+                .thenReturn(received);
+        when(runMapper.findByIdAndUser("child-1", "u1")).thenReturn(received);
+        when(eventService.shouldMarkExpired(completed)).thenReturn(false);
+        when(messageService.buildMetaJson(any(), any(), any(), any())).thenReturn("{}");
+        when(messageService.createUserMessage(eq("child-1"), eq("follow up"), any())).thenReturn(userMessage);
+        when(eventService.nextTtlExpiresAt()).thenReturn(OffsetDateTime.now().plusHours(1));
+        when(runMapper.admitFollowUpForDeployment(
+                eq("child-1"), eq("u1"), eq("stable"), isNull(), any())).thenReturn(1);
+
+        var response = childService.sendMessage(SendAgentMessageRequest.newBuilder()
+                .setUserId("u1")
+                .setRunId("child-1")
+                .setContent("follow up")
+                .setDeploymentId("stable")
+                .setDeploymentGenerationId(GENERATION)
+                .build());
+
+        assertEquals("accepted", response.getStatus());
+        verify(eventService).refreshCapabilitySnapshot(eq("child-1"), eq("u1"), anyMap(), eq("root-1"));
+    }
+
+    @Test
+    void sendMessageFallsBackToCurrentRunIdWhenChildRootLookupFails() {
+        world.willfrog.agent.platform.childrun.ChildRunIntentStore childStore =
+                mock(world.willfrog.agent.platform.childrun.ChildRunIntentStore.class);
+        when(childStore.rootRunIdOf("child-1")).thenThrow(new IllegalStateException("存储暂时不可用"));
+        LangchainFollowUpService childService = new LangchainFollowUpService(
+                readService, runMapper, eventService, messageService, stateStore, pipeline,
+                world.willfrog.agentlangchain.gateway.GatewayTestFixtures.
+                        withIdentity(runMapper, "stable", GENERATION),
+                userCapabilityResolver,
+                mock(UserDao.class),
+                childStore);
+        AgentRun completed = run(AgentRunStatus.COMPLETED);
+        AgentRun received = run(AgentRunStatus.RECEIVED);
+        AgentRunMessage userMessage = new AgentRunMessage();
+        userMessage.setId(99L);
+        userMessage.setSeq(2);
+        when(readService.requireWritableRun("child-1", "u1")).thenReturn(completed);
+        when(runMapper.findByIdAndUserForDeployment("child-1", "u1", "stable", null))
+                .thenReturn(received);
+        when(runMapper.findByIdAndUser("child-1", "u1")).thenReturn(received);
+        when(eventService.shouldMarkExpired(completed)).thenReturn(false);
+        when(messageService.buildMetaJson(any(), any(), any(), any())).thenReturn("{}");
+        when(messageService.createUserMessage(eq("child-1"), eq("follow up"), any())).thenReturn(userMessage);
+        when(eventService.nextTtlExpiresAt()).thenReturn(OffsetDateTime.now().plusHours(1));
+        when(runMapper.admitFollowUpForDeployment(
+                eq("child-1"), eq("u1"), eq("stable"), isNull(), any())).thenReturn(1);
+
+        var response = childService.sendMessage(SendAgentMessageRequest.newBuilder()
+                .setUserId("u1")
+                .setRunId("child-1")
+                .setContent("follow up")
+                .setDeploymentId("stable")
+                .setDeploymentGenerationId(GENERATION)
+                .build());
+
+        assertEquals("accepted", response.getStatus());
+        verify(eventService).refreshCapabilitySnapshot(eq("child-1"), eq("u1"), anyMap(), eq("child-1"));
     }
 
     @Test
@@ -168,6 +251,62 @@ class LangchainFollowUpServiceTest {
                         .setDeploymentGenerationId(GENERATION)
                         .build()));
         assertTrue(thrown.getMessage().contains(AgentPermissionDeniedException.ERROR_CODE));
+        verify(eventService, never()).refreshCapabilitySnapshot(anyString(), anyString(), any());
+    }
+
+    @Test
+    void followUpArchitectureDebugParamsInContextOverrideRejectedBeforePermissionCheck() {
+        UserCapabilities allAllowed = UserCapabilities.builder()
+                .roleKey("internal_admin")
+                .allowDebugMode(true)
+                .allowCaptureLlmRequests(true)
+                .allowStageConfigOverride(true)
+                .allowPlannerCandidateCount(true)
+                .allowContextOverride(true)
+                .allowCustomProvider(true)
+                .build();
+        when(userCapabilityResolver.resolve(nullable(User.class))).thenReturn(allAllowed);
+        AgentRun completed = run(AgentRunStatus.COMPLETED);
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
+                .thenReturn(completed);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(completed);
+        for (String field : FormDebugParams.ALL_FIELDS) {
+            for (String value : List.of("null", "\"\"", "\"candidate-1\"", "{}")) {
+                String contextOverride = "{\"" + field + "\":" + value + "}";
+                IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () ->
+                        service.sendMessage(SendAgentMessageRequest.newBuilder()
+                                .setUserId("u1")
+                                .setRunId("r1")
+                                .setContent("follow up")
+                                .setDebugMode(true)
+                                .setContextOverride(contextOverride)
+                                .setDeploymentId("stable")
+                                .setDeploymentGenerationId(GENERATION)
+                                .build()), contextOverride);
+                assertEquals(FormDebugParams.FOLLOW_UP_REJECT_MESSAGE, thrown.getMessage());
+            }
+        }
+        verify(messageService, never()).createUserMessage(anyString(), anyString(), anyString());
+        verify(eventService, never()).refreshCapabilitySnapshot(anyString(), anyString(), any());
+    }
+
+    @Test
+    void followUpArchitectureDebugParamsRejectedBeforePermissionDenialForOrdinaryUser() {
+        AgentRun completed = run(AgentRunStatus.COMPLETED);
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
+                .thenReturn(completed);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(completed);
+
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () ->
+                service.sendMessage(SendAgentMessageRequest.newBuilder()
+                        .setUserId("u1")
+                        .setRunId("r1")
+                        .setContent("follow up")
+                        .setContextOverride("{\"architecture_override\":null}")
+                        .setDeploymentId("stable")
+                        .setDeploymentGenerationId(GENERATION)
+                        .build()));
+        assertEquals(FormDebugParams.FOLLOW_UP_REJECT_MESSAGE, thrown.getMessage());
         verify(eventService, never()).refreshCapabilitySnapshot(anyString(), anyString(), any());
     }
 

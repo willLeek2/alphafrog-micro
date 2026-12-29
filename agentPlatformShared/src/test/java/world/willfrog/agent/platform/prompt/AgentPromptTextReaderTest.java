@@ -112,6 +112,69 @@ class AgentPromptTextReaderTest {
         assertEquals("正文选择与原根绑定不一致", failure.reason());
     }
 
+    @Test
+    void currentAcceptsSavedSelectionWithDynamicBusinessNameFromRootExt() {
+        AgentContext.setRunId("root-1");
+        PromptSelection saved = selectionWithBusiness("alphafrog.skill");
+        ExperimentRunContextFactory contexts = mock(ExperimentRunContextFactory.class,
+                withSettings().mockMaker("mock-maker-inline"));
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        when(contexts.current(eq("root-1"), any())).thenReturn(context("racing", GENERATION_A));
+        when(runs.findById("root-1")).thenReturn(rootRun(saved, null, "alphafrog.skill"));
+        AgentPromptTextReader reader = new AgentPromptTextReader(contexts, runs, json,
+                mock(RacingPromptSetReader.class, withSettings().mockMaker("mock-maker-inline")));
+
+        AgentPromptTextReader.RootPrompts root = reader.current();
+
+        assertEquals("alphafrog.skill", root.selection().racingSelection().getOrigin().getBusinessName());
+    }
+
+    @Test
+    void currentRejectsSavedSelectionWhenRootBusinessNameDiffers() {
+        AgentContext.setRunId("root-1");
+        PromptSelection saved = selectionWithBusiness("alphafrog.skill");
+        ExperimentRunContextFactory contexts = mock(ExperimentRunContextFactory.class,
+                withSettings().mockMaker("mock-maker-inline"));
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        when(contexts.current(eq("root-1"), any())).thenReturn(context("racing", GENERATION_A));
+        when(runs.findById("root-1")).thenReturn(rootRun(saved, null, "other.biz"));
+        AgentPromptTextReader reader = new AgentPromptTextReader(contexts, runs, json,
+                mock(RacingPromptSetReader.class, withSettings().mockMaker("mock-maker-inline")));
+
+        ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class, reader::current);
+
+        assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
+        assertEquals("正文选择与原根绑定不一致", failure.reason());
+    }
+
+    private static PromptSelection selectionWithBusiness(String businessName) {
+        PromptScope scope = PromptScope.newBuilder().setEnvironment("beta").setScopeInstanceId("platform-1").build();
+        return PromptSelection.newBuilder().setRoot(root())
+                .setTarget(target("beta", "platform-1", "main-beta", "racing", GENERATION_A))
+                .setSelectionId("sel-1").setSelectionKey(PromptSelectionCoordinator.SELECTION_KEY)
+                .setSelectedTarget(PromptTargetRef.newBuilder().setPromptSetVersion(
+                        PromptSetVersionRef.newBuilder().setScope(scope).setPromptSetId("set-1").setVersion(1)))
+                .setOrigin(PromptSelectionOrigin.newBuilder().setSourceScope(scope)
+                        .setBusinessName(businessName).setDefaultRevision(1)
+                        .setValueSource(ValueSource.newBuilder().setKind(ValueSourceKind.ORDINARY_DEFAULT)))
+                .build();
+    }
+
+    private AgentRun rootRun(PromptSelection selection, String overlayText, String promptBusinessName) {
+        AgentRun run = rootRun(selection, overlayText);
+        ObjectNode ext;
+        try {
+            ext = (ObjectNode) json.readTree(run.getExt());
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        }
+        if (promptBusinessName != null) {
+            ext.put("prompt_business_name", promptBusinessName);
+        }
+        run.setExt(ext.toString());
+        return run;
+    }
+
     private AgentRun rootRun(PromptSelection selection) {
         return rootRun(selection, null);
     }

@@ -43,6 +43,8 @@
   ],
   "pathFields": [],
   "toolNames": [
+    "deleteFile",
+    "editFile",
     "executePython",
     "getEtfAdj",
     "getExchangeAssetDaily",
@@ -57,7 +59,9 @@
     "getStockSwIndustryInfo",
     "getTradingDaysSummary",
     "getUsMarketNews",
+    "grepFiles",
     "isTradingDay",
+    "listFiles",
     "listMyData",
     "loadDocument",
     "loadToolGuide",
@@ -65,6 +69,7 @@
     "queryDataset",
     "queryMarketDb",
     "ragSearch",
+    "readFile",
     "rereadToolResult",
     "resolveFinanceMethods",
     "searchAssetInfo",
@@ -73,7 +78,8 @@
     "searchStock",
     "searchWeb",
     "spawnSubAgent",
-    "waitForSubAgent"
+    "waitForSubAgent",
+    "writeFile"
   ],
   "placeholders": {
     "followUpSummarySystemPrompt": [

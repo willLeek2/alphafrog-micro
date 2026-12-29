@@ -43,4 +43,18 @@ public interface AgentRunEventMapper {
     List<AgentRunEvent> listByRunId(@Param("runId") String runId);
 
     List<String> listRunIdsWithExecutePythonArtifacts(@Param("runIds") List<String> runIds);
+
+    /** 按运行与事件类型读取事件（按序号升序）。 */
+    List<AgentRunEvent> listByRunIdAndType(@Param("runId") String runId,
+                                           @Param("eventType") String eventType);
+
+    /** 根树范围内某类事件的计数：根运行与子运行意图表里 root_run_id 相同的子运行。 */
+    int countEventsByTypeForRootTree(@Param("rootRunId") String rootRunId,
+                                     @Param("eventType") String eventType);
+
+    /**
+     * 根树范围内工具调用失败次数：事件类型为 {@code TOOL_CALL_FINISHED} 且负载里
+     * {@code success=false} 的行数，范围同样是根运行及其子运行。
+     */
+    int countToolFailuresByRunIds(@Param("rootRunId") String rootRunId);
 }

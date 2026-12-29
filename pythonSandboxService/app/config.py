@@ -6,7 +6,7 @@ import os
 import re
 import socket
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -268,6 +268,51 @@ def reject_root_container_user(user: str) -> None:
         _reject_field(parts[1], "group")
 
 
+DEFAULT_FILE_CHUNK_BYTES = 1048576
+DEFAULT_SKILL_ROOT = "/data/agent_skills"
+DEFAULT_INPUT_ROOTS = (
+    "agent_datasets=/data/agent_datasets,"
+    "database_fetched=/data/database_fetched,"
+    "manifests=/data/manifests"
+)
+DEFAULT_FILE_HOLDER_TTL_SECONDS = 120.0
+
+FILE_CHUNK_BYTES_ENV = "AF_SANDBOX_FILE_CHUNK_BYTES"
+SKILL_ROOT_ENV = "AF_SANDBOX_SKILL_ROOT"
+INPUT_ROOTS_ENV = "AF_SANDBOX_INPUT_ROOTS"
+FILE_STAGING_ROOT_ENV = "AF_SANDBOX_FILE_STAGING_ROOT"
+
+
+def parse_input_roots(raw: str | None) -> dict[str, Path]:
+    """解析 AF_SANDBOX_INPUT_ROOTS：逗号分隔的「根名=宿主机目录」。
+
+    未设置（None）时用默认映射；显式空串表示没有任何只读输入根。空项忽略；
+    根名或路径为空、根名重复、根名含路径分隔符都是配置错误（启动时失败关闭）。
+    """
+    text = DEFAULT_INPUT_ROOTS if raw is None else raw
+    roots: dict[str, Path] = {}
+    for item in text.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        name, sep, path_text = entry.partition("=")
+        name = name.strip()
+        path_text = path_text.strip()
+        if not sep or not name or not path_text:
+            raise ValueError(
+                f"{INPUT_ROOTS_ENV} entry must be '<name>=<path>': {entry!r}"
+            )
+        if "/" in name or "\\" in name or name in (".", ".."):
+            raise ValueError(f"{INPUT_ROOTS_ENV} root name is invalid: {name!r}")
+        if name in roots:
+            raise ValueError(f"{INPUT_ROOTS_ENV} root name is duplicated: {name!r}")
+        roots[name] = Path(path_text).expanduser().resolve()
+    return roots
+
+
+DEFAULT_INPUT_ROOT_PATHS: dict[str, Path] = parse_input_roots(DEFAULT_INPUT_ROOTS)
+
+
 @dataclass(frozen=True)
 class SandboxConfig:
     data_dir: Path
@@ -391,6 +436,34 @@ class SandboxConfig:
     # 名下的租约自然过期，不会把新进程误认成旧实例。环境变量主要给测试
     # 固定身份用。
     store_instance_id: str = ""
+    # --- 平台 01 子项 A：受控单文件接口（V1.8）---
+    # 分块读写单块字节上限（AF_SANDBOX_FILE_CHUNK_BYTES，默认 1 MiB）。
+    # 单文件与工作区总量上限不在这里配置：统一取 CloudSettings.upload_max_bytes
+    # （AF_SANDBOX_ALIYUN_UPLOAD_MAX_BYTES，默认 30 MiB），不新增文件上限变量。
+    file_chunk_bytes: int = DEFAULT_FILE_CHUNK_BYTES
+    # 只读技能根（AF_SANDBOX_SKILL_ROOT，默认 /data/agent_skills）。显式设成
+    # 空串表示未配置（GetSkillCatalogDigest 返回 configured=false，读技能根返回不存在）。
+    skill_root: Path | None = Path(DEFAULT_SKILL_ROOT)
+    # 只读输入根映射：根名 -> 宿主机目录（AF_SANDBOX_INPUT_ROOTS，默认
+    # agent_datasets=/data/agent_datasets,database_fetched=/data/database_fetched,manifests=/data/manifests）。
+    input_roots: dict[str, Path] = field(
+        default_factory=lambda: dict(DEFAULT_INPUT_ROOT_PATHS)
+    )
+    # 服务端私有暂存根（AF_SANDBOX_FILE_STAGING_ROOT），默认
+    # <persistent_workspace_root>/.file-staging——位于持久工作区根目录之下、
+    # 与各 <workspace_id> 目录同级，与工作区同一文件系统以保证 os.replace 原子提交。
+    file_staging_root: Path | None = None
+    # 文件写操作占用租约时长（秒），WriteChunk 续租刷新（默认 120）。
+    file_holder_ttl_seconds: float = DEFAULT_FILE_HOLDER_TTL_SECONDS
+
+    def __post_init__(self) -> None:
+        if self.file_staging_root is None:
+            # 默认暂存根在持久工作区根之下、与各工作区目录同级（N-S-23）。
+            object.__setattr__(
+                self,
+                "file_staging_root",
+                self.persistent_workspace_root / ".file-staging",
+            )
 
 
 # Canonical release timeout key is AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS
@@ -641,6 +714,37 @@ def load_config() -> SandboxConfig:
             " identity."
         )
 
+    # --- 平台 01 子项 A：受控单文件接口配置 ---
+    raw_chunk_bytes = os.getenv(FILE_CHUNK_BYTES_ENV)
+    if raw_chunk_bytes is None or not raw_chunk_bytes.strip():
+        file_chunk_bytes = DEFAULT_FILE_CHUNK_BYTES
+    else:
+        try:
+            file_chunk_bytes = int(raw_chunk_bytes.strip())
+        except ValueError:
+            raise ValueError(
+                f"{FILE_CHUNK_BYTES_ENV} must be an integer; got {raw_chunk_bytes!r}"
+            ) from None
+        if file_chunk_bytes < 4:
+            raise ValueError(
+                f"{FILE_CHUNK_BYTES_ENV} must be >= 4; got {file_chunk_bytes}"
+            )
+    skill_root_env = os.getenv(SKILL_ROOT_ENV)
+    if skill_root_env is None:
+        skill_root = Path(DEFAULT_SKILL_ROOT)
+    elif not skill_root_env.strip():
+        # 显式空串表示未配置技能根。
+        skill_root = None
+    else:
+        skill_root = Path(skill_root_env.strip()).expanduser().resolve()
+    input_roots = parse_input_roots(os.getenv(INPUT_ROOTS_ENV))
+    staging_root_env = os.getenv(FILE_STAGING_ROOT_ENV)
+    if staging_root_env is None or not staging_root_env.strip():
+        # 默认位于持久工作区根目录之下、与各 <workspace_id> 目录同级。
+        file_staging_root = persistent_workspace_root / ".file-staging"
+    else:
+        file_staging_root = Path(staging_root_env.strip()).expanduser().resolve()
+
     # --- PostgreSQL 存储包配置（定稿口径，2026-12-03 认定）---
     # 配置项前缀沿用 AF_SANDBOX_STORE_*：需求 04 未下发前不空等，需求 04
     # 下发时以本前缀为既有基线衔接。
@@ -773,6 +877,10 @@ def load_config() -> SandboxConfig:
         store_lease_renew_seconds=store_lease_renew_seconds,
         store_retention_days=store_retention_days,
         store_instance_id=store_instance_id,
+        file_chunk_bytes=file_chunk_bytes,
+        skill_root=skill_root,
+        input_roots=input_roots,
+        file_staging_root=file_staging_root,
     )
 
 

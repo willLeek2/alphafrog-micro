@@ -45,6 +45,16 @@ import static org.mockito.Mockito.verify;
  */
 class ToolRouterListMyDataRouteTest {
 
+    @BeforeEach
+    void setRunContext() {
+        AgentContext.setRunId("run-list-my-data-test");
+    }
+
+    @AfterEach
+    void clearRunContext() {
+        AgentContext.clear();
+    }
+
     @Test
     void executePythonPendingSignalIsRethrownWithoutFailureJson() {
         PythonSandboxTools python = mock(PythonSandboxTools.class);
@@ -68,6 +78,7 @@ class ToolRouterListMyDataRouteTest {
                 llmPropertiesWithExecution(),
                 cacheService, mock(RereadToolHandler.class), mock(AgentRunObservabilityService.class),
                 new ObjectMapper(), new SimpleMeterRegistry(), new StressTestProperties());
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         ExternalToolJobPendingException thrown = assertThrows(
                 ExternalToolJobPendingException.class,
@@ -97,6 +108,7 @@ class ToolRouterListMyDataRouteTest {
                 llmPropertiesWithExecution(),
                 cacheService, mock(RereadToolHandler.class), mock(AgentRunObservabilityService.class),
                 new ObjectMapper(), new SimpleMeterRegistry(), new StressTestProperties());
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         assertEquals(interruption, assertThrows(ToolJobInjectedInterruption.class,
                 () -> router.invokeWithMeta("executePython", Map.of(
@@ -146,6 +158,7 @@ class ToolRouterListMyDataRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
                 "listMyData",
@@ -219,6 +232,7 @@ class ToolRouterListMyDataRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
                 "listMyData",
@@ -294,6 +308,7 @@ class ToolRouterListMyDataRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
 
         ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
                 "listMyData",
@@ -338,6 +353,7 @@ class ToolRouterListMyDataRouteTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
+        ToolRouterTestCaseSupport.installLegacyRun(router);
         assertTrue(router.supportedTools().contains("listMyData"),
                 "supportedTools must include listMyData");
         assertEquals(1, router.supportedTools().stream().filter("listMyData"::equals).count(),

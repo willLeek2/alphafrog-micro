@@ -37,6 +37,7 @@ import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
 import world.willfrog.agent.platform.capability.AgentSourceInvalidException;
 import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.agent.platform.form.FormDebugParams;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditRecordMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditSettlementSummaryMessage;
 import world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest;
@@ -1015,6 +1016,64 @@ class AgentControllerTest {
                 ArgumentCaptor.forClass(ListAgentMessagesRequest.class);
         verify(agentDubboService).listMessages(messagesRequest.capture());
         assertFalse(messagesRequest.getValue().getIsAdmin());
+    }
+
+    @Test
+    void sendMessage_rejectsArchitectureDebugParamsInContextOverrideEvenForAdminWithDebugMode() {
+        for (String field : FormDebugParams.ALL_FIELDS) {
+            var response = controller.sendMessage(authentication, "run-1",
+                    new AgentMessageSendRequest("hello", "{\"" + field + "\":null}", true, false));
+            assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode(), field);
+            assertEquals(FormDebugParams.FOLLOW_UP_REJECT_MESSAGE, response.getMessage(), field);
+        }
+        verify(agentDubboService, never()).sendMessage(any());
+    }
+
+    @Test
+    void sendMessage_rejectsArchitectureDebugParamsBeforePermissionCheckForNonAdmin() {
+        User nonAdmin = new User();
+        nonAdmin.setUserId(99L);
+        nonAdmin.setUserType(1);
+        nonAdmin.setRoleKey("general_research");
+        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+
+        var response = controller.sendMessage(authentication, "run-1",
+                new AgentMessageSendRequest("hello", "{\"architectureOverride\":{}}", false, false));
+
+        assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
+        assertEquals(FormDebugParams.FOLLOW_UP_REJECT_MESSAGE, response.getMessage());
+        verify(agentDubboService, never()).sendMessage(any());
+    }
+
+    @Test
+    void sendMessage_invalidContextOverrideJsonIsNotTreatedAsArchitectureDebugParams() {
+        var response = controller.sendMessage(authentication, "run-1",
+                new AgentMessageSendRequest("hello", "not-json", true, false));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        ArgumentCaptor<SendAgentMessageRequest> captor = ArgumentCaptor.forClass(SendAgentMessageRequest.class);
+        verify(agentDubboService).sendMessage(captor.capture());
+        assertEquals("not-json", captor.getValue().getContextOverride());
+    }
+
+    @Test
+    void create_nonAdminArchitectureOverrideInContextIsRejected() {
+        User nonAdmin = new User();
+        nonAdmin.setUserId(99L);
+        nonAdmin.setUserType(1);
+        nonAdmin.setRoleKey("general_research");
+        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+        when(authService.isUserActive(nonAdmin)).thenReturn(true);
+        when(creditGateway.hasPositiveRemainingCredit("99")).thenReturn(true);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> controller.create(authentication,
+                        new AgentRunCreateRequest("hello",
+                                Map.of("architectureOverride", Map.of("mode", "SKILL_ON_DEMAND")),
+                                null, null, null, null, null, null, null, null, null, null, null, null)));
+
+        assertTrue(thrown.deniedFields().contains("architectureOverride"));
+        verify(agentDubboService, never()).createRun(any());
     }
 
     @Test

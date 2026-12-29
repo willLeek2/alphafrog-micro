@@ -1,12 +1,19 @@
 package world.willfrog.alphafrogmicro.common.racing;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.racing.idl.EvaluateReply;
+import world.willfrog.racing.idl.EvaluateRequest;
 import world.willfrog.racing.idl.EvaluationValue;
+import world.willfrog.racing.idl.ExperimentResultPage;
+import world.willfrog.racing.idl.ExperimentResultRow;
+import world.willfrog.racing.idl.QueryExperimentResultReply;
+import world.willfrog.racing.idl.QueryExperimentResultRequest;
+import world.willfrog.racing.idl.RacingError;
 import world.willfrog.racing.idl.RacingService;
 import world.willfrog.racing.idl.RootIdentity;
 import world.willfrog.racing.idl.RuntimeCallContext;
@@ -16,7 +23,9 @@ import world.willfrog.racing.idl.ValueSource;
 import world.willfrog.racing.idl.ValueSourceKind;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -79,6 +88,156 @@ class RacingExperimentClientTest {
         assertEquals("已结束回复的固定值来源无效", failure.error().getMessage());
     }
 
+    @Test
+    void evaluateWithPinnedCandidateWritesFieldAndAcceptsMatchingCandidate() {
+        EvaluationValue value = pinnedEvaluation("cand-a", "assign-1");
+        RacingService service = mock(RacingService.class);
+        org.mockito.ArgumentCaptor<EvaluateRequest> captured =
+                org.mockito.ArgumentCaptor.forClass(EvaluateRequest.class);
+        when(service.evaluate(captured.capture()))
+                .thenReturn(EvaluateReply.newBuilder().setValue(value).build());
+        EvaluationValue actual = client(service).evaluate(context(), "exp-offline",
+                ORDINARY_DEFAULT_JSON, ORDINARY_DEFAULT_SOURCE_JSON, "cand-a");
+        assertEquals("cand-a", captured.getValue().getPinnedCandidateId());
+        assertEquals("assign-1", actual.getAssignmentId());
+        assertEquals("cand-a", actual.getSource().getCandidateId());
+    }
+
+    @Test
+    void evaluateWithoutPinnedCandidateLeavesFieldEmpty() {
+        EvaluationValue value = evaluation(ValueSourceKind.ORDINARY_DEFAULT, "");
+        RacingService service = mock(RacingService.class);
+        org.mockito.ArgumentCaptor<EvaluateRequest> captured =
+                org.mockito.ArgumentCaptor.forClass(EvaluateRequest.class);
+        when(service.evaluate(captured.capture()))
+                .thenReturn(EvaluateReply.newBuilder().setValue(value).build());
+        client(service).evaluate(context(), "exp-1", ORDINARY_DEFAULT_JSON, ORDINARY_DEFAULT_SOURCE_JSON);
+        assertEquals("", captured.getValue().getPinnedCandidateId());
+    }
+
+    @Test
+    void evaluateWithPinnedCandidateRejectsMismatchedCandidateAsUnconfirmed() {
+        EvaluationValue value = pinnedEvaluation("cand-b", "assign-1");
+        RacingService service = mock(RacingService.class);
+        when(service.evaluate(any())).thenReturn(EvaluateReply.newBuilder().setValue(value).build());
+        RacingCallException failure = assertThrows(RacingCallException.class,
+                () -> client(service).evaluate(context(), "exp-offline",
+                        ORDINARY_DEFAULT_JSON, ORDINARY_DEFAULT_SOURCE_JSON, "cand-a"));
+        assertEquals("PERSISTENCE_UNCONFIRMED", failure.error().getCode());
+    }
+
+    @Test
+    void evaluateWithPinnedCandidateRejectsOrdinaryDefaultReply() {
+        EvaluationValue value = evaluation(ValueSourceKind.ORDINARY_DEFAULT, "assign-1");
+        RacingService service = mock(RacingService.class);
+        when(service.evaluate(any())).thenReturn(EvaluateReply.newBuilder().setValue(value).build());
+        RacingCallException failure = assertThrows(RacingCallException.class,
+                () -> client(service).evaluate(context(), "exp-offline",
+                        ORDINARY_DEFAULT_JSON, ORDINARY_DEFAULT_SOURCE_JSON, "cand-a"));
+        assertEquals("PERSISTENCE_UNCONFIRMED", failure.error().getCode());
+    }
+
+    @Test
+    void readExperimentResultFeedbackQueriesByUsageIdAndParsesRows() {
+        RacingService service = mock(RacingService.class);
+        org.mockito.ArgumentCaptor<QueryExperimentResultRequest> captured =
+                org.mockito.ArgumentCaptor.forClass(QueryExperimentResultRequest.class);
+        ExperimentResultRow row = ExperimentResultRow.newBuilder()
+                .setUsageId("usage-1").setExperimentId("exp-1")
+                .setResultJson("{\"judge_score\":88}").build();
+        when(service.queryExperimentResult(captured.capture())).thenReturn(
+                QueryExperimentResultReply.newBuilder()
+                        .setPage(ExperimentResultPage.newBuilder().addRows(row).build()).build());
+        List<ExperimentResultRow> rows = client(service).readExperimentResultFeedback("usage-1");
+        assertEquals(1, rows.size());
+        assertEquals("usage-1", rows.get(0).getUsageId());
+        QueryExperimentResultRequest request = captured.getValue();
+        assertEquals("beta", request.getEnvironment());
+        assertEquals("platform-1", request.getScopeInstanceId());
+        assertEquals("usage-1", request.getUsageId());
+        assertEquals(1, request.getLimit());
+        assertEquals(0, request.getOffset());
+        assertFalse(request.getIncludeDeleted());
+        assertEquals("", request.getExperimentId());
+        assertFalse(request.hasConfigurationVersion());
+        assertEquals("", request.getAdoptedValueJson());
+    }
+
+    @Test
+    void readExperimentResultFeedbackReturnsEmptyListWhenNoRows() {
+        RacingService service = mock(RacingService.class);
+        when(service.queryExperimentResult(any())).thenReturn(
+                QueryExperimentResultReply.newBuilder()
+                        .setPage(ExperimentResultPage.getDefaultInstance()).build());
+        assertTrue(client(service).readExperimentResultFeedback("usage-none").isEmpty());
+    }
+
+    @Test
+    void readExperimentResultFeedbackPropagatesBusinessError() {
+        RacingService service = mock(RacingService.class);
+        when(service.queryExperimentResult(any())).thenReturn(
+                QueryExperimentResultReply.newBuilder().setError(RacingError.newBuilder()
+                        .setCode("FORBIDDEN").setMessage("运行身份只能按使用记录编号查询结果反馈")).build());
+        RacingCallException failure = assertThrows(RacingCallException.class,
+                () -> client(service).readExperimentResultFeedback("usage-1"));
+        assertEquals("FORBIDDEN", failure.error().getCode());
+    }
+
+    @Test
+    void readExperimentResultFeedbackTreatsMissingPageAsRetryableFailure() {
+        RacingService service = mock(RacingService.class);
+        when(service.queryExperimentResult(any())).thenReturn(QueryExperimentResultReply.getDefaultInstance());
+        RacingCallException failure = assertThrows(RacingCallException.class,
+                () -> client(service).readExperimentResultFeedback("usage-1"));
+        assertEquals("UNAVAILABLE", failure.error().getCode());
+    }
+
+    @Test
+    void readExperimentResultFeedbackRequiresConfiguredTargetAndCredentials() {
+        Map<String, String> properties = completeSettings();
+        properties.remove("RACING_SERVICE_TOKEN");
+        RacingExperimentClient client = new RacingExperimentClient(
+                new RacingTransport(mock(RacingService.class), new RacingClientSettings(properties::get)),
+                new RacingClientSettings(properties::get));
+        RacingCallException failure = assertThrows(RacingCallException.class,
+                () -> client.readExperimentResultFeedback("usage-1"));
+        assertEquals("SCOPE_UNAVAILABLE", failure.error().getCode());
+    }
+
+    @Test
+    void readExperimentResultFeedbackRestoresLaneContextAfterCall() {
+        LaneContext.setTrafficScopeId("lane-before");
+        RacingService service = mock(RacingService.class);
+        java.util.concurrent.atomic.AtomicReference<String> scopeDuringCall =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        when(service.queryExperimentResult(any())).thenAnswer(invocation -> {
+            scopeDuringCall.set(LaneContext.trafficScopeId());
+            return QueryExperimentResultReply.newBuilder()
+                    .setPage(ExperimentResultPage.getDefaultInstance()).build();
+        });
+        client(service).readExperimentResultFeedback("usage-1");
+        assertEquals("main-beta", scopeDuringCall.get());
+        assertEquals("lane-before", LaneContext.trafficScopeId());
+    }
+
+    private static EvaluationValue pinnedEvaluation(String candidateId, String assignmentId) {
+        ValueSource source = ValueSource.newBuilder()
+                .setKind(ValueSourceKind.EXPERIMENT)
+                .setConfigurationScopeInstanceId("platform-1")
+                .setConfigurationVersion(1)
+                .setCandidateId(candidateId)
+                .build();
+        return EvaluationValue.newBuilder()
+                .setValueJson("{\"mode\":\"SKILL_ON_DEMAND\",\"planningMode\":\"direct\","
+                        + "\"promptBusinessName\":\"alphafrog.agent.skill\"}")
+                .setSource(source)
+                .setAssignmentId(assignmentId)
+                .setActualTarget(RuntimeIdentity.newBuilder().setEnvironment("beta")
+                        .setScopeInstanceId("platform-1").setRouteTag("main-beta")
+                        .setDeploymentId("racing").setActualTargetGenerationId(GENERATION_A))
+                .build();
+    }
+
     private static EvaluationValue evaluation(ValueSourceKind kind, String assignmentId) {
         ValueSource.Builder source = ValueSource.newBuilder().setKind(kind)
                 .setConfigurationScopeInstanceId("platform-1");
@@ -103,8 +262,8 @@ class RacingExperimentClientTest {
     }
 
     private static RacingExperimentClient client(RacingService service) {
-        return new RacingExperimentClient(new RacingTransport(service,
-                new RacingClientSettings(completeSettings()::get)));
+        RacingClientSettings settings = new RacingClientSettings(completeSettings()::get);
+        return new RacingExperimentClient(new RacingTransport(service, settings), settings);
     }
 
     private static RuntimeCallContext context() {

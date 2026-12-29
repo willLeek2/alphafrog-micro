@@ -13,6 +13,7 @@ public final class UserCapabilities {
 
     public static final String TOOL_CALL_BUDGET_EXCEEDED = "TOOL_CALL_BUDGET_EXCEEDED";
     public static final String TOOL_PERMISSION_DENIED = "TOOL_PERMISSION_DENIED";
+    public static final String TOOL_PERMISSION_CHECK_UNAVAILABLE = "TOOL_PERMISSION_CHECK_UNAVAILABLE";
     public static final int ADMIN_USER_TYPE = 1127;
     public static final String DEFAULT_ROLE_KEY = "general_research";
     public static final String INTERNAL_ADMIN_ROLE_KEY = "internal_admin";

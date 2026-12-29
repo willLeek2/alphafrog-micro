@@ -1,11 +1,15 @@
 package world.willfrog.agent.platform.mapper;
 
+import org.apache.ibatis.builder.xml.XMLMapperBuilder;
+import org.apache.ibatis.io.Resources;
+import org.apache.ibatis.session.Configuration;
 import org.junit.jupiter.api.Test;
 import org.w3c.dom.Document;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -56,6 +60,56 @@ class AgentRunLlmCallCostMapperSqlTest {
                 .contains("<select id=\"selectByRecordId\"")
                 .doesNotContain("<update")
                 .doesNotContain("<delete");
+    }
+
+    @Test
+    void costMapperHasRootTreeCountAndCostAggregateQueries() {
+        assertThat(COST_XML)
+                .contains("<select id=\"countByRunTree\" resultType=\"long\">")
+                .contains("<select id=\"sumCostByRunTree\" resultMap=\"AgentRunLlmCallCostTreeAggregateResultMap\">")
+                .contains("COALESCE(SUM(input_tokens), 0) AS input_tokens")
+                .contains("COALESCE(SUM(output_tokens), 0) AS output_tokens")
+                .contains("COALESCE(SUM(cached_tokens), 0) AS cached_tokens")
+                .contains("COALESCE(SUM(COALESCE(cost_amount, 0)), 0) AS cost_amount")
+                .contains("COALESCE(SUM(COALESCE(provider_actual_cost, 0)), 0) AS provider_actual_cost")
+                .contains("COALESCE(SUM(COALESCE(provider_cache_discount, 0)), 0) AS provider_cache_discount")
+                .contains("COUNT(*) AS turns")
+                .contains("COUNT(*) FILTER (WHERE billing_status &lt;&gt; 'OK') AS abnormal_billing_count")
+                .contains("COUNT(*) FILTER (WHERE billing_status IN ('PROVIDER_ERROR', 'TIMEOUT')) AS llm_call_failure_count")
+                .contains("run_id = #{rootRunId}")
+                .contains("SELECT child_run_id FROM alphafrog_agent_run_child_intent WHERE root_run_id = #{rootRunId}");
+    }
+
+    @Test
+    void costMapperAggregateStatementsResolveAndBindRootRunId() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.addMapper(AgentRunLlmCallCostMapper.class);
+        try (InputStream input = Resources.getResourceAsStream("mapper/AgentRunLlmCallCostMapper.xml")) {
+            new XMLMapperBuilder(input, configuration, "mapper/AgentRunLlmCallCostMapper.xml",
+                    configuration.getSqlFragments()).parse();
+        }
+        for (String statement : new String[]{"countByRunTree", "sumCostByRunTree"}) {
+            var bound = configuration.getMappedStatement(
+                    AgentRunLlmCallCostMapper.class.getName() + "." + statement)
+                    .getBoundSql(Map.of("rootRunId", "run-root"));
+            assertThat(bound.getSql())
+                    .contains("alphafrog_agent_run_llm_call_cost")
+                    .contains("alphafrog_agent_run_child_intent")
+                    .contains("root_run_id = ?");
+            assertThat(bound.getParameterMappings()).extracting(mapping -> mapping.getProperty())
+                    .containsOnly("rootRunId");
+        }
+    }
+
+    @Test
+    void eventMapperCountsToolFailuresAcrossRootTree() {
+        String eventXml = readXml("mapper/AgentRunEventMapper.xml");
+        assertThat(eventXml)
+                .contains("<select id=\"countToolFailuresByRunIds\" resultType=\"int\">")
+                .contains("event_type = 'TOOL_CALL_FINISHED'")
+                .contains("payload_json ->> 'success' = 'false'")
+                .contains("run_id = #{rootRunId}")
+                .contains("SELECT child_run_id FROM alphafrog_agent_run_child_intent WHERE root_run_id = #{rootRunId}");
     }
 
     private static String readXml(String classpath) {

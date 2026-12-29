@@ -4,7 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.LocalDate;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunBindingStore;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
@@ -121,6 +123,155 @@ class PromptSelectionCoordinatorTest {
         verify(prompts, never()).getSelection(any());
         verify(bindings).confirmFrozenPromptOverlay(any(), any());
         verify(bindings).confirmPromptSelection(any(), any());
+    }
+
+    @Test
+    void ensurePreparedUsesLockedPromptBusinessNameAndAcceptsMatchingOrigin() {
+        PromptSelection resolved = selectionWithBusiness("racing", GENERATION_A, "alphafrog.skill");
+        RacingPromptClient prompts = mock(RacingPromptClient.class, withSettings().mockMaker("mock-maker-inline"));
+        ExperimentRunBindingStore bindings = mock(ExperimentRunBindingStore.class,
+                withSettings().mockMaker("mock-maker-inline"));
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        when(bindings.saved("root-1")).thenReturn(context("racing", GENERATION_A));
+        when(bindings.savedPromptSelection("root-1")).thenReturn(null);
+        when(runs.findById("root-1")).thenReturn(rootRun("", Map.of("prompt_business_name", "alphafrog.skill")));
+        when(prompts.resolveSelection(any())).thenReturn(resolved);
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
+
+        PromptRunSelection prepared = coordinator.ensurePrepared(context("racing", GENERATION_A));
+
+        assertEquals("alphafrog.skill",
+                prepared.racingSelection().getOrigin().getBusinessName());
+        ArgumentCaptor<world.willfrog.racing.idl.ResolvePromptSelectionRequest> captor =
+                ArgumentCaptor.forClass(world.willfrog.racing.idl.ResolvePromptSelectionRequest.class);
+        verify(prompts).resolveSelection(captor.capture());
+        assertEquals("alphafrog.skill", captor.getValue().getPromptSetDefault().getBusinessName());
+    }
+
+    @Test
+    void ensurePreparedTakesBusinessNameFromFormExperimentAppliedWhenTopLevelMissing() {
+        PromptSelection resolved = selectionWithBusiness("racing", GENERATION_A, "alphafrog.skill");
+        RacingPromptClient prompts = mock(RacingPromptClient.class, withSettings().mockMaker("mock-maker-inline"));
+        ExperimentRunBindingStore bindings = mock(ExperimentRunBindingStore.class,
+                withSettings().mockMaker("mock-maker-inline"));
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        when(bindings.saved("root-1")).thenReturn(context("racing", GENERATION_A));
+        when(bindings.savedPromptSelection("root-1")).thenReturn(null);
+        when(runs.findById("root-1")).thenReturn(rootRunWithAppliedBusiness("alphafrog.skill"));
+        when(prompts.resolveSelection(any())).thenReturn(resolved);
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
+
+        PromptRunSelection prepared = coordinator.ensurePrepared(context("racing", GENERATION_A));
+
+        assertEquals("alphafrog.skill", prepared.racingSelection().getOrigin().getBusinessName());
+    }
+
+    @Test
+    void ensurePreparedPrefersTopLevelPromptBusinessNameOverAppliedValue() throws Exception {
+        PromptSelection resolved = selectionWithBusiness("racing", GENERATION_A, "top.biz");
+        RacingPromptClient prompts = mock(RacingPromptClient.class, withSettings().mockMaker("mock-maker-inline"));
+        ExperimentRunBindingStore bindings = mock(ExperimentRunBindingStore.class,
+                withSettings().mockMaker("mock-maker-inline"));
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        when(bindings.saved("root-1")).thenReturn(context("racing", GENERATION_A));
+        when(bindings.savedPromptSelection("root-1")).thenReturn(null);
+        AgentRun root = rootRun("", Map.of("prompt_business_name", "top.biz"));
+        ObjectNode ext = (ObjectNode) json.valueToTree(json.readTree(root.getExt()));
+        ObjectNode form = ext.putObject("form_experiment");
+        form.putObject("applied").put("promptBusinessName", "applied.biz");
+        root.setExt(ext.toString());
+        when(runs.findById("root-1")).thenReturn(root);
+        when(prompts.resolveSelection(any())).thenReturn(resolved);
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
+
+        coordinator.ensurePrepared(context("racing", GENERATION_A));
+
+        ArgumentCaptor<world.willfrog.racing.idl.ResolvePromptSelectionRequest> captor =
+                ArgumentCaptor.forClass(world.willfrog.racing.idl.ResolvePromptSelectionRequest.class);
+        verify(prompts).resolveSelection(captor.capture());
+        assertEquals("top.biz", captor.getValue().getPromptSetDefault().getBusinessName());
+    }
+
+    @Test
+    void ensurePreparedRejectsSavedSelectionWithMismatchedBusinessName() {
+        PromptSelection saved = selectionWithBusiness("racing", GENERATION_A, "alphafrog.skill");
+        RacingPromptClient prompts = mock(RacingPromptClient.class, withSettings().mockMaker("mock-maker-inline"));
+        ExperimentRunBindingStore bindings = mock(ExperimentRunBindingStore.class,
+                withSettings().mockMaker("mock-maker-inline"));
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        when(bindings.saved("root-1")).thenReturn(context("racing", GENERATION_A));
+        when(bindings.savedPromptSelection("root-1")).thenReturn(selectionNode(saved));
+        when(runs.findById("root-1")).thenReturn(rootRun(""));
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
+
+        ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
+                () -> coordinator.ensurePrepared(context("racing", GENERATION_A)));
+
+        assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
+        assertEquals("平台根选择的业务默认来源不一致", failure.reason());
+        verify(prompts, never()).resolveSelection(any());
+    }
+
+    @Test
+    void ensurePreparedAcceptsSavedSelectionWithMatchingDynamicBusinessName() {
+        PromptSelection saved = selectionWithBusiness("racing", GENERATION_A, "alphafrog.skill");
+        RacingPromptClient prompts = mock(RacingPromptClient.class, withSettings().mockMaker("mock-maker-inline"));
+        ExperimentRunBindingStore bindings = mock(ExperimentRunBindingStore.class,
+                withSettings().mockMaker("mock-maker-inline"));
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        when(bindings.saved("root-1")).thenReturn(context("racing", GENERATION_A));
+        when(bindings.savedPromptSelection("root-1")).thenReturn(selectionNode(saved));
+        when(runs.findById("root-1")).thenReturn(rootRun("", Map.of("prompt_business_name", "alphafrog.skill")));
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
+
+        PromptRunSelection prepared = coordinator.ensurePrepared(context("racing", GENERATION_A));
+
+        assertEquals("alphafrog.skill", prepared.racingSelection().getOrigin().getBusinessName());
+        verify(prompts, never()).resolveSelection(any());
+    }
+
+    private AgentRun rootRun(String experimentId, Map<String, String> extraTopLevel) {
+        AgentRun run = rootRun(experimentId);
+        ObjectNode ext;
+        try {
+            ext = (ObjectNode) json.readTree(run.getExt());
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        }
+        extraTopLevel.forEach(ext::put);
+        run.setExt(ext.toString());
+        return run;
+    }
+
+    private AgentRun rootRunWithAppliedBusiness(String businessName) {
+        AgentRun run = rootRun("");
+        ObjectNode ext;
+        try {
+            ext = (ObjectNode) json.readTree(run.getExt());
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        }
+        ext.putObject("form_experiment").putObject("applied").put("promptBusinessName", businessName);
+        run.setExt(ext.toString());
+        return run;
+    }
+
+    private static PromptSelection selectionWithBusiness(String deploymentId, String generationId, String businessName) {
+        PromptScope scope = PromptScope.newBuilder().setEnvironment("beta").setScopeInstanceId("platform-1").build();
+        return PromptSelection.newBuilder().setRoot(root())
+                .setTarget(target("beta", "platform-1", "main-beta", deploymentId, generationId))
+                .setSelectionId("sel-1").setSelectionKey(PromptSelectionCoordinator.SELECTION_KEY)
+                .setSelectedTarget(PromptTargetRef.newBuilder().setPromptSetVersion(
+                        PromptSetVersionRef.newBuilder().setScope(scope).setPromptSetId("set-1").setVersion(1)))
+                .setOrigin(PromptSelectionOrigin.newBuilder().setSourceScope(scope)
+                        .setBusinessName(businessName).setDefaultRevision(1)
+                        .setValueSource(ValueSource.newBuilder().setKind(ValueSourceKind.ORDINARY_DEFAULT)))
+                .build();
     }
 
     private static PromptOverlayLoader overlayLoader() {

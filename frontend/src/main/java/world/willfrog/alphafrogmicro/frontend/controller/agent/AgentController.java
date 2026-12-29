@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.frontend.controller.agent;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -64,6 +65,7 @@ import world.willfrog.agent.platform.capability.DebugParamInspector;
 import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.agent.platform.form.FormDebugParams;
 import world.willfrog.agent.platform.channel.SourceSelectionValidator;
 import world.willfrog.externalinfo.channel.DynamicChannelDescriptor;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
@@ -132,6 +134,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Agent run HTTP API.
  * {@code /api/agent/**} routes exclusively to the {@code langchain} Dubbo group.
+ * 棱镜（AlphaLens）。
  */
 @RestController
 @RequiredArgsConstructor
@@ -1751,6 +1754,14 @@ public class AgentController {
             return ResponseWrapper.paramError("content 不能为空");
         }
 
+        // 架构调试参数只在创建运行的请求中有效：在权限判断之前检查 context_override，
+        // 键存在即算出现（值即使为 null 也算），不论账号是否有调试权限一律以参数错误拒绝。
+        if (request.contextOverride() != null && !request.contextOverride().isBlank()) {
+            if (FormDebugParams.containsAnyKey(parseDebugOverrideQuietly(request.contextOverride()))) {
+                return ResponseWrapper.paramError(FormDebugParams.FOLLOW_UP_REJECT_MESSAGE);
+            }
+        }
+
         Map<String, Object> topLevel = new LinkedHashMap<>();
         putIfPresent(topLevel, "debugMode", request.debugMode());
         putIfPresent(topLevel, "contextOverride", request.contextOverride());
@@ -2429,6 +2440,14 @@ public class AgentController {
     private String truncate(String value, int maxLen) {
         if (value == null || value.length() <= maxLen) return value;
         return value.substring(0, maxLen) + "...";
+    }
+
+    private JsonNode parseDebugOverrideQuietly(String contextOverride) {
+        try {
+            return objectMapper.readTree(contextOverride);
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private void assertDebugParamsAllowed(User user, Map<String, Object> topLevel, Map<String, Object> context) {

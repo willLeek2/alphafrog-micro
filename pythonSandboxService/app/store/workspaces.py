@@ -339,6 +339,29 @@ def delete_workspace_begin(
                         (idempotency_key, workspace_id),
                     )
                 return DeleteDecision(outcome=DELETE_STARTED, workspace=workspace)
+            # N-47 步骤 1：同一事务先清理该工作区已过期（expires_at <= now()）的租约行，
+            # 并在占用槽仍等于被删租约的 holder_id 时先清空占用槽——不等后台清理任务。
+            cur.execute(
+                "DELETE FROM alphafrog_sandbox_file_holder"
+                " WHERE workspace_id = %s AND expires_at <= now()"
+                " RETURNING holder_id",
+                (workspace_id,),
+            )
+            expired_holders = {
+                str(item["holder_id"]) for item in cur.fetchall()
+            }
+            holder_value = row["holder_task_id"]
+            if holder_value is not None and str(holder_value) in expired_holders:
+                cur.execute(
+                    "UPDATE alphafrog_sandbox_workspace SET holder_task_id = NULL"
+                    " WHERE workspace_id = %s AND holder_task_id = %s",
+                    (workspace_id, holder_value),
+                )
+                row["holder_task_id"] = None
+                workspace = workspace_from_row(row)
+            # N-47 步骤 2：槽仍非空时只有两种情况让删除让路——任务表存在
+            # task_id = holder 且 RUNNING 的任务，或租约表存在 holder_id = holder
+            # 且 expires_at > now() 的未过期租约行。
             if row["holder_task_id"] is not None:
                 # 持有者的申请刚赢下并发：这一轮删除让路，稍后重试。
                 cur.execute(
@@ -348,6 +371,22 @@ def delete_workspace_begin(
                 )
                 if cur.fetchone() is not None:
                     return DeleteDecision(outcome=DELETE_BUSY, workspace=workspace)
+                cur.execute(
+                    "SELECT 1 FROM alphafrog_sandbox_file_holder"
+                    " WHERE holder_id = %s AND expires_at > now()",
+                    (row["holder_task_id"],),
+                )
+                if cur.fetchone() is not None:
+                    return DeleteDecision(outcome=DELETE_BUSY, workspace=workspace)
+                # 其余情况（任务已非 RUNNING，或租约行已不存在/已过期）：先把
+                # holder_task_id 置空（仅当仍等于刚读到的值），再按基线翻成 DELETING。
+                cur.execute(
+                    "UPDATE alphafrog_sandbox_workspace SET holder_task_id = NULL"
+                    " WHERE workspace_id = %s AND holder_task_id = %s",
+                    (workspace_id, row["holder_task_id"]),
+                )
+                row["holder_task_id"] = None
+                workspace = workspace_from_row(row)
             # 同一个事务里两件事：工作区进入删除中；同工作区还在排队的任务全部记失败。
             cur.execute(
                 "UPDATE alphafrog_sandbox_workspace"
