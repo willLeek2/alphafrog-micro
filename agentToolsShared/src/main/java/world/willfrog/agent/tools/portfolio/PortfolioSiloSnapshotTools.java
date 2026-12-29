@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.agent.tool.Tool;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.tools.prompt.ProducerPromptTexts;
@@ -39,6 +40,7 @@ public class PortfolioSiloSnapshotTools {
     @DubboReference(timeout = 30_000, check = false)
     private PortfolioDubboService portfolioDubboService;
 
+    @Autowired
     public PortfolioSiloSnapshotTools(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
     }

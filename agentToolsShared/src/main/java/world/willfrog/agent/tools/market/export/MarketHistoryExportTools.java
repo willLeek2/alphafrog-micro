@@ -53,6 +53,7 @@ public class MarketHistoryExportTools {
     @Value("${agent.tools.market-data.dataset.database-fetched-path:/data/database_fetched}")
     private String databaseFetchedPath;
 
+    @Autowired
     public MarketHistoryExportTools(ObjectMapper objectMapper,
                                     DatasetRegistry datasetRegistry,
                                     ManifestWriter manifestWriter) {
