@@ -1242,48 +1242,48 @@ public class DualPoolRunAdmissionRegistry {
     }
 
     /**
-     * 这条 Run 是不是仍在创建受理中（扩展字段 form_create_state=PENDING），或者扩展字段本身读不出。
+     * 这条 Run 是否仍在创建受理中：扩展字段可读、且 form_create_state 是字符串 PENDING。
      *
      * <p>创建流程在事务提交后还要完成形态冻结与受理标记清除，期间运行是 RECEIVED 且带着
      * form_create_state=PENDING；每秒一轮的普通扫描若在这段窗口里把它当作遗留运行接管，就会抢在
-     * 受理标记写入之前推进运行，创建请求失败且标记残留。扩展字段为空、不是合法 JSON，或标记不是
-     * 字符串、取值无法识别时，同样不接管：这类记录本身异常，等租约过期后走扫描的 create_incomplete
-     * 关闭分支更安全。受理完成后的运行与历史运行没有这个标记，照常允许接管。</p>
+     * 受理标记写入之前推进运行，创建请求失败且标记残留。只有这一种取值需要跳过：受理完成后的运行
+     * 与历史运行没有这个标记，扩展字段为空、读不出或标记取值异常都不可能是创建在途，保持基线行为
+     * 照常接管（异常数据记一条日志便于发现）。</p>
      */
-    private boolean createInFlightOrUnreadable(AgentRun run) {
+    private boolean createInFlight(AgentRun run) {
         String runId = run.getId();
         String extJson = run.getExt();
         if (extJson == null || extJson.isBlank()) {
-            log.warn("运行扩展字段为空，本轮不接管遗留运行: runId={}", runId);
-            return true;
+            log.debug("运行扩展字段为空，按基线照常接管遗留运行: runId={}", runId);
+            return false;
         }
         JsonNode ext;
         try {
             ext = EXT_JSON.readTree(extJson);
         } catch (Exception failure) {
-            log.warn("运行扩展字段不是合法 JSON，本轮不接管遗留运行: runId={} error={}",
+            log.warn("运行扩展字段不是合法 JSON，按基线照常接管遗留运行: runId={} error={}",
                     runId, failure.getMessage());
-            return true;
+            return false;
         }
         if (ext == null || !ext.isObject()) {
-            log.warn("运行扩展字段不是 JSON 对象，本轮不接管遗留运行: runId={}", runId);
-            return true;
+            log.warn("运行扩展字段不是 JSON 对象，按基线照常接管遗留运行: runId={}", runId);
+            return false;
         }
         JsonNode stateNode = ext.get(RootFormLock.FORM_CREATE_STATE);
         if (stateNode == null || stateNode.isNull()) {
             return false;
         }
         if (!stateNode.isTextual()) {
-            log.warn("运行受理标记不是字符串，本轮不接管遗留运行: runId={}", runId);
-            return true;
+            log.warn("运行受理标记不是字符串，按基线照常接管遗留运行: runId={}", runId);
+            return false;
         }
         String state = stateNode.textValue().trim();
         if (RootFormLock.CREATE_STATE_PENDING.equals(state)) {
             log.info("运行仍在创建受理中，本轮不接管遗留运行: runId={} form_create_state={}", runId, state);
             return true;
         }
-        log.warn("运行受理标记取值无法识别，本轮不接管遗留运行: runId={} form_create_state={}", runId, state);
-        return true;
+        log.warn("运行受理标记不是 PENDING，按基线照常接管遗留运行: runId={} form_create_state={}", runId, state);
+        return false;
     }
 
     /**
@@ -1317,7 +1317,7 @@ public class DualPoolRunAdmissionRegistry {
             log.error("遗留接管读不到这条 Run: runId={}", runId);
             return false;
         }
-        if (createInFlightOrUnreadable(run)) {
+        if (createInFlight(run)) {
             return false;
         }
         SchedulerVersion version;

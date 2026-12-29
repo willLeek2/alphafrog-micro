@@ -27,6 +27,7 @@ import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -817,24 +818,35 @@ class DualPoolRunAdmissionRegistryTest {
     }
 
     /**
-     * 扩展字段读不出的运行同样不接管（失败关闭）：空、非法 JSON、标记不是字符串或取值无法识别都不放行；
-     * 这类记录等租约过期后由扫描的 create_incomplete 分支关闭。
+     * 扩展字段为空或缺失的历史运行、以及标记取值异常（不是字符串、空串、不是 PENDING）的运行，
+     * 都不可能是创建在途：保持基线行为，照常允许遗留接管。
      */
     @Test
-    void aRunWithUnreadableExtOrCreateStateIsNotTakenOver() {
+    void aRunWithoutPendingMarkerStillUsesBaselineTakeover() {
         Fixture fixture = new Fixture();
-        fixture.thisProcessOwns("run-2");
-        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of());
-        for (String ext : new String[] {null, "", "   ", "{", "[]", "{\"form_create_state\":1}",
-                "{\"form_create_state\":\"\"}", "{\"form_create_state\":\"ACCEPTED\"}"}) {
-            AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
+        fixture.permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, 20);
+        List<String> abnormalExts = new ArrayList<>();
+        abnormalExts.add(null);
+        abnormalExts.add("");
+        abnormalExts.add("   ");
+        abnormalExts.add("{");
+        abnormalExts.add("[]");
+        abnormalExts.add("{\"form_create_state\":1}");
+        abnormalExts.add("{\"form_create_state\":\"\"}");
+        abnormalExts.add("{\"form_create_state\":\"ACCEPTED\"}");
+        abnormalExts.add("{\"is_admin\":false}");
+        int index = 0;
+        for (String ext : abnormalExts) {
+            String runId = "run-legacy-" + index++;
+            AgentRun run = waitGroupRun(AgentRunStatus.RECEIVED);
+            run.setId(runId);
             run.setExt(ext);
             fixture.run(run);
+            when(fixture.workItems.listUnfinishedByRun(runId)).thenReturn(List.of());
 
-            assertThat(fixture.registry.takeoverLegacyRun("run-2"))
-                    .as("ext=%s 不接管", ext).isFalse();
-            assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
-            assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
+            assertThat(fixture.registry.takeoverLegacyRun(runId))
+                    .as("ext=%s 照常接管", ext).isTrue();
+            assertThat(fixture.registry.isAdmitted(runId)).isTrue();
         }
         verify(fixture.workItems, never()).requeueAbandonedClaim(any(), any(), any(), any());
     }
