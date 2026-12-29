@@ -81,14 +81,15 @@ final class MarketHistoryExportSql {
             case stock_list -> "ts_code, symbol, " + type + " AS symbol_type, name, area, industry, market, exchange, "
                     + dateExpr + " AS list_date, "
                     + dateAsYmd("delist_date", MarketHistoryExportKind.DateStorage.EPOCH_MS) + " AS delist_date";
-            case stock_dividend -> "ts_code, " + type + " AS symbol_type, "
+            case stock_dividend -> "ts_code, "
                     + dateAsYmd("end_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS end_date, "
                     + dateAsYmd("ann_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS ann_date, "
                     + "div_proc, stk_div, cash_div, cash_div_tax, "
                     + dateAsYmd("record_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS record_date, "
                     + dateAsYmd("ex_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS ex_date, "
                     + dateAsYmd("pay_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS pay_date, "
-                    + dateAsYmd("imp_ann_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS imp_ann_date";
+                    + dateAsYmd("imp_ann_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS imp_ann_date, "
+                    + type + " AS symbol_type";
             case stk_limit -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS trade_date, "
                     + "pre_close, up_limit, down_limit, asset_type, " + exchangeAsSseSzse("exchange");
             case stock_namechange -> "ts_code, " + type + " AS symbol_type, name, "

@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -245,6 +246,8 @@ class MarketHistoryExportToolsTest {
     @Test
     void writerRuntimeFailureUsesExportWriteFailedAndDeletesTmp() throws Exception {
         DatasetRegistry registry = mock(DatasetRegistry.class);
+        AtomicReference<Path> parquetRef = new AtomicReference<>();
+        AtomicReference<Path> metaRef = new AtomicReference<>();
         MarketHistoryParquetWriter writer = new MarketHistoryParquetWriter() {
             @Override
             long estimateBytes(DataSource dataSource, String sql) {
@@ -255,6 +258,12 @@ class MarketHistoryExportToolsTest {
             WriteResult write(DataSource dataSource, String sql, Path parquetFile) {
                 try {
                     writeTmp(parquetFile, "partial");
+                    Path meta = parquetFile.resolveSibling(
+                            parquetFile.getFileName().toString().replace(".parquet", ".meta.json"));
+                    Files.writeString(parquetFile, "prior-export");
+                    Files.writeString(meta, "prior-meta");
+                    parquetRef.set(parquetFile);
+                    metaRef.set(meta);
                 } catch (Exception failure) {
                     throw new IllegalStateException(failure);
                 }
@@ -276,9 +285,13 @@ class MarketHistoryExportToolsTest {
         assertEquals("EXPORT_WRITE_FAILED", root.path("error").path("code").asText());
         verify(registry, never()).registerDataset(anyString(), anyString(), anyString(), anyString(),
                 anyList(), anyString(), anyInt(), anyString(), anyString());
-        try (var stream = Files.walk(tempDir)) {
-            assertEquals(0, stream.filter(Files::isRegularFile).count(), "写失败后临时文件应被删除");
-        }
+        Path parquet = parquetRef.get();
+        Path meta = metaRef.get();
+        assertTrue(Files.exists(parquet), "写失败不得删除上次已登记的 parquet");
+        assertTrue(Files.exists(meta), "写失败不得删除上次已登记的 meta");
+        assertEquals("prior-export", Files.readString(parquet));
+        assertEquals("prior-meta", Files.readString(meta));
+        assertFalse(Files.exists(MarketHistoryParquetWriter.tmpPath(parquet)), "写失败后临时文件应被删除");
     }
 
     @Test

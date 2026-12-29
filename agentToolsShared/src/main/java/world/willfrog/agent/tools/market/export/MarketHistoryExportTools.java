@@ -219,8 +219,6 @@ public class MarketHistoryExportTools {
                     Map.of("shard_key", shard.shardKey()));
         } catch (Exception failure) {
             deleteQuietly(tmp);
-            deleteQuietly(parquet);
-            deleteQuietly(meta);
             throw new ExportFailedException("EXPORT_WRITE_FAILED",
                     failure.getMessage() == null ? "写分片失败" : failure.getMessage(),
                     Map.of("shard_key", shard.shardKey()));
