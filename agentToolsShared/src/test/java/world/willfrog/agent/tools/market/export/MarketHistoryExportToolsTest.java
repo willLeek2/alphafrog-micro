@@ -76,7 +76,7 @@ class MarketHistoryExportToolsTest {
         String json = tools.exportMarketHistory(2024, 2025, "stock_daily", true);
         JsonNode root = objectMapper.readTree(json);
         assertFalse(root.path("ok").asBoolean());
-        assertEquals("EXPORT_WRITE_FAILED", root.path("error").path("code").asText());
+        assertEquals("EXPORT_QUERY_FAILED", root.path("error").path("code").asText());
         assertFalse(root.path("data").has("manifest_dataset_id"));
         verify(registry, never()).registerDataset(anyString(), anyString(), anyString(), anyString(),
                 anyList(), anyString(), anyInt(), anyString(), anyString());
@@ -125,6 +125,9 @@ class MarketHistoryExportToolsTest {
         assertTrue(root.path("data").path("sandbox_note").asText().contains("paths_dataset.csv"));
         assertTrue(root.path("data").has("manifest_dataset_id"));
         assertTrue(root.path("data").has("missing_days_summary"));
+        assertEquals(1, root.path("data").path("file_count").asInt());
+        assertEquals(3, root.path("data").path("total_rows").asInt());
+        assertTrue(root.path("data").path("total_bytes").asLong() > 0);
         verify(registry).registerDataset(eq("market_history_export"), anyString(), eq("20250101"), eq("20251231"),
                 anyList(), anyString(), eq(3), eq("parquet"), anyString());
         verify(registry).registerManifest(eq("market_history_export"), eq("20250101"), eq("20251231"),
@@ -159,6 +162,36 @@ class MarketHistoryExportToolsTest {
         JsonNode root = objectMapper.readTree(json);
         assertFalse(root.path("ok").asBoolean());
         assertEquals("EXPORT_OVER_BUDGET", root.path("error").path("code").asText());
+        verify(registry, never()).registerDataset(anyString(), anyString(), anyString(), anyString(),
+                anyList(), anyString(), anyInt(), anyString(), anyString());
+    }
+
+    @Test
+    void queryFailureUsesExportQueryFailed() throws Exception {
+        DatasetRegistry registry = mock(DatasetRegistry.class);
+        MarketHistoryParquetWriter writer = new MarketHistoryParquetWriter() {
+            @Override
+            long estimateBytes(DataSource dataSource, String sql) {
+                return 1L;
+            }
+
+            @Override
+            WriteResult write(DataSource dataSource, String sql, Path parquetFile) throws SQLException {
+                throw new SQLException("select failed");
+            }
+        };
+        MarketHistoryExportTools tools = new MarketHistoryExportTools(
+                objectMapper, registry, mock(ManifestWriter.class), writer);
+        ReflectionTestUtils.setField(tools, "databaseFetchedPath", tempDir.toString());
+        MarketDbQuerySourceSelector selector = mock(MarketDbQuerySourceSelector.class);
+        when(selector.available()).thenReturn(true);
+        when(selector.activeSource()).thenReturn(
+                new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
+
+        String json = tools.exportMarketHistory(2025, 2025, "trade_calendar", true);
+        JsonNode root = objectMapper.readTree(json);
+        assertEquals("EXPORT_QUERY_FAILED", root.path("error").path("code").asText());
         verify(registry, never()).registerDataset(anyString(), anyString(), anyString(), anyString(),
                 anyList(), anyString(), anyInt(), anyString(), anyString());
     }
@@ -231,7 +264,7 @@ class MarketHistoryExportToolsTest {
         String json = tools.exportMarketHistory(2025, 2025, "stock_daily", true);
         JsonNode root = objectMapper.readTree(json);
         assertTrue(root.path("ok").asBoolean());
-        assertEquals(2, root.path("data").path("count").asInt());
+        assertEquals(2, root.path("data").path("file_count").asInt());
         assertEquals(3, calls.get());
         verify(registry, times(2)).registerDataset(eq("market_history_export"), anyString(), anyString(), anyString(),
                 anyList(), anyString(), anyInt(), eq("parquet"), anyString());

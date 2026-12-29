@@ -17,6 +17,7 @@ import world.willfrog.alphafrogmicro.common.datasource.MarketDbQuerySourceSelect
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.Year;
 import java.time.ZoneId;
@@ -95,13 +96,13 @@ public class MarketHistoryExportTools {
         String startYmd = MarketHistoryExportPlanner.formatYmd(start);
         String endYmd = MarketHistoryExportPlanner.formatYmd(end);
         if (marketDbQuerySourceSelector == null || !marketDbQuerySourceSelector.available()) {
-            return fail("EXPORT_MARKET_DB_UNAVAILABLE", "行情只读库未启用或专用连接缺席", Map.of());
+            return fail("EXPORT_DB_UNAVAILABLE", "行情只读库未启用或专用连接缺席", Map.of());
         }
         MarketDbQuerySourceSelector.ActiveSource source;
         try {
             source = marketDbQuerySourceSelector.activeSource();
         } catch (IllegalStateException wiring) {
-            return fail("EXPORT_MARKET_DB_UNAVAILABLE", wiring.getMessage(), Map.of());
+            return fail("EXPORT_DB_UNAVAILABLE", wiring.getMessage(), Map.of());
         }
 
         List<Path> writtenFiles = new ArrayList<>();
@@ -113,7 +114,14 @@ public class MarketHistoryExportTools {
                 while (!pending.isEmpty()) {
                     MarketHistoryExportShard shard = pending.removeFirst();
                     String sql = MarketHistoryExportSql.selectSql(shard, keepDelisted);
-                    long estimate = parquetWriter.estimateBytes(source.dataSource(), sql);
+                    long estimate;
+                    try {
+                        estimate = parquetWriter.estimateBytes(source.dataSource(), sql);
+                    } catch (SQLException queryFailed) {
+                        throw new ExportFailedException("EXPORT_QUERY_FAILED",
+                                queryFailed.getMessage() == null ? "导出行情查询失败" : queryFailed.getMessage(),
+                                Map.of("shard_key", shard.shardKey()));
+                    }
                     if (estimate >= MarketHistoryExportPlanner.ESTIMATE_BUDGET_BYTES) {
                         List<MarketHistoryExportShard> finer = MarketHistoryExportPlanner.nextSplit(shard);
                         if (!finer.isEmpty()) {
@@ -151,8 +159,13 @@ public class MarketHistoryExportTools {
             }
             List<String> datasetIds = registerAll(shards, startYmd, endYmd);
             String manifestId = registerManifest(shards, startYmd, endYmd, datasetIds);
+            long totalRows = shards.stream().mapToLong(WrittenShard::rowCount).sum();
+            long totalBytes = shards.stream().mapToLong(WrittenShard::bytes).sum();
             Map<String, Object> data = new LinkedHashMap<>();
+            data.put("file_count", shards.size());
             data.put("count", shards.size());
+            data.put("total_rows", totalRows);
+            data.put("total_bytes", totalBytes);
             data.put("dataset_ids", datasetIds);
             data.put("missing_days_summary", missingDaysSummary(source.dataSource(), startYmd, endYmd));
             if (!datasetIds.isEmpty()) {
@@ -199,6 +212,10 @@ public class MarketHistoryExportTools {
                     bytes, result.columns(), pathColumns);
         } catch (ExportFailedException failed) {
             throw failed;
+        } catch (SQLException queryFailed) {
+            throw new ExportFailedException("EXPORT_QUERY_FAILED",
+                    queryFailed.getMessage() == null ? "导出行情查询失败" : queryFailed.getMessage(),
+                    Map.of("shard_key", shard.shardKey()));
         } catch (Exception failure) {
             throw new ExportFailedException("EXPORT_WRITE_FAILED",
                     failure.getMessage() == null ? "写分片失败" : failure.getMessage(),

@@ -42,6 +42,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -53,6 +54,7 @@ import static org.mockito.Mockito.when;
 class ToolRouterRegistryConsistencyTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private world.willfrog.agent.tools.portfolio.PortfolioSiloSnapshotTools lastSnapshotTools;
 
     @BeforeEach
     void enableCapabilities() {
@@ -127,7 +129,20 @@ class ToolRouterRegistryConsistencyTest {
         }
     }
 
+    @Test
+    void snapshotRouterReadsAsOfDateAlias() throws Exception {
+        invokeTool("getPortfolioSiloSnapshot", Map.of(
+                "portfolioId", "1",
+                "silo", "MANUAL",
+                "as_of_date", "20240102"));
+        verify(lastSnapshotTools).getPortfolioSiloSnapshot("1", "MANUAL", "20240102");
+    }
+
     private ToolRouter.ToolInvocationResult invokeTool(String toolName) throws Exception {
+        return invokeTool(toolName, toolSpecificParams(toolName));
+    }
+
+    private ToolRouter.ToolInvocationResult invokeTool(String toolName, Map<String, Object> params) throws Exception {
         MarketDataTools marketDataTools = mock(MarketDataTools.class);
         when(marketDataTools.getStockInfo(anyString())).thenReturn(okJson("getStockInfo"));
         when(marketDataTools.getStockDaily(anyString(), anyString(), anyString(), anyString())).thenReturn(okJson("getStockDaily"));
@@ -216,8 +231,8 @@ class ToolRouterRegistryConsistencyTest {
                 mock(world.willfrog.agent.tools.portfolio.PortfolioSiloSnapshotTools.class);
         when(snapshotTools.getPortfolioSiloSnapshot(any(), any(), any())).thenReturn(okJson("getPortfolioSiloSnapshot"));
         ReflectionTestUtils.setField(router, "portfolioSiloSnapshotTools", snapshotTools);
+        lastSnapshotTools = snapshotTools;
 
-        Map<String, Object> params = toolSpecificParams(toolName);
         return router.invokeWithMeta(toolName, params);
     }
 

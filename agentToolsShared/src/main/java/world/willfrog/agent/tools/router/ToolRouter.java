@@ -875,7 +875,8 @@ public class ToolRouter {
                         : portfolioSiloSnapshotTools.getPortfolioSiloSnapshot(
                                 str(params.get("portfolioId"), params.get("portfolio_id"), params.get("arg0")),
                                 str(params.get("silo"), params.get("arg1")),
-                                str(params.get("date"), params.get("arg2"))
+                                str(params.get("as_of_date"), params.get("asOfDate"),
+                                        params.get("date"), params.get("arg2"))
                 );
                 case "rereadToolResult" -> rereadToolHandler.reread(
                         str(params.get("rawRef"), params.get("raw_ref"), params.get("arg0")),

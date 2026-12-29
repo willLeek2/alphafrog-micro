@@ -16,15 +16,25 @@ final class MarketHistoryExportSql {
 
     static String selectSql(MarketHistoryExportShard shard, boolean includeDelisted) {
         MarketHistoryExportKind kind = shard.kind();
-        StringBuilder sql = new StringBuilder("SELECT ").append(selectList(kind))
-                .append(" FROM ").append(kind.table()).append(" WHERE 1=1");
-        appendDatePredicate(sql, kind, shard.startYmd(), shard.endYmd());
+        StringBuilder sql = new StringBuilder("SELECT ").append(selectList(kind));
+        String codeColumn = kind.codeColumn();
+        if (kind == MarketHistoryExportKind.etf_daily) {
+            sql.append(" FROM alphafrog_domestic_etf_daily d")
+                    .append(" LEFT JOIN alphafrog_domestic_etf_adj_factor a")
+                    .append(" ON d.ts_code = a.ts_code AND d.trade_date = a.trade_date")
+                    .append(" WHERE 1=1");
+            codeColumn = "d.ts_code";
+            appendDatePredicate(sql, kind, shard.startYmd(), shard.endYmd(), "d.");
+        } else {
+            sql.append(" FROM ").append(kind.table()).append(" WHERE 1=1");
+            appendDatePredicate(sql, kind, shard.startYmd(), shard.endYmd(), "");
+        }
         if (kind.hasCodeColumn()) {
-            sql.append(" AND ").append(BJ_CODE_EXCLUSION.formatted(kind.codeColumn(), kind.codeColumn()));
+            sql.append(" AND ").append(BJ_CODE_EXCLUSION.formatted(codeColumn, codeColumn));
             if (MarketHistoryExportShard.EXCHANGE_SSE.equals(shard.exchange())) {
-                sql.append(" AND ").append(kind.codeColumn()).append(" LIKE '%.SH'");
+                sql.append(" AND ").append(codeColumn).append(" LIKE '%.SH'");
             } else if (MarketHistoryExportShard.EXCHANGE_SZSE.equals(shard.exchange())) {
-                sql.append(" AND ").append(kind.codeColumn()).append(" LIKE '%.SZ'");
+                sql.append(" AND ").append(codeColumn).append(" LIKE '%.SZ'");
             }
         }
         if (kind == MarketHistoryExportKind.trade_calendar) {
@@ -35,6 +45,7 @@ final class MarketHistoryExportSql {
                     + 24L * 60 * 60 * 1000 - 1;
             sql.append(" AND (delist_date IS NULL OR delist_date = 0 OR delist_date > ").append(endMs).append(")");
         }
+        sql.append(orderBy(kind));
         return sql.toString();
     }
 
@@ -50,19 +61,23 @@ final class MarketHistoryExportSql {
                     + jsonNum("valuation", "dv_ttm") + ", " + jsonNum("share_turnover", "turnover_rate") + ", "
                     + jsonNum("share_turnover", "total_mv") + ", " + jsonNum("share_turnover", "circ_mv") + ", "
                     + hasOhlcExpr();
-            case etf_daily -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS trade_date, "
-                    + "open, high, low, close, pre_close, change, pct_chg, vol, amount, " + hasOhlcExpr();
+            case etf_daily -> "d.ts_code, " + type + " AS symbol_type, "
+                    + dateAsYmd("d.trade_date", kind.dateStorage()) + " AS trade_date, "
+                    + "d.open, d.high, d.low, d.close, d.pre_close, d.change, d.pct_chg, d.vol, d.amount, "
+                    + "a.adj_factor, " + hasOhlcExpr("d.");
             case etf_adj -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS trade_date, adj_factor";
-            case fund_nav -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS nav_date, unit_nav, accum_nav";
-            case trade_calendar -> dateExpr + " AS cal_date, exchange, is_open, "
+            case fund_nav -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS nav_date, unit_nav, accum_nav, "
+                    + "adj_nav, "
+                    + dateAsYmd("ann_date", MarketHistoryExportKind.DateStorage.EPOCH_MS) + " AS ann_date";
+            case trade_calendar -> "exchange, " + dateExpr + " AS cal_date, (is_open = 1) AS is_open, "
                     + dateAsYmd("pre_trade_date_timestamp", MarketHistoryExportKind.DateStorage.EPOCH_MS)
                     + " AS pre_trade_date";
-            case index_weight -> "index_code AS ts_code, " + type + " AS symbol_type, "
-                    + dateExpr + " AS trade_date, con_code, weight";
-            case sw_member -> "ts_code, " + type + " AS symbol_type, l1_code, l1_name, "
+            case index_weight -> "index_code, con_code, " + dateExpr + " AS trade_date, weight, "
+                    + type + " AS symbol_type";
+            case sw_member -> "ts_code, " + type + " AS symbol_type, l1_code, l1_name, l2_code, l3_code, is_new, "
                     + dateExpr + " AS in_date, "
                     + dateAsYmd("out_date", MarketHistoryExportKind.DateStorage.EPOCH_MS) + " AS out_date";
-            case stock_list -> "ts_code, " + type + " AS symbol_type, name, area, industry, market, exchange, "
+            case stock_list -> "ts_code, symbol, " + type + " AS symbol_type, name, area, industry, market, exchange, "
                     + dateExpr + " AS list_date, "
                     + dateAsYmd("delist_date", MarketHistoryExportKind.DateStorage.EPOCH_MS) + " AS delist_date";
             case stock_dividend -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS end_date, "
@@ -73,10 +88,11 @@ final class MarketHistoryExportSql {
                     + dateAsYmd("pay_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS pay_date, "
                     + dateAsYmd("imp_ann_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS imp_ann_date";
             case stk_limit -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS trade_date, "
-                    + "pre_close, up_limit, down_limit";
+                    + "pre_close, up_limit, down_limit, asset_type, exchange";
             case stock_namechange -> "ts_code, " + type + " AS symbol_type, name, "
                     + dateExpr + " AS start_date, "
-                    + dateAsYmd("end_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS end_date, change_reason";
+                    + dateAsYmd("end_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS end_date, "
+                    + dateAsYmd("ann_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS ann_date, change_reason";
         };
     }
 
@@ -85,8 +101,27 @@ final class MarketHistoryExportSql {
     }
 
     private static String hasOhlcExpr() {
-        return "(open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL "
-                + "AND vol IS NOT NULL AND vol > 0) AS has_ohlc";
+        return hasOhlcExpr("");
+    }
+
+    private static String hasOhlcExpr(String prefix) {
+        return "(" + prefix + "open IS NOT NULL AND " + prefix + "high IS NOT NULL AND "
+                + prefix + "low IS NOT NULL AND " + prefix + "close IS NOT NULL "
+                + "AND " + prefix + "vol IS NOT NULL AND " + prefix + "vol > 0) AS has_ohlc";
+    }
+
+    private static String orderBy(MarketHistoryExportKind kind) {
+        return switch (kind) {
+            case stock_daily, etf_adj, stk_limit -> " ORDER BY trade_date ASC, ts_code ASC";
+            case etf_daily -> " ORDER BY d.trade_date ASC, d.ts_code ASC";
+            case fund_nav -> " ORDER BY nav_date ASC, ts_code ASC";
+            case trade_calendar -> " ORDER BY cal_date ASC, exchange ASC";
+            case index_weight -> " ORDER BY trade_date ASC, index_code ASC";
+            case sw_member -> " ORDER BY ts_code ASC, in_date ASC";
+            case stock_list -> " ORDER BY ts_code ASC";
+            case stock_namechange -> " ORDER BY ts_code ASC, start_date ASC";
+            case stock_dividend -> " ORDER BY ex_date ASC, ts_code ASC";
+        };
     }
 
     private static String dateAsYmd(String column, MarketHistoryExportKind.DateStorage storage) {
@@ -99,7 +134,7 @@ final class MarketHistoryExportSql {
     }
 
     private static void appendDatePredicate(StringBuilder sql, MarketHistoryExportKind kind,
-                                            String startYmd, String endYmd) {
+                                            String startYmd, String endYmd, String columnPrefix) {
         if (!kind.splitByYear()) {
             if (kind == MarketHistoryExportKind.sw_member) {
                 long startMs = DateConvertUtils.convertDateStrToLong(startYmd, "yyyyMMdd");
@@ -109,14 +144,15 @@ final class MarketHistoryExportSql {
             }
             return;
         }
+        String dateColumn = columnPrefix + kind.dateColumn();
         if (kind.dateStorage() == MarketHistoryExportKind.DateStorage.COMPACT) {
-            sql.append(" AND ").append(kind.dateColumn()).append(" BETWEEN ")
+            sql.append(" AND ").append(dateColumn).append(" BETWEEN ")
                     .append(Long.parseLong(startYmd)).append(" AND ").append(Long.parseLong(endYmd));
             return;
         }
         long startMs = DateConvertUtils.convertDateStrToLong(startYmd, "yyyyMMdd");
         long endMs = DateConvertUtils.convertDateStrToLong(endYmd, "yyyyMMdd") + 24L * 60 * 60 * 1000 - 1;
-        sql.append(" AND ").append(kind.dateColumn()).append(" BETWEEN ")
+        sql.append(" AND ").append(dateColumn).append(" BETWEEN ")
                 .append(startMs).append(" AND ").append(endMs);
     }
 

@@ -28,7 +28,12 @@ public class CorporateActionCloseAuctionJob {
     private static final String LISTED_CODE_SQL =
             "SELECT ts_code FROM alphafrog_stock_info "
                     + "WHERE ts_code NOT LIKE '%.BJ' AND ts_code NOT LIKE '%.BSE' "
-                    + "AND (delist_date IS NULL OR delist_date = 0 OR delist_date > ?)";
+                    + "AND (delist_date IS NULL OR delist_date = 0 OR delist_date > ?) "
+                    + "UNION "
+                    + "SELECT ts_code FROM alphafrog_domestic_etf "
+                    + "WHERE ts_code NOT LIKE '%.BJ' AND ts_code NOT LIKE '%.BSE' "
+                    + "AND (list_status IS NULL OR list_status = 'L') "
+                    + "AND (list_date IS NULL OR list_date = 0 OR list_date <= ?)";
 
     private final DomesticStockFetchServiceImpl fetchService;
     private final JdbcTemplate jdbcTemplate;
@@ -56,18 +61,19 @@ public class CorporateActionCloseAuctionJob {
             log.info("关盘调度跳过：{} 不是上交所开市日", todayYmd);
             return;
         }
-        if (hasInProgressLeaves()) {
-            log.info("关盘调度跳过：分红/涨跌停/曾用名叶子任务仍在执行");
-            return;
-        }
         int dividend = fetchDividendAnnDates(todayYmd);
         int limits = ingestStkLimitForDay(todayYmd);
         String windowStart = today.minusDays(3).format(YYYYMMDD);
-        int names = fetchService.fetchStockNamechangeByDateWindow(
-                windowStart, todayYmd, 0, 5000);
-        if (names == DomesticStockFetchServiceImpl.PAGE_TRUNCATED) {
-            log.warn("曾用名窗口拉取命中 5000 行上限，本窗结果作废 date={} windowStart={}", todayYmd, windowStart);
-            names = 0;
+        int names = 0;
+        if (shouldSkipLeaf("stock_namechange", jsonParams("start_date", windowStart, "end_date", todayYmd), todayYmd)) {
+            log.info("关盘调度跳过曾用名窗口：已有进行中或当日已成功叶子 windowStart={} today={}", windowStart, todayYmd);
+        } else {
+            names = fetchService.fetchStockNamechangeByDateWindow(
+                    windowStart, todayYmd, 0, 5000);
+            if (names == DomesticStockFetchServiceImpl.PAGE_TRUNCATED) {
+                log.warn("曾用名窗口拉取命中 5000 行上限，本窗结果作废 date={} windowStart={}", todayYmd, windowStart);
+                names = 0;
+            }
         }
         log.info("关盘日更完成 date={} dividend={} stk_limit={} namechange={}", todayYmd, dividend, limits, names);
         backfillBlankLimitDays(todayYmd);
@@ -76,6 +82,10 @@ public class CorporateActionCloseAuctionJob {
     int fetchDividendAnnDates(String todayYmd) {
         int total = 0;
         for (String day : listOpenDaysInclusive(todayYmd, DIVIDEND_LOOKBACK_OPEN_DAYS)) {
+            if (shouldSkipLeaf("stock_dividend", jsonParams("ann_date", day), todayYmd)) {
+                log.info("关盘调度跳过分红公告日叶子：已有进行中或当日已成功 ann_date={}", day);
+                continue;
+            }
             int stored = fetchService.fetchStockDividendByAnnDate(
                     day, 0, DomesticStockFetchServiceImpl.DIVIDEND_PAGE_LIMIT);
             if (stored == DomesticStockFetchServiceImpl.PAGE_TRUNCATED) {
@@ -86,10 +96,24 @@ public class CorporateActionCloseAuctionJob {
                 total += stored;
             }
         }
-        return total;
+        if (shouldSkipLeaf("stock_dividend", jsonParams("imp_ann_date", todayYmd), todayYmd)) {
+            log.info("关盘调度跳过实施公告日叶子：已有进行中或当日已成功 imp_ann_date={}", todayYmd);
+            return total;
+        }
+        int implemented = fetchService.fetchStockDividendByImpAnnDate(
+                todayYmd, 0, DomesticStockFetchServiceImpl.DIVIDEND_PAGE_LIMIT);
+        if (implemented == DomesticStockFetchServiceImpl.PAGE_TRUNCATED) {
+            log.warn("分红实施公告日拉取命中 2000 行上限，本页作废 date={}", todayYmd);
+            return total;
+        }
+        return implemented > 0 ? total + implemented : total;
     }
 
     int ingestStkLimitForDay(String dayYmd) {
+        if (shouldSkipLeaf("stk_limit", jsonParams("trade_date", dayYmd), dayYmd)) {
+            log.info("关盘调度跳过涨跌停叶子：已有进行中或当日已成功 trade_date={}", dayYmd);
+            return 0;
+        }
         int stored = fetchService.fetchStkLimitByTradeDate(
                 dayYmd, 0, DomesticStockFetchServiceImpl.STK_LIMIT_PAGE_LIMIT);
         if (stored == DomesticStockFetchServiceImpl.PAGE_TRUNCATED) {
@@ -138,17 +162,34 @@ public class CorporateActionCloseAuctionJob {
         return open != null && open == 1;
     }
 
-    boolean hasInProgressLeaves() {
+    boolean shouldSkipLeaf(String taskName, String paramsJson, String todayYmd) {
         try {
             Integer count = jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM alphafrog_admin_fetch_task "
-                            + "WHERE task_name IN ('stock_dividend','stk_limit','stock_namechange') "
-                            + "AND status IN ('PENDING','RUNNING','CANCELLING')",
-                    Integer.class);
+                            + "WHERE task_name = ? AND input_params @> ?::jsonb "
+                            + "AND (status IN ('PENDING','RUNNING','CANCELLING') "
+                            + "OR (status = 'SUCCESS' AND ((COALESCE(finished_at, updated_at) "
+                            + "AT TIME ZONE 'Asia/Shanghai')::date = to_date(?, 'YYYYMMDD'))))",
+                    Integer.class, taskName, paramsJson, todayYmd);
             return count != null && count > 0;
         } catch (Exception ignored) {
-            return false;
+            return true;
         }
+    }
+
+    static String jsonParams(String... keysAndValues) {
+        if (keysAndValues.length % 2 != 0) {
+            throw new IllegalArgumentException("jsonParams 需要成对的键值");
+        }
+        StringBuilder json = new StringBuilder("{");
+        for (int i = 0; i < keysAndValues.length; i += 2) {
+            if (i > 0) {
+                json.append(',');
+            }
+            json.append('"').append(keysAndValues[i]).append("\":\"")
+                    .append(keysAndValues[i + 1]).append('"');
+        }
+        return json.append('}').toString();
     }
 
     boolean rowCountOffByMoreThanOnePercent(String dayYmd, int stored) {
@@ -165,7 +206,7 @@ public class CorporateActionCloseAuctionJob {
             return List.of();
         }
         long dayEnd = endMs + 24L * 60 * 60 * 1000 - 1;
-        return jdbcTemplate.query(LISTED_CODE_SQL, (rs, rowNum) -> rs.getString(1), dayEnd);
+        return jdbcTemplate.query(LISTED_CODE_SQL, (rs, rowNum) -> rs.getString(1), dayEnd, endMs);
     }
 
     List<String> listOpenDaysInclusive(String todayYmd, int count) {
