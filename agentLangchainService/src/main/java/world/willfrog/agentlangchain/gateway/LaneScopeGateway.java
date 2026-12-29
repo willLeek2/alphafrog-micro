@@ -35,6 +35,11 @@ public final class LaneScopeGateway {
         return DeploymentIdentity.normalizeLaneTag(value);
     }
 
+    /** 泳道标签的出站 Dubbo 标签口径（空值与空白归一化为 null，其余按网关约定编码）。 */
+    public static String officialTag(String laneTag) {
+        return LaneContext.toOfficialDubboTag(laneTag);
+    }
+
     /** 两个泳道标签是否指向同一条泳道（按出站 Dubbo 标签口径比较）。 */
     public static boolean sameLane(String left, String right) {
         return java.util.Objects.equals(LaneContext.toOfficialDubboTag(left),

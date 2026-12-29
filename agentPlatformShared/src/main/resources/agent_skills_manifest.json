@@ -1,0 +1,202 @@
+{
+  "manifest_version": 1,
+  "skill_root": "agentPlatformShared/src/main/resources/agent_skills",
+  "readme": {
+    "path": "README.md",
+    "size": 3807,
+    "sha256": "97e96a9e35d6736206693f1439ff7803f628545e886d1988bc87290de0f01e96",
+    "summary": "只读技能根说明：六个领域目录与统一业务数据入口，不含具体参数。"
+  },
+  "skills": [
+    {
+      "name": "stock-index-market",
+      "files": [
+        {
+          "path": "stock-index-market/SKILL.md",
+          "size": 24791,
+          "sha256": "0804c87c288d239e24858846ebf8f92e193f96d1b2fc02b165b699499b7ed1c3"
+        },
+        {
+          "path": "stock-index-market/references/advanced_market_data.md",
+          "size": 18352,
+          "sha256": "2e241ffea591fe0275c89c127e3d402e7e01ff797128b02ff27b9722d9ac5211"
+        },
+        {
+          "path": "stock-index-market/references/dataset_fields.md",
+          "size": 9581,
+          "sha256": "87b95e6b0e487710eaa83c34e98600055cbd5535a956aab71374590a24f09f45"
+        }
+      ]
+    },
+    {
+      "name": "fund-share-adj",
+      "files": [
+        {
+          "path": "fund-share-adj/SKILL.md",
+          "size": 25718,
+          "sha256": "8b2c9219ebaa1f7a00f7a457ffe4eb6ec444ff8a102d1f3dd684eb22d2faa3c2"
+        },
+        {
+          "path": "fund-share-adj/references/fund_nav_fields.md",
+          "size": 13594,
+          "sha256": "3466b173b68b22c4a85860ed02b4edd77f14790f8b7bab33a4249b524cc881fa"
+        }
+      ]
+    },
+    {
+      "name": "financial-reports",
+      "files": [
+        {
+          "path": "financial-reports/SKILL.md",
+          "size": 12775,
+          "sha256": "8a9deed2cf8510695af285ae7ba53a6ad5d14cdae302efa7b6a0a0b90dfde928"
+        }
+      ]
+    },
+    {
+      "name": "announcement-research-news",
+      "files": [
+        {
+          "path": "announcement-research-news/SKILL.md",
+          "size": 22925,
+          "sha256": "1a86098869eb050df637366cc578b51c2e6865fae87a6b5153f55f0efbe887b3"
+        }
+      ]
+    },
+    {
+      "name": "finance-methods",
+      "files": [
+        {
+          "path": "finance-methods/SKILL.md",
+          "size": 27307,
+          "sha256": "19f4847d77c40f60dff97432f94d3dd392ebbc6b6e2e702fd6d8c526f71d4312"
+        },
+        {
+          "path": "finance-methods/references/methods/ah_premium.md",
+          "size": 1577,
+          "sha256": "a4d69637dde3ea0f67047abcc0f9715343df2992553eea1b9eaa60166e747dee"
+        },
+        {
+          "path": "finance-methods/references/methods/annualized_volatility.md",
+          "size": 1806,
+          "sha256": "2f78c183ed33a1c3747a7bb7503e68d289b92b15e9ac3e33a9448d73287224bb"
+        },
+        {
+          "path": "finance-methods/references/methods/cagr.md",
+          "size": 1791,
+          "sha256": "017fc212329c0471416239ce41163675e5dfc5c3cf5d4220c62aa1d8c7075f3d"
+        },
+        {
+          "path": "finance-methods/references/methods/cb_daily_return.md",
+          "size": 2040,
+          "sha256": "9091a2897359b49ae2a39e092adcfb3942d5608a06fff11b0205fd6852a07ac7"
+        },
+        {
+          "path": "finance-methods/references/methods/cb_premium.md",
+          "size": 1721,
+          "sha256": "64178681acdf95c27a845454ea337fb1fc456e8938f76575d7b6826f3846809d"
+        },
+        {
+          "path": "finance-methods/references/methods/dividend_yield.md",
+          "size": 1510,
+          "sha256": "982a90fe31e8173e4c3741d10fbc458bc1129394b90a052b7434eb8edf53b49f"
+        },
+        {
+          "path": "finance-methods/references/methods/drawdown_sortino_calmar.md",
+          "size": 2347,
+          "sha256": "07188aad86bb26a97147865bc274c6553c4de63a32f640d03f73698bcd97b1a5"
+        },
+        {
+          "path": "finance-methods/references/methods/dupont_roe.md",
+          "size": 2194,
+          "sha256": "5139aafcf3622164e3262801d465e3aa9bd04c6dcd3b41a4e1e1c705d31a0b1e"
+        },
+        {
+          "path": "finance-methods/references/methods/etf_adj_return.md",
+          "size": 1911,
+          "sha256": "44f9b246c5ffc2a99f082c78e61909c0a9d88277fa6a8a1f13177810e8842edb"
+        },
+        {
+          "path": "finance-methods/references/methods/forward_pe_peg.md",
+          "size": 2496,
+          "sha256": "c81cc8ce3a7fc34a46a7e416580da516ffce78b3f3885f004e3439c3b44f6356"
+        },
+        {
+          "path": "finance-methods/references/methods/free_float_turnover.md",
+          "size": 1514,
+          "sha256": "fb08e35a7b14acccd554f0359f09b69f15ea361335083206e436f4a8aad335a0"
+        },
+        {
+          "path": "finance-methods/references/methods/fund_accum_nav_return.md",
+          "size": 2018,
+          "sha256": "e0f1ebd030a2e5dea5a87ebf5beca561843bbea8e160043a26c445e6d4808fa9"
+        },
+        {
+          "path": "finance-methods/references/methods/index_pe_pb.md",
+          "size": 1972,
+          "sha256": "4973b8a57614b2b3dc2c0f6a5ecf68d994d3c1624f06dd363ba3098c7c03fc4f"
+        },
+        {
+          "path": "finance-methods/references/methods/moving_average.md",
+          "size": 2031,
+          "sha256": "836aac27684900dd6b560d3657370268ef7d79fb7bbe8e00b37ba738041925a3"
+        },
+        {
+          "path": "finance-methods/references/methods/price_momentum.md",
+          "size": 2127,
+          "sha256": "c18ab184a7fdef1cda10293fc5b4dbd136e72c334c81c35910780b10ab96946b"
+        },
+        {
+          "path": "finance-methods/references/methods/price_to_book.md",
+          "size": 1623,
+          "sha256": "3584fb818b4be588f5b08f3491619859a08b1d43dbcde5acfbf1654a2d93f622"
+        },
+        {
+          "path": "finance-methods/references/methods/rolling_pe.md",
+          "size": 2120,
+          "sha256": "4468292a1c0f737673dfff10665b5d954b7b57f025737356e31665a72f54f99d"
+        },
+        {
+          "path": "finance-methods/references/methods/sharpe_ratio.md",
+          "size": 2367,
+          "sha256": "0ada9a18946a2ff86204ed3d07607960d227d6d6a8ccf02ecae5f9d17f21d834"
+        },
+        {
+          "path": "finance-methods/references/troubleshooting.md",
+          "size": 16337,
+          "sha256": "1cc8b758a7ada1bf8197046475f7426f0a0b003a547159467fd5a55b69de42b7"
+        }
+      ]
+    },
+    {
+      "name": "data-assets-transfer",
+      "files": [
+        {
+          "path": "data-assets-transfer/SKILL.md",
+          "size": 26011,
+          "sha256": "8bc22af828f94df32969991e1cc5c3dc4e6c6ab696b40eee78cd4d80e4d0b411"
+        },
+        {
+          "path": "data-assets-transfer/references/dataset_manifest.md",
+          "size": 12517,
+          "sha256": "39866677ba5823d81b3dd0161b6f70c188d5602182985fe539d3cf009928da55"
+        },
+        {
+          "path": "data-assets-transfer/references/execute_python_tips.md",
+          "size": 13576,
+          "sha256": "db62e9ed66d265935dbc799018089d014af162837e3ca0e8efc7ab75c8c8fb14"
+        },
+        {
+          "path": "data-assets-transfer/references/python_sandbox.md",
+          "size": 14381,
+          "sha256": "1857e595548cd67218aa9aa7493e62ee570a1b4582a8dfb3379095d221e40ce2"
+        }
+      ]
+    }
+  ],
+  "catalog_index": {
+    "path": "agentPlatformShared/src/test/resources/prompt-fixtures/p01b-prompt-sets/skill-catalog-index.txt",
+    "text": "先读再查 /sandbox/skills/<目录>/SKILL.md：stock-index-market、fund-share-adj、financial-reports、announcement-research-news、finance-methods、data-assets-transfer。业务数据统一用 queryBusinessData（能力名+参数对象+输出文件名）。",
+    "chars": 193
+  }
+}

@@ -221,6 +221,10 @@ class ToolRouterRegistryConsistencyTest {
             case "executePython" -> Map.of("code", "print(1)");
             case "queryDataset" -> Map.of("sql", "SELECT 1", "dataset_ids", "1", "product_tier", "INTERACTIVE");
             case "queryMarketDb" -> Map.of("sql", "SELECT 1", "product_tier", "INTERACTIVE");
+            case "queryBusinessData" -> Map.of(
+                    "capability", "stock_info",
+                    "params", Map.of("tsCode", "000001.SZ"),
+                    "outputFileName", "stock_info.csv");
             case "searchWeb" -> Map.of("query", "q");
             case "getUsMarketNews" -> Map.of("tickers", "AAPL.US");
             case "getStockDaily", "getIndexDaily", "getOffExchangeAssetDaily",

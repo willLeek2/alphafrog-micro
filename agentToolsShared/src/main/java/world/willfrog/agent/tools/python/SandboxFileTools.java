@@ -300,6 +300,31 @@ public class SandboxFileTools {
             handle = WorkspaceHandle.readOnly(category);
         }
         byte[] bytes = nvl(content).getBytes(StandardCharsets.UTF_8);
+        return writeBytesToSandbox(tool, canonical, handle, bytes, root, input_root);
+    }
+
+    /**
+     * 宿主机侧直接写入工作区文件字节（统一业务数据入口使用）。
+     * 总是写入 {@code /sandbox/workspace/<fileName>}，其余流程与 writeFile 相同。
+     */
+    public String writeWorkspaceFileBytes(String tool, String fileName, byte[] bytes) {
+        String toolName = blankToNull(tool) == null ? "queryBusinessData" : tool;
+        String name = fileName == null ? "" : fileName.trim();
+        if (name.isEmpty()) {
+            return fail(toolName, "INVALID_ARGUMENT", "路径不能为空", Map.of());
+        }
+        String canonical = WORKSPACE_ROOT + "/" + name;
+        AcquireResult acquired = acquireWorkspace(toolName);
+        if (acquired.failure() != null) {
+            return acquired.failure();
+        }
+        byte[] safeBytes = bytes == null ? new byte[0] : bytes;
+        return writeBytesToSandbox(toolName, canonical, acquired.handle(), safeBytes, null, null);
+    }
+
+    /** 上传字节到指定路径：Begin → Chunk（每块不超过 1 MiB）→ Finish，失败时 Abort。 */
+    private String writeBytesToSandbox(String tool, String canonical, WorkspaceHandle handle,
+                                       byte[] bytes, String root, String input_root) {
         String sha256 = sha256Hex(bytes);
         String uploadId = null;
         try {

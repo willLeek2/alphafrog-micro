@@ -23,6 +23,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 
@@ -104,6 +105,45 @@ class MarketDbQueryToolsTest {
 
         assertFalse(body.path("ok").asBoolean());
         assertEquals("MARKET_DB_UNAVAILABLE", body.path("error").path("code").asText());
+    }
+
+    @Test
+    void skillModeAllowedByDeniedToolsAndBudgetPassesPermissionCheck() throws Exception {
+        AgentRun run = new AgentRun();
+        run.setId(RUN_ID);
+        run.setExt("{\"form_experiment\":{\"applied\":{\"mode\":\"SKILL_ON_DEMAND\"}},"
+                + "\"allowed_tools\":[\"queryBusinessData\"],\"denied_tools\":[],"
+                + "\"tool_call_budgets\":{\"queryMarketDb\":50},\"default_tool_call_budget\":50}");
+        when(agentRunMapper.findById(RUN_ID)).thenReturn(run);
+
+        JsonNode body = read(tools.queryMarketDb("SELECT 1", "INTERACTIVE"));
+
+        assertFalse(body.path("ok").asBoolean());
+        assertEquals("MARKET_DB_UNAVAILABLE", body.path("error").path("code").asText());
+    }
+
+    @Test
+    void skillModeDeniedOrZeroBudgetIsRejected() throws Exception {
+        List<String> deniedExts = List.of(
+                "{\"form_experiment\":{\"applied\":{\"mode\":\"SKILL_ON_DEMAND\"}},"
+                        + "\"denied_tools\":[\"queryMarketDb\"],"
+                        + "\"tool_call_budgets\":{\"queryMarketDb\":50},\"default_tool_call_budget\":50}",
+                "{\"form_experiment\":{\"applied\":{\"mode\":\"SKILL_ON_DEMAND\"}},"
+                        + "\"denied_tools\":[],\"tool_call_budgets\":{\"queryMarketDb\":0},"
+                        + "\"default_tool_call_budget\":50}",
+                "{\"form_experiment\":{\"applied\":{\"mode\":\"SKILL_ON_DEMAND\"}},"
+                        + "\"tool_call_budgets\":{\"queryMarketDb\":50},\"default_tool_call_budget\":50}");
+        for (String ext : deniedExts) {
+            AgentRun run = new AgentRun();
+            run.setId(RUN_ID);
+            run.setExt(ext);
+            when(agentRunMapper.findById(RUN_ID)).thenReturn(run);
+
+            JsonNode body = read(tools.queryMarketDb("SELECT 1", "INTERACTIVE"));
+
+            assertFalse(body.path("ok").asBoolean(), ext);
+            assertEquals("TOOL_PERMISSION_DENIED", body.path("error").path("code").asText(), ext);
+        }
     }
 
     @Test

@@ -1,0 +1,1 @@
+先读再查 /sandbox/skills/<目录>/SKILL.md：stock-index-market、fund-share-adj、financial-reports、announcement-research-news、finance-methods、data-assets-transfer。业务数据统一用 queryBusinessData（能力名+参数对象+输出文件名）。

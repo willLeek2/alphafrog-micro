@@ -3,12 +3,15 @@ package world.willfrog.agent.tools.search;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.agent.tool.P;
 import dev.langchain4j.agent.tool.Tool;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.form.RootFormLock;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
@@ -55,6 +58,7 @@ import java.util.UUID;
  * 把 hit、citation 条数与正文组装进 payload 返回模型。
  */
 @Component
+@Slf4j
 public class SearchTools {
 
     private static final String SEARCH_SOURCE_ID = "external_info";
@@ -66,6 +70,9 @@ public class SearchTools {
 
     @Autowired(required = false)
     private AgentPromptTextReader promptReader;
+
+    @Autowired(required = false)
+    private AgentRunMapper agentRunMapper;
 
     private final ObjectMapper objectMapper;
     private final ObjectProvider<AgentExperimentClient> experiments;
@@ -245,13 +252,36 @@ public class SearchTools {
         return date.plusDays(1).atStartOfDay(ZoneOffset.UTC).minusNanos(1).toInstant().toString();
     }
 
+    /**
+     * 当前运行是否处于技能按需读取形态（按根运行锁定的形态判断；读取失败时按旧形态处理，不阻断搜索）。
+     */
+    boolean skillFormActive() {
+        String runId = AgentContext.getRunId();
+        if (agentRunMapper == null || runId == null || runId.isBlank()) {
+            return false;
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode rootExt =
+                    RootFormLock.resolveRootExt(agentRunMapper, objectMapper, runId);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> extMap = objectMapper.convertValue(rootExt, Map.class);
+            return RootFormLock.isSkillModeStrict(extMap);
+        } catch (IllegalArgumentException failure) {
+            log.warn("searchWeb 读取根运行形态失败，按旧形态处理: runId={}, error={}", runId, failure.getMessage());
+            return false;
+        }
+    }
+
     /** 缓存读取前固定实际参数，后续执行沿用该快照。 */
     public PreparedSearchArguments prepareArguments(String query, String scene, String backend, String strength,
             boolean skipHotCache, boolean skipRagPrefetch, String timeRangeStart, String timeRangeEnd, int maxResults) {
         AgentContext.WebSearchConfig runConfig = AgentContext.getWebSearchConfig();
         int limit = resolveMaxResults(runConfig.maxResults(), maxResults);
         boolean effectiveSkipHotCache = runConfig.skipHotCache() != null ? runConfig.skipHotCache() : skipHotCache;
-        boolean effectiveSkipRagPrefetch = runConfig.skipRagPrefetch() != null ? runConfig.skipRagPrefetch() : skipRagPrefetch;
+        boolean skillForm = skillFormActive();
+        boolean effectiveSkipRagPrefetch = skillForm
+                ? true
+                : (runConfig.skipRagPrefetch() != null ? runConfig.skipRagPrefetch() : skipRagPrefetch);
         List<String> allowedWebSearchSources = AgentContext.getWebSearchSources();
         List<String> retrievalSources = AgentContext.getRetrievalSources();
         // 只有本轮开启智能检索且允许知识库来源非空、且未要求跳过预查时才请求外部资讯服务做预查；
@@ -261,6 +291,9 @@ public class SearchTools {
                 && !effectiveSkipRagPrefetch;
         boolean effectiveSkipRagPrefetchFlag = !ragPrefetchEnabled;
         Map<String, Object> details = new LinkedHashMap<>();
+        if (skillForm) {
+            details.put("skip_rag_prefetch_reason", "skill_form_default");
+        }
         String experimentId = maxResultsExperimentId == null ? "" : maxResultsExperimentId.strip();
         if (!experimentId.isEmpty()) {
             AgentExperimentClient client = experiments == null ? null : experiments.getIfAvailable();

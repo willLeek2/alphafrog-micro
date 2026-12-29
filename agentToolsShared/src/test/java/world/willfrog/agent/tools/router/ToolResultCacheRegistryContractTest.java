@@ -29,6 +29,15 @@ class ToolResultCacheRegistryContractTest {
         }
     }
 
+    @Test
+    void queryBusinessData_usesNoneCacheFamilyAndResolvesToNone() {
+        AgentToolRegistry.ToolDeclaration declaration = AgentToolRegistry.require("queryBusinessData");
+        assertEquals(AgentToolRegistry.CacheFamily.NONE, declaration.cacheFamily());
+        Object mode = ReflectionTestUtils.invokeMethod(service, "resolveMode", "queryBusinessData");
+        assertTrue(mode != null);
+        assertEquals("NONE", mode.toString());
+    }
+
     private String expectedMode(AgentToolRegistry.CacheFamily family) {
         return switch (family) {
             case SEARCH, INFO -> "REDIS";

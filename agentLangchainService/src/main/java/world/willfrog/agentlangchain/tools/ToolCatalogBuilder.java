@@ -63,6 +63,7 @@ final class ToolCatalogBuilder {
         addSpecsIfPresent(specifications, loadToolGuideTool);
         addSpecsIfPresent(specifications, rereadToolHandler);
         addSpecsIfPresent(specifications, sandboxFileTools);
+        specifications.add(BusinessDataToolCatalog.specification());
 
         List<ToolSpecification> filtered = specifications.stream()
                 .filter(spec -> isCapabilityEnabled(AgentToolRegistry.require(spec.name()).capabilityGate(),

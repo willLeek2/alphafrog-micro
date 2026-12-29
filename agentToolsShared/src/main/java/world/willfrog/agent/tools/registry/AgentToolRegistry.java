@@ -499,7 +499,19 @@ public final class AgentToolRegistry {
             readOnly(new ToolDeclaration("grepFiles", Domain.PYTHON_SANDBOX, CapabilityGate.SKILL_WORKSPACE,
                     Compression.EXEMPT, "文本检索最多 100 条命中（上限 500）且每行截到 500 字符，工具层已控制体量，不参与压缩",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SandboxFileTools",
-                    Set.of(Dependency.SANDBOX_GATEWAY), "检索文件内容"))
+                    Set.of(Dependency.SANDBOX_GATEWAY), "检索文件内容")),
+            // ===== 统一业务数据入口（技能形态专属，独立段落）=====
+            // 只在技能形态下进入模型目录；结果写入工作区文件，返回信封只含路径、列名与前几行预览（≤8KB），
+            // 故压缩资格登记为 EXEMPT。有写文件副作用且计入能力配额，重试安全为 UNSAFE 并开启同参防重。
+            // 并行组取被封装能力所属组的并集，按最严处理；批量参数是不透明对象，不做批量计数。
+            new ToolDeclaration("queryBusinessData", Domain.META, CapabilityGate.SKILL_WORKSPACE,
+                    Compression.EXEMPT, "结果已写入工作区文件，返回信封只含路径、列名与前几行预览（≤8KB），无需压缩",
+                    CacheFamily.NONE,
+                    Set.of(ParallelGroup.SEARCH, ParallelGroup.DAILY, ParallelGroup.CALENDAR, ParallelGroup.ADVANCED),
+                    BatchCountKeys.NONE, CanonicalSpec.NONE, "BusinessDataEntryTool",
+                    Set.of(Dependency.SANDBOX_GATEWAY), ExecutionMode.INLINE, "业务数据入口")
+                    .withRepeatGuarded(true)
+                    .withRetrySafety(RetrySafety.UNSAFE)
     );
 
     private static final Map<String, ToolDeclaration> BY_NAME;

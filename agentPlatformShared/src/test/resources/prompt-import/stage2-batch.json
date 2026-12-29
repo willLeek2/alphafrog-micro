@@ -1,6 +1,6 @@
 {
   "baselineCommit" : "c241f5c0f2f04ab021faac354af274368543c039",
-  "memberCount" : 129,
+  "memberCount" : 131,
   "items" : [
     {
       "operation" : "CreatePrompt",
@@ -1394,6 +1394,23 @@
     },
     {
       "operation" : "CreatePrompt",
+      "key" : "tool.capability.queryBusinessData",
+      "request" : {
+        "name" : "tool.capability.queryBusinessData",
+        "initialVersion" : {
+          "body" : "统一业务数据与数据集入口：按精简能力名 + 参数对象 + 输出文件名，由后端校验账号权限与调用配额后代查内部业务数据/知识库/数据集能力，把结果写入 /sandbox/workspace 文件，只返回文件路径、列名与前几行预览；26 个能力与参数说明见六个只读领域技能文档 /sandbox/skills/<领域>/SKILL.md。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "70cbda86f2f4a601aabc6d431c07a4e9d8b53701e536d86f11a4b7c5be23a9ee"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
       "key" : "toolSummarySystemPrompt",
       "request" : {
         "name" : "toolSummarySystemPrompt",
@@ -1864,6 +1881,23 @@
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
             "sourceSha256" : "42ff5c2235078bdfa6435a74d31dbb90b3ce346c51fc124a677ba4880f00aae8"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.queryBusinessData",
+      "request" : {
+        "name" : "tool.description.queryBusinessData",
+        "initialVersion" : {
+          "body" : "统一的后端业务数据与数据集操作入口。用 capability 指定精简能力名（26 个：stock_info、stock_daily、stock_sw_industry、stock_search、index_search、index_info、index_daily、asset_search、trading_days_summary、is_trading_day、market_db_query、fund_search、exchange_asset_daily、off_exchange_asset_daily、etf_adj、listed_asset_share_size、special_asset_daily、financial_report、announcement_research_search、load_document、us_market_news、resolve_finance_methods、load_tool_guide、list_my_data、query_dataset、promote_dataset），用 params 传该能力的参数对象，用 outputFileName 指定当前运行工作区内的工作区相对文件名（如 stock_daily_600519.csv）。后端会校验当前账号在该能力上的权限与调用配额，代查内部服务，并把完整结果写入 /sandbox/workspace/<outputFileName> 文件；工具只返回文件路径、列名、行数、是否截断和前几行预览（表格写 CSV，其余写 JSON），不会把完整数据直接返回。能力名与参数格式请先读对应技能文档 /sandbox/skills/<领域>/SKILL.md。后续用 readFile、grepFiles 或 executePython 处理输出文件。结果超过 16 MiB 时表格按整行截断并提示，非表格直接返回 RESULT_TOO_LARGE；工作区总量上限 30 MiB。promote_dataset 是写操作，仅在用户明确要求时调用。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "3ae4e1c6eb427f20bf5d236c0092a69cea59ee9ef7537de0f3445d9086dd4e63"
           }
         }
       }

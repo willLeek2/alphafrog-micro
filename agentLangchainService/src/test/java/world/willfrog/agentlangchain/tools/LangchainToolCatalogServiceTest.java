@@ -177,9 +177,10 @@ class LangchainToolCatalogServiceTest {
         );
 
         List<String> names = service.listToolMessages().stream().map(AgentToolMessage::getName).toList();
-        for (String tool : List.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles")) {
+        for (String tool : List.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles",
+                "queryBusinessData")) {
             org.junit.jupiter.api.Assertions.assertFalse(names.contains(tool),
-                    "对外全量目录不传技能形态开关，六项新工具不应出现: " + tool);
+                    "对外全量目录不传技能形态开关，技能形态专属新工具不应出现: " + tool);
         }
     }
 }
