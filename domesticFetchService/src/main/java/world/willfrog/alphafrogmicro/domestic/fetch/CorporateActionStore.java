@@ -181,7 +181,23 @@ public class CorporateActionStore {
         if (dot < 0 || dot == tsCode.length() - 1) {
             return null;
         }
-        return tsCode.substring(dot + 1).toUpperCase();
+        return canonicalExchange(tsCode.substring(dot + 1));
+    }
+
+    /**
+     * 与交易日历、股票列表同一套写法：SSE / SZSE / BSE。
+     * 代码后缀 SH / SZ / BJ 分别对应这三项。
+     */
+    static String canonicalExchange(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        return switch (raw.trim().toUpperCase()) {
+            case "SH", "SSE" -> "SSE";
+            case "SZ", "SZSE" -> "SZSE";
+            case "BJ", "BSE" -> "BSE";
+            default -> raw.trim().toUpperCase();
+        };
     }
 
     private static String stringField(JSONArray item, JSONArray fields, String name) {

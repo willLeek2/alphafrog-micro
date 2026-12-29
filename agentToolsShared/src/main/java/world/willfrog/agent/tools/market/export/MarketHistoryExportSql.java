@@ -88,12 +88,27 @@ final class MarketHistoryExportSql {
                     + dateAsYmd("pay_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS pay_date, "
                     + dateAsYmd("imp_ann_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS imp_ann_date";
             case stk_limit -> "ts_code, " + type + " AS symbol_type, " + dateExpr + " AS trade_date, "
-                    + "pre_close, up_limit, down_limit, asset_type, exchange";
+                    + "pre_close, up_limit, down_limit, asset_type, " + exchangeAsSseSzse("exchange");
             case stock_namechange -> "ts_code, " + type + " AS symbol_type, name, "
                     + dateExpr + " AS start_date, "
                     + dateAsYmd("end_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS end_date, "
                     + dateAsYmd("ann_date", MarketHistoryExportKind.DateStorage.COMPACT) + " AS ann_date, change_reason";
         };
+    }
+
+    /**
+     * 把库里可能出现的 SH / SZ / BJ 写成与 stock_list、trade_calendar 相同的 SSE / SZSE / BSE。
+     */
+    static String exchangeAsSseSzse(String column) {
+        return "CASE UPPER(" + column + ")"
+                + " WHEN 'SH' THEN 'SSE'"
+                + " WHEN 'SSE' THEN 'SSE'"
+                + " WHEN 'SZ' THEN 'SZSE'"
+                + " WHEN 'SZSE' THEN 'SZSE'"
+                + " WHEN 'BJ' THEN 'BSE'"
+                + " WHEN 'BSE' THEN 'BSE'"
+                + " ELSE " + column
+                + " END AS exchange";
     }
 
     private static String jsonNum(String column, String key) {

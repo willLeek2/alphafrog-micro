@@ -43,8 +43,11 @@ class CorporateActionStoreTest {
     }
 
     @Test
-    void exchangeOfReadsSuffix() {
-        assertEquals("SH", CorporateActionStore.exchangeOf("600519.SH"));
-        assertEquals("SZ", CorporateActionStore.exchangeOf("000001.SZ"));
+    void exchangeOfMapsSuffixToSseSzse() {
+        assertEquals("SSE", CorporateActionStore.exchangeOf("600519.SH"));
+        assertEquals("SZSE", CorporateActionStore.exchangeOf("000001.SZ"));
+        assertEquals("BSE", CorporateActionStore.exchangeOf("430047.BJ"));
+        assertEquals("SSE", CorporateActionStore.canonicalExchange("SSE"));
+        assertEquals("SZSE", CorporateActionStore.canonicalExchange("sz"));
     }
 }

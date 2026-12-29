@@ -88,7 +88,9 @@ class MarketHistoryExportSqlTest {
         String limit = MarketHistoryExportSql.selectSql(new MarketHistoryExportShard(
                 MarketHistoryExportKind.stk_limit, "20250101", "20251231", null, "stk_limit_2025"));
         assertTrue(limit.contains("asset_type"));
-        assertTrue(limit.contains("exchange"));
+        assertTrue(limit.contains("WHEN 'SH' THEN 'SSE'"));
+        assertTrue(limit.contains("WHEN 'SZ' THEN 'SZSE'"));
+        assertTrue(limit.contains("END AS exchange"));
         assertTrue(limit.contains("ORDER BY trade_date ASC, ts_code ASC"));
         String names = MarketHistoryExportSql.selectSql(new MarketHistoryExportShard(
                 MarketHistoryExportKind.stock_namechange, "20250101", "20251231", null, "stock_namechange"));
