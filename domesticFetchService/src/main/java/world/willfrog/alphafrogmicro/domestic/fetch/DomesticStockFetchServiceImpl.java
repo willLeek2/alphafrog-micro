@@ -21,6 +21,7 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
 
     static final int DIVIDEND_PAGE_LIMIT = 2000;
     static final int STK_LIMIT_PAGE_LIMIT = 5800;
+    static final int PAGE_TRUNCATED = -4;
 
     private final TuShareRequestUtils tuShareRequestUtils;
     private final DomesticStockStoreUtils domesticStockStoreUtils;
@@ -838,25 +839,25 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
     public int fetchStockDividendByTsCode(String tsCode, int offset, int limit) {
         return fetchPaged("dividend", Map.of("ts_code", tsCode),
                 offset, positiveOr(limit, DIVIDEND_PAGE_LIMIT), DIVIDEND_PAGE_LIMIT,
-                corporateActionStore::storeDividend);
+                TruncationPolicy.CONTINUE, corporateActionStore::storeDividend);
     }
 
     public int fetchStockDividendByAnnDate(String annDate, int offset, int limit) {
         return fetchPaged("dividend", Map.of("ann_date", annDate),
                 offset, positiveOr(limit, DIVIDEND_PAGE_LIMIT), DIVIDEND_PAGE_LIMIT,
-                corporateActionStore::storeDividend);
+                TruncationPolicy.ABORT, corporateActionStore::storeDividend);
     }
 
     public int fetchStockDividendByImpAnnDate(String impAnnDate, int offset, int limit) {
         return fetchPaged("dividend", Map.of("imp_ann_date", impAnnDate),
                 offset, positiveOr(limit, DIVIDEND_PAGE_LIMIT), DIVIDEND_PAGE_LIMIT,
-                corporateActionStore::storeDividend);
+                TruncationPolicy.ABORT, corporateActionStore::storeDividend);
     }
 
     public int fetchStkLimitByTradeDate(String tradeDate, int offset, int limit) {
         return fetchPaged("stk_limit", Map.of("trade_date", tradeDate),
                 offset, positiveOr(limit, STK_LIMIT_PAGE_LIMIT), STK_LIMIT_PAGE_LIMIT,
-                corporateActionStore::storeStkLimit);
+                TruncationPolicy.ABORT, corporateActionStore::storeStkLimit);
     }
 
     public int fetchStkLimitByTsCode(String tsCode, String startDate, String endDate, int offset, int limit) {
@@ -872,13 +873,13 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
         }
         return fetchPaged("stk_limit", query,
                 offset, positiveOr(limit, STK_LIMIT_PAGE_LIMIT), STK_LIMIT_PAGE_LIMIT,
-                corporateActionStore::storeStkLimit);
+                TruncationPolicy.CONTINUE, corporateActionStore::storeStkLimit);
     }
 
     public int fetchStockNamechangeByTsCode(String tsCode, int offset, int limit) {
         return fetchPaged("namechange", Map.of("ts_code", tsCode),
                 offset, positiveOr(limit, 5000), 5000,
-                corporateActionStore::storeNamechange);
+                TruncationPolicy.CONTINUE, corporateActionStore::storeNamechange);
     }
 
     public int fetchStockNamechangeByDateWindow(String startDate, String endDate, int offset, int limit) {
@@ -887,12 +888,12 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
         query.put("end_date", endDate);
         return fetchPaged("namechange", query,
                 offset, positiveOr(limit, 5000), 5000,
-                corporateActionStore::storeNamechange);
+                TruncationPolicy.ABORT, corporateActionStore::storeNamechange);
     }
 
     private int fetchPaged(String apiName, Map<String, Object> queryParams,
                            int offset, int pageLimit, int truncationSize,
-                           StoreFn storeFn) {
+                           TruncationPolicy truncationPolicy, StoreFn storeFn) {
         int total = 0;
         int currentOffset = Math.max(offset, 0);
         while (true) {
@@ -909,8 +910,9 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
             JSONArray data = response.getJSONObject("data").getJSONArray("items");
             JSONArray fields = response.getJSONObject("data").getJSONArray("fields");
             int pageSize = data == null ? 0 : data.size();
-            if (pageSize == truncationSize) {
-                log.warn("TuShare {} 本页正好 {} 行，按截断继续翻页 offset={}", apiName, truncationSize, currentOffset);
+            if (pageSize == truncationSize && truncationPolicy == TruncationPolicy.ABORT) {
+                log.warn("TuShare {} 本页正好 {} 行，按疑似截断作废本页 offset={}", apiName, truncationSize, currentOffset);
+                return PAGE_TRUNCATED;
             }
             int stored = storeFn.store(data, fields);
             if (stored < 0) {
@@ -922,6 +924,11 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
             }
             currentOffset += pageLimit;
         }
+    }
+
+    private enum TruncationPolicy {
+        CONTINUE,
+        ABORT
     }
 
     private static int positiveOr(int value, int fallback) {

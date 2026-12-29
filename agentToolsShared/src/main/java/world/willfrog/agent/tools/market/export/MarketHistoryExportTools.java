@@ -97,24 +97,25 @@ public class MarketHistoryExportTools {
                         MarketHistoryExportPlanner.yearShards(kind, start, end));
                 while (!pending.isEmpty()) {
                     MarketHistoryExportShard shard = pending.removeFirst();
-                    WrittenShard written = writeShard(source.dataSource(), shard, writtenFiles);
-                    if (written.bytes() >= MarketHistoryExportPlanner.UPLOAD_SOFT_LIMIT_BYTES) {
+                    String sql = MarketHistoryExportSql.selectSql(shard);
+                    long estimate = parquetWriter.estimateBytes(source.dataSource(), sql);
+                    if (estimate >= MarketHistoryExportPlanner.ESTIMATE_BUDGET_BYTES) {
                         List<MarketHistoryExportShard> finer = MarketHistoryExportPlanner.nextSplit(shard);
                         if (!finer.isEmpty()) {
-                            deleteQuietly(written.parquet());
-                            deleteQuietly(written.meta());
-                            writtenFiles.remove(written.parquet());
-                            writtenFiles.remove(written.meta());
                             for (int i = finer.size() - 1; i >= 0; i--) {
                                 pending.addFirst(finer.get(i));
                             }
                             continue;
                         }
-                        if (written.bytes() >= MarketHistoryExportPlanner.HARD_LIMIT_BYTES) {
-                            throw new ExportFailedException("EXPORT_SHARD_TOO_LARGE",
-                                    "按月切分后分片仍达到 32 MiB 硬上限",
-                                    Map.of("shard_key", shard.shardKey(), "bytes", written.bytes()));
-                        }
+                        throw new ExportFailedException("EXPORT_OVER_BUDGET",
+                                "写前估算达到 28 MiB 且无法继续切分",
+                                Map.of("shard_key", shard.shardKey(), "estimated_bytes", estimate));
+                    }
+                    WrittenShard written = writeShard(source.dataSource(), shard, writtenFiles);
+                    if (written.bytes() >= MarketHistoryExportPlanner.HARD_LIMIT_BYTES) {
+                        throw new ExportFailedException("EXPORT_SHARD_TOO_LARGE",
+                                "按月切分后分片仍达到 32 MiB 硬上限",
+                                Map.of("shard_key", shard.shardKey(), "bytes", written.bytes()));
                     }
                     shards.add(written);
                 }

@@ -44,6 +44,11 @@ class MarketHistoryExportToolsTest {
         AtomicInteger calls = new AtomicInteger();
         MarketHistoryParquetWriter writer = new MarketHistoryParquetWriter() {
             @Override
+            long estimateBytes(DataSource dataSource, String sql) {
+                return 1L;
+            }
+
+            @Override
             WriteResult write(DataSource dataSource, String sql, Path parquetFile) throws SQLException {
                 try {
                     if (calls.incrementAndGet() == 2) {
@@ -91,6 +96,11 @@ class MarketHistoryExportToolsTest {
                 .thenReturn("manifest-market_history_export-20250101-20250131-abcd1234");
         MarketHistoryParquetWriter writer = new MarketHistoryParquetWriter() {
             @Override
+            long estimateBytes(DataSource dataSource, String sql) {
+                return 1L;
+            }
+
+            @Override
             WriteResult write(DataSource dataSource, String sql, Path parquetFile) throws SQLException {
                 try {
                     Files.createDirectories(parquetFile.getParent());
@@ -119,6 +129,38 @@ class MarketHistoryExportToolsTest {
                 anyList(), anyString(), eq(3), eq("parquet"), anyString());
         verify(registry).registerManifest(eq("market_history_export"), eq("20250101"), eq("20250131"),
                 anyList(), anyList(), anyString(), eq(1), eq(1), eq(0), eq(3));
+    }
+
+    @Test
+    void estimateOverBudgetWithoutSplitOmitsManifest() throws Exception {
+        DatasetRegistry registry = mock(DatasetRegistry.class);
+        when(registry.isEnabled()).thenReturn(true);
+        MarketHistoryParquetWriter writer = new MarketHistoryParquetWriter() {
+            @Override
+            long estimateBytes(DataSource dataSource, String sql) {
+                return MarketHistoryExportPlanner.ESTIMATE_BUDGET_BYTES;
+            }
+
+            @Override
+            WriteResult write(DataSource dataSource, String sql, Path parquetFile) {
+                throw new AssertionError("超过预算时不应写盘");
+            }
+        };
+        MarketHistoryExportTools tools = new MarketHistoryExportTools(
+                objectMapper, registry, mock(ManifestWriter.class), writer);
+        ReflectionTestUtils.setField(tools, "databaseFetchedPath", tempDir.toString());
+        MarketDbQuerySourceSelector selector = mock(MarketDbQuerySourceSelector.class);
+        when(selector.available()).thenReturn(true);
+        when(selector.activeSource()).thenReturn(
+                new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
+
+        String json = tools.exportMarketHistory("trade_calendar", "20250101", "20250131");
+        JsonNode root = objectMapper.readTree(json);
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("EXPORT_OVER_BUDGET", root.path("error").path("code").asText());
+        verify(registry, never()).registerDataset(anyString(), anyString(), anyString(), anyString(),
+                anyList(), anyString(), anyInt(), anyString(), anyString());
     }
 
     @Test

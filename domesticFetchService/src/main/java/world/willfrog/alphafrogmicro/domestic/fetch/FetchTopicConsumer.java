@@ -123,6 +123,9 @@ public class FetchTopicConsumer {
         SUPPORTED_TASK_SUBTYPES.put("fina_indicator", Set.of(1));
         SUPPORTED_TASK_SUBTYPES.put("rag_ann_fetch", Set.of());
         SUPPORTED_TASK_SUBTYPES.put("rag_report_fetch", Set.of());
+        SUPPORTED_TASK_SUBTYPES.put("stock_dividend", Set.of(1, 2, 3));
+        SUPPORTED_TASK_SUBTYPES.put("stk_limit", Set.of(1, 2));
+        SUPPORTED_TASK_SUBTYPES.put("stock_namechange", Set.of(1, 2));
         SUPPORTED_TASK_SUBTYPES.put("tiingo_us_window1", Set.of(1));
         SUPPORTED_TASK_SUBTYPES.put("tiingo_us_window2", Set.of(1));
     }

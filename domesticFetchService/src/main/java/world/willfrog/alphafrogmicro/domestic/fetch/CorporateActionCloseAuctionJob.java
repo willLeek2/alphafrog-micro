@@ -10,6 +10,7 @@ import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -22,6 +23,11 @@ public class CorporateActionCloseAuctionJob {
     static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final DateTimeFormatter YYYYMMDD = DateTimeFormatter.BASIC_ISO_DATE;
     private static final int BLANK_DAY_LOOKBACK = 30;
+    private static final int DIVIDEND_LOOKBACK_OPEN_DAYS = 8;
+    private static final String LISTED_CODE_SQL =
+            "SELECT ts_code FROM alphafrog_stock_info "
+                    + "WHERE ts_code NOT LIKE '%.BJ' AND ts_code NOT LIKE '%.BSE' "
+                    + "AND (delist_date IS NULL OR delist_date = 0 OR delist_date > ?)";
 
     private final DomesticStockFetchServiceImpl fetchService;
     private final JdbcTemplate jdbcTemplate;
@@ -52,18 +58,68 @@ public class CorporateActionCloseAuctionJob {
             log.info("关盘调度跳过：分红/涨跌停/曾用名叶子任务仍在执行");
             return;
         }
-        int dividend = fetchService.fetchStockDividendByImpAnnDate(todayYmd, 0, DomesticStockFetchServiceImpl.DIVIDEND_PAGE_LIMIT);
-        int limits = fetchService.fetchStkLimitByTradeDate(todayYmd, 0, DomesticStockFetchServiceImpl.STK_LIMIT_PAGE_LIMIT);
+        int dividend = fetchDividendAnnDates(todayYmd);
+        int limits = ingestStkLimitForDay(todayYmd);
         String windowStart = today.minusDays(3).format(YYYYMMDD);
-        int names = fetchService.fetchStockNamechangeByDateWindow(windowStart, todayYmd, 0, 5000);
+        int names = fetchService.fetchStockNamechangeByDateWindow(
+                windowStart, todayYmd, 0, 5000);
+        if (names == DomesticStockFetchServiceImpl.PAGE_TRUNCATED) {
+            log.warn("曾用名窗口拉取命中 5000 行上限，本窗结果作废 date={} windowStart={}", todayYmd, windowStart);
+            names = 0;
+        }
         log.info("关盘日更完成 date={} dividend={} stk_limit={} namechange={}", todayYmd, dividend, limits, names);
         backfillBlankLimitDays(todayYmd);
+    }
+
+    int fetchDividendAnnDates(String todayYmd) {
+        int total = 0;
+        for (String day : listOpenDaysInclusive(todayYmd, DIVIDEND_LOOKBACK_OPEN_DAYS)) {
+            int stored = fetchService.fetchStockDividendByAnnDate(
+                    day, 0, DomesticStockFetchServiceImpl.DIVIDEND_PAGE_LIMIT);
+            if (stored == DomesticStockFetchServiceImpl.PAGE_TRUNCATED) {
+                log.warn("分红公告日拉取命中 2000 行上限，本页作废 date={}", day);
+                continue;
+            }
+            if (stored > 0) {
+                total += stored;
+            }
+        }
+        return total;
+    }
+
+    int ingestStkLimitForDay(String dayYmd) {
+        int stored = fetchService.fetchStkLimitByTradeDate(
+                dayYmd, 0, DomesticStockFetchServiceImpl.STK_LIMIT_PAGE_LIMIT);
+        if (stored == DomesticStockFetchServiceImpl.PAGE_TRUNCATED) {
+            log.warn("涨跌停价按日拉取命中 5800 行上限，作废该日改逐只补拉 date={}", dayYmd);
+            return fetchStkLimitByListedCodes(dayYmd);
+        }
+        if (stored < 0) {
+            return stored;
+        }
+        if (rowCountOffByMoreThanOnePercent(dayYmd, stored)) {
+            log.warn("涨跌停价按日行数与在市股票数相差超过 1%，改逐只补拉 date={} stored={}", dayYmd, stored);
+            return fetchStkLimitByListedCodes(dayYmd);
+        }
+        return stored;
+    }
+
+    int fetchStkLimitByListedCodes(String dayYmd) {
+        int total = 0;
+        for (String tsCode : listListedTsCodes(dayYmd)) {
+            int stored = fetchService.fetchStkLimitByTsCode(tsCode, dayYmd, dayYmd, 0,
+                    DomesticStockFetchServiceImpl.STK_LIMIT_PAGE_LIMIT);
+            if (stored > 0) {
+                total += stored;
+            }
+        }
+        return total;
     }
 
     void backfillBlankLimitDays(String todayYmd) {
         List<String> blankDays = listBlankStkLimitOpenDays(todayYmd);
         for (String day : blankDays) {
-            int stored = fetchService.fetchStkLimitByTradeDate(day, 0, DomesticStockFetchServiceImpl.STK_LIMIT_PAGE_LIMIT);
+            int stored = ingestStkLimitForDay(day);
             log.info("空白日回填 stk_limit date={} stored={}", day, stored);
         }
     }
@@ -85,7 +141,7 @@ public class CorporateActionCloseAuctionJob {
             Integer count = jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM alphafrog_admin_fetch_task "
                             + "WHERE task_name IN ('stock_dividend','stk_limit','stock_namechange') "
-                            + "AND status IN ('PENDING','RUNNING','DISPATCHED','LEASED')",
+                            + "AND status IN ('PENDING','RUNNING','CANCELLING')",
                     Integer.class);
             return count != null && count > 0;
         } catch (Exception ignored) {
@@ -93,15 +149,38 @@ public class CorporateActionCloseAuctionJob {
         }
     }
 
+    boolean rowCountOffByMoreThanOnePercent(String dayYmd, int stored) {
+        List<String> listed = listListedTsCodes(dayYmd);
+        if (listed.isEmpty()) {
+            return false;
+        }
+        return Math.abs(stored - listed.size()) > listed.size() / 100.0;
+    }
+
+    List<String> listListedTsCodes(String dayYmd) {
+        Long endMs = DateConvertUtils.convertDateStrToLong(dayYmd, "yyyyMMdd");
+        if (endMs == null) {
+            return List.of();
+        }
+        long dayEnd = endMs + 24L * 60 * 60 * 1000 - 1;
+        return jdbcTemplate.query(LISTED_CODE_SQL, (rs, rowNum) -> rs.getString(1), dayEnd);
+    }
+
+    List<String> listOpenDaysInclusive(String todayYmd, int count) {
+        List<String> days = new ArrayList<>();
+        if (isSseOpenDay(todayYmd)) {
+            days.add(todayYmd);
+        }
+        if (days.size() >= count) {
+            return days;
+        }
+        days.addAll(listRecentOpenDaysBefore(todayYmd, count - days.size()));
+        return days;
+    }
+
     List<String> listBlankStkLimitOpenDays(String todayYmd) {
-        Long todayTs = DateConvertUtils.convertDateStrToLong(todayYmd, "yyyyMMdd");
-        List<String> recentOpenDays = jdbcTemplate.query(
-                "SELECT cal_date_timestamp FROM alphafrog_trade_calendar "
-                        + "WHERE exchange = 'SSE' AND is_open = 1 AND cal_date_timestamp < ? "
-                        + "ORDER BY cal_date_timestamp DESC LIMIT ?",
-                (rs, rowNum) -> DateConvertUtils.convertTimestampToString(rs.getLong(1), "yyyyMMdd"),
-                todayTs, BLANK_DAY_LOOKBACK);
-        List<String> blank = new java.util.ArrayList<>();
+        List<String> recentOpenDays = listRecentOpenDaysBefore(todayYmd, BLANK_DAY_LOOKBACK);
+        List<String> blank = new ArrayList<>();
         for (String day : recentOpenDays) {
             Long compact = CorporateActionStore.parseCompactDate(day);
             Integer rows = jdbcTemplate.queryForObject(
@@ -112,5 +191,15 @@ public class CorporateActionCloseAuctionJob {
             }
         }
         return blank;
+    }
+
+    List<String> listRecentOpenDaysBefore(String todayYmd, int limit) {
+        Long todayTs = DateConvertUtils.convertDateStrToLong(todayYmd, "yyyyMMdd");
+        return jdbcTemplate.query(
+                "SELECT cal_date_timestamp FROM alphafrog_trade_calendar "
+                        + "WHERE exchange = 'SSE' AND is_open = 1 AND cal_date_timestamp < ? "
+                        + "ORDER BY cal_date_timestamp DESC LIMIT ?",
+                (rs, rowNum) -> DateConvertUtils.convertTimestampToString(rs.getLong(1), "yyyyMMdd"),
+                todayTs, limit);
     }
 }

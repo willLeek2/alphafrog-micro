@@ -13,6 +13,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -33,22 +34,18 @@ class DomesticStockFetchCorporateActionTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void stkLimitByTradeDatePaginatesWhenPageHits5800() {
-        when(tuShareRequestUtils.createTusharePostRequest(any()))
-                .thenReturn(page(5800))
-                .thenReturn(page(12));
-        when(corporateActionStore.storeStkLimit(any(), any())).thenReturn(5800, 12);
+    void stkLimitByTradeDateAbortsWithoutStoreWhenPageHits5800() {
+        when(tuShareRequestUtils.createTusharePostRequest(any())).thenReturn(page(5800));
 
         int stored = service.fetchStkLimitByTradeDate("20231229", 0, 5800);
 
-        assertEquals(5812, stored);
+        assertEquals(DomesticStockFetchServiceImpl.PAGE_TRUNCATED, stored);
         ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);
-        verify(tuShareRequestUtils, times(2)).createTusharePostRequest(captor.capture());
-        Map<String, Object> first = (Map<String, Object>) captor.getAllValues().get(0).get("params");
-        Map<String, Object> second = (Map<String, Object>) captor.getAllValues().get(1).get("params");
-        assertEquals("stk_limit", captor.getAllValues().get(0).get("api_name"));
+        verify(tuShareRequestUtils, times(1)).createTusharePostRequest(captor.capture());
+        verify(corporateActionStore, never()).storeStkLimit(any(), any());
+        Map<String, Object> first = (Map<String, Object>) captor.getValue().get("params");
+        assertEquals("stk_limit", captor.getValue().get("api_name"));
         assertEquals(0, first.get("offset"));
-        assertEquals(5800, second.get("offset"));
         assertEquals("20231229", first.get("trade_date"));
     }
 

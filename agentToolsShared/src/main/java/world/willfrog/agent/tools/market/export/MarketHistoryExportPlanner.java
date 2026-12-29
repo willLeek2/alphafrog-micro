@@ -9,6 +9,7 @@ import java.util.List;
 
 final class MarketHistoryExportPlanner {
 
+    static final long ESTIMATE_BUDGET_BYTES = 28L * 1024 * 1024;
     static final long UPLOAD_SOFT_LIMIT_BYTES = 30L * 1024 * 1024;
     static final long HARD_LIMIT_BYTES = 32L * 1024 * 1024;
     private static final DateTimeFormatter YMD = DateTimeFormatter.BASIC_ISO_DATE;
