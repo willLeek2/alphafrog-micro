@@ -69,6 +69,12 @@ public final class RoleCapabilityDefaults {
             "getSpecialAssetDaily"
     );
 
+    /** 非回测、非管理角色不开放行情批量导出与分仓快照。 */
+    public static final List<String> NON_BACKTEST_DENIED_EXPORT_TOOLS = List.of(
+            "exportMarketHistory",
+            "getPortfolioSiloSnapshot"
+    );
+
     private RoleCapabilityDefaults() {
     }
 
@@ -78,6 +84,8 @@ public final class RoleCapabilityDefaults {
             budgets.put(tool, DEFAULT_TOOL_CALL_BUDGET);
         }
         budgets.put("queryMarketDb", 0);
+        budgets.put("exportMarketHistory", 0);
+        budgets.put("getPortfolioSiloSnapshot", 0);
         budgets.put("searchWeb", 10);
         budgets.put("executePython", 10);
         budgets.put("spawnSubAgent", 3);
@@ -92,6 +100,7 @@ public final class RoleCapabilityDefaults {
                 ObservabilityTier.BASIC,
                 Map.of(),
                 List.of("standard"),
+                NON_BACKTEST_DENIED_EXPORT_TOOLS,
                 false));
         roles.put("info_collection", new RoleTemplate(
                 "互联网信息收集",
@@ -109,6 +118,7 @@ public final class RoleCapabilityDefaults {
                         "waitForSubAgent", 0
                 ),
                 List.of("standard"),
+                NON_BACKTEST_DENIED_EXPORT_TOOLS,
                 false));
         Map<String, Integer> backtestBudgets = new LinkedHashMap<>();
         backtestBudgets.put("queryMarketDb", 50);
@@ -133,6 +143,7 @@ public final class RoleCapabilityDefaults {
                         "searchWeb", 0
                 ),
                 List.of("standard"),
+                NON_BACKTEST_DENIED_EXPORT_TOOLS,
                 false));
         roles.put("chart_visualization", new RoleTemplate(
                 "图表与可视化",
@@ -143,11 +154,15 @@ public final class RoleCapabilityDefaults {
                         "spawnSubAgent", 1
                 ),
                 List.of("standard"),
+                NON_BACKTEST_DENIED_EXPORT_TOOLS,
                 false));
         roles.put("internal_admin", new RoleTemplate(
                 "内部管理与研发",
                 ObservabilityTier.ADMIN,
-                Map.of("queryMarketDb", 100),
+                Map.of(
+                        "queryMarketDb", 100,
+                        "exportMarketHistory", 5,
+                        "getPortfolioSiloSnapshot", 10),
                 List.of("standard", "advanced"),
                 true,
                 ALL_ADMIN_CONSOLE_SECTIONS,
@@ -155,7 +170,10 @@ public final class RoleCapabilityDefaults {
         roles.put("internal_admin_readonly", new RoleTemplate(
                 "只读管理员",
                 ObservabilityTier.ADMIN,
-                Map.of("queryMarketDb", 100),
+                Map.of(
+                        "queryMarketDb", 100,
+                        "exportMarketHistory", 5,
+                        "getPortfolioSiloSnapshot", 10),
                 List.of("standard", "advanced"),
                 true,
                 READONLY_ADMIN_CONSOLE_SECTIONS,
@@ -190,6 +208,18 @@ public final class RoleCapabilityDefaults {
         ) {
             this(displayName, observabilityTier, toolCallBudgetOverlays, allowedModelTiers, allowDebug,
                     List.of(), false);
+        }
+
+        public RoleTemplate(
+                String displayName,
+                ObservabilityTier observabilityTier,
+                Map<String, Integer> toolCallBudgetOverlays,
+                List<String> allowedModelTiers,
+                List<String> deniedTools,
+                boolean allowDebug
+        ) {
+            this(displayName, observabilityTier, toolCallBudgetOverlays, allowedModelTiers, deniedTools,
+                    allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug);
         }
 
         public RoleTemplate(

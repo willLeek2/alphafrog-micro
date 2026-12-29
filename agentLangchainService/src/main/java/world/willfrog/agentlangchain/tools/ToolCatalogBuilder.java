@@ -4,6 +4,7 @@ import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.agent.tool.ToolSpecifications;
 import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
 import dev.langchain4j.model.chat.request.json.JsonArraySchema;
+import dev.langchain4j.model.chat.request.json.JsonBooleanSchema;
 import dev.langchain4j.model.chat.request.json.JsonIntegerSchema;
 import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
@@ -137,16 +138,19 @@ final class ToolCatalogBuilder {
                     .name("exportMarketHistory")
                     .description(ToolDescriptionTexts.require("exportMarketHistory"))
                     .parameters(JsonObjectSchema.builder()
+                            .addProperty("start_year", JsonIntegerSchema.builder()
+                                    .description("Inclusive start year. Integer, minimum 2017.")
+                                    .build())
+                            .addProperty("end_year", JsonIntegerSchema.builder()
+                                    .description("Inclusive end year. Span at most 10 years, not after the current Shanghai year.")
+                                    .build())
                             .addProperty("kinds", JsonStringSchema.builder()
-                                    .description("Comma-separated market history kinds, e.g. stock_daily,stk_limit.")
+                                    .description("Optional comma-separated kinds. Omit to export every registered kind.")
                                     .build())
-                            .addProperty("startDate", JsonStringSchema.builder()
-                                    .description("Inclusive start date YYYYMMDD.")
+                            .addProperty("include_delisted", JsonBooleanSchema.builder()
+                                    .description("Whether stock_list keeps delisted names. Default true.")
                                     .build())
-                            .addProperty("endDate", JsonStringSchema.builder()
-                                    .description("Inclusive end date YYYYMMDD.")
-                                    .build())
-                            .required(List.of("kinds", "startDate", "endDate"))
+                            .required(List.of("start_year", "end_year"))
                             .additionalProperties(false)
                             .build())
                     .build());

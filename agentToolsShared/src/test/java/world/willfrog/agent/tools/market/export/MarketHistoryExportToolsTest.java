@@ -73,7 +73,7 @@ class MarketHistoryExportToolsTest {
                 new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
         ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
 
-        String json = tools.exportMarketHistory("stock_daily", "20240101", "20251231");
+        String json = tools.exportMarketHistory(2024, 2025, "stock_daily", true);
         JsonNode root = objectMapper.readTree(json);
         assertFalse(root.path("ok").asBoolean());
         assertEquals("EXPORT_WRITE_FAILED", root.path("error").path("code").asText());
@@ -120,14 +120,15 @@ class MarketHistoryExportToolsTest {
                 new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
         ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
 
-        String json = tools.exportMarketHistory("stock_list", "20250101", "20250131");
+        String json = tools.exportMarketHistory(2025, 2025, "stock_list", true);
         JsonNode root = objectMapper.readTree(json);
         assertTrue(root.path("ok").asBoolean());
         assertTrue(root.path("data").path("sandbox_note").asText().contains("paths_dataset.csv"));
         assertTrue(root.path("data").has("manifest_dataset_id"));
-        verify(registry).registerDataset(eq("market_history_export"), anyString(), eq("20250101"), eq("20250131"),
+        assertTrue(root.path("data").has("missing_days_summary"));
+        verify(registry).registerDataset(eq("market_history_export"), anyString(), eq("20250101"), eq("20251231"),
                 anyList(), anyString(), eq(3), eq("parquet"), anyString());
-        verify(registry).registerManifest(eq("market_history_export"), eq("20250101"), eq("20250131"),
+        verify(registry).registerManifest(eq("market_history_export"), eq("20250101"), eq("20251231"),
                 anyList(), anyList(), anyString(), eq(1), eq(1), eq(0), eq(3));
     }
 
@@ -155,7 +156,7 @@ class MarketHistoryExportToolsTest {
                 new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
         ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
 
-        String json = tools.exportMarketHistory("trade_calendar", "20250101", "20250131");
+        String json = tools.exportMarketHistory(2025, 2025, "trade_calendar", true);
         JsonNode root = objectMapper.readTree(json);
         assertFalse(root.path("ok").asBoolean());
         assertEquals("EXPORT_OVER_BUDGET", root.path("error").path("code").asText());
@@ -168,9 +169,20 @@ class MarketHistoryExportToolsTest {
         DatasetRegistry registry = mock(DatasetRegistry.class);
         MarketHistoryExportTools tools = new MarketHistoryExportTools(
                 objectMapper, registry, mock(ManifestWriter.class));
-        String json = tools.exportMarketHistory("not_a_kind", "20250101", "20250131");
+        String json = tools.exportMarketHistory(2025, 2025, "not_a_kind", true);
         JsonNode root = objectMapper.readTree(json);
         assertEquals("EXPORT_KIND_UNKNOWN", root.path("error").path("code").asText());
+        verify(registry, never()).isEnabled();
+    }
+
+    @Test
+    void invalidYearRangeFailsBeforeTouchingMarketDb() throws Exception {
+        DatasetRegistry registry = mock(DatasetRegistry.class);
+        MarketHistoryExportTools tools = new MarketHistoryExportTools(
+                objectMapper, registry, mock(ManifestWriter.class));
+        String json = tools.exportMarketHistory(2016, 2025, "stock_daily", true);
+        JsonNode root = objectMapper.readTree(json);
+        assertEquals("EXPORT_INVALID_RANGE", root.path("error").path("code").asText());
         verify(registry, never()).isEnabled();
     }
 }

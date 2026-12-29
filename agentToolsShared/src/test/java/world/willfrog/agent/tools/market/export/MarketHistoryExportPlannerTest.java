@@ -44,6 +44,25 @@ class MarketHistoryExportPlannerTest {
     }
 
     @Test
+    void unsplitKindsKeepSingleShardKeyedByKindName() {
+        List<MarketHistoryExportShard> list = MarketHistoryExportPlanner.yearShards(
+                MarketHistoryExportKind.stock_list,
+                LocalDate.of(2024, 1, 1),
+                LocalDate.of(2025, 12, 31));
+        assertEquals(1, list.size());
+        assertEquals("stock_list", list.get(0).shardKey());
+        assertEquals("20240101", list.get(0).startYmd());
+        assertEquals("20251231", list.get(0).endYmd());
+
+        List<MarketHistoryExportShard> names = MarketHistoryExportPlanner.yearShards(
+                MarketHistoryExportKind.stock_namechange,
+                LocalDate.of(2017, 1, 1),
+                LocalDate.of(2025, 12, 31));
+        assertEquals(1, names.size());
+        assertEquals("stock_namechange", names.get(0).shardKey());
+    }
+
+    @Test
     void monthShardCannotSplitFurther() {
         MarketHistoryExportShard month = new MarketHistoryExportShard(
                 MarketHistoryExportKind.stock_daily, "20250101", "20250131", "SSE",

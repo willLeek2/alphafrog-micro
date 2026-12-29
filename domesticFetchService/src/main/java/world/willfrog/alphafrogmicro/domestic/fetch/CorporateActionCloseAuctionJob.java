@@ -1,6 +1,7 @@
 package world.willfrog.alphafrogmicro.domestic.fetch;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -33,6 +34,7 @@ public class CorporateActionCloseAuctionJob {
     private final JdbcTemplate jdbcTemplate;
     private final Clock clock;
 
+    @Autowired
     public CorporateActionCloseAuctionJob(DomesticStockFetchServiceImpl fetchService,
                                           JdbcTemplate jdbcTemplate) {
         this(fetchService, jdbcTemplate, Clock.system(SHANGHAI));

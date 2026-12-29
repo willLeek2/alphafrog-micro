@@ -44,6 +44,7 @@
   "pathFields": [],
   "toolNames": [
     "executePython",
+    "exportMarketHistory",
     "getEtfAdj",
     "getExchangeAssetDaily",
     "getFinancialReport",
@@ -51,6 +52,7 @@
     "getIndexInfo",
     "getListedAssetShareSize",
     "getOffExchangeAssetDaily",
+    "getPortfolioSiloSnapshot",
     "getSpecialAssetDaily",
     "getStockDaily",
     "getStockInfo",

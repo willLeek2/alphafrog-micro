@@ -37,6 +37,9 @@ final class MarketHistoryExportPlanner {
     }
 
     static List<MarketHistoryExportShard> yearShards(MarketHistoryExportKind kind, LocalDate start, LocalDate end) {
+        if (!kind.splitByYear()) {
+            return List.of(new MarketHistoryExportShard(kind, formatYmd(start), formatYmd(end), null, kind.name()));
+        }
         List<MarketHistoryExportShard> shards = new ArrayList<>();
         int year = start.getYear();
         while (year <= end.getYear()) {

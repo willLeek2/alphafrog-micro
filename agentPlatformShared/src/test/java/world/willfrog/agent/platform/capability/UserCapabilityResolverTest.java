@@ -47,6 +47,10 @@ class UserCapabilityResolverTest {
         assertEquals("general_research", caps.roleKey());
         assertEquals(ObservabilityTier.BASIC, caps.observabilityTier());
         assertFalse(caps.allowsTool("queryMarketDb"));
+        assertFalse(caps.allowsTool("exportMarketHistory"));
+        assertFalse(caps.allowsTool("getPortfolioSiloSnapshot"));
+        assertEquals(0, caps.budgetFor("exportMarketHistory"));
+        assertEquals(0, caps.budgetFor("getPortfolioSiloSnapshot"));
         assertTrue(caps.allowsTool("executePython"));
         assertTrue(caps.allowsTool("searchWeb"));
         assertEquals(10, caps.budgetFor("searchWeb"));
@@ -68,6 +72,9 @@ class UserCapabilityResolverTest {
         assertEquals(ObservabilityTier.ADMIN, caps.observabilityTier());
         assertTrue(caps.allowsTool("queryMarketDb"));
         assertEquals(100, caps.budgetFor("queryMarketDb"));
+        assertTrue(caps.allowsTool("exportMarketHistory"));
+        assertEquals(5, caps.budgetFor("exportMarketHistory"));
+        assertEquals(10, caps.budgetFor("getPortfolioSiloSnapshot"));
         assertTrue(caps.allowDebugMode());
         assertTrue(caps.allowCustomProvider());
         assertTrue(caps.allowAdminDiagnostics());
@@ -86,6 +93,9 @@ class UserCapabilityResolverTest {
         assertEquals(ObservabilityTier.ADMIN, caps.observabilityTier());
         assertFalse(caps.allowAdminWrite());
         assertEquals(RoleCapabilityDefaults.READONLY_ADMIN_CONSOLE_SECTIONS, caps.adminConsoleSections());
+        assertTrue(caps.allowsTool("exportMarketHistory"));
+        assertEquals(5, caps.budgetFor("exportMarketHistory"));
+        assertEquals(10, caps.budgetFor("getPortfolioSiloSnapshot"));
     }
 
     @Test
@@ -108,6 +118,9 @@ class UserCapabilityResolverTest {
         UserCapabilities caps = resolver.resolve(user);
         assertTrue(caps.allowsTool("queryMarketDb"));
         assertEquals(50, caps.budgetFor("queryMarketDb"));
+        assertEquals(5, caps.budgetFor("exportMarketHistory"));
+        assertEquals(10, caps.budgetFor("getPortfolioSiloSnapshot"));
+        assertTrue(caps.allowsTool("exportMarketHistory"));
         assertEquals(100, caps.budgetFor("getStockDaily"));
         assertEquals(80, caps.budgetFor("queryDataset"));
         assertEquals(ObservabilityTier.STANDARD, caps.observabilityTier());
@@ -121,6 +134,8 @@ class UserCapabilityResolverTest {
         UserCapabilities caps = resolver.resolve(user);
         assertFalse(caps.allowsTool("executePython"));
         assertFalse(caps.allowsTool("queryMarketDb"));
+        assertFalse(caps.allowsTool("exportMarketHistory"));
+        assertFalse(caps.allowsTool("getPortfolioSiloSnapshot"));
         assertFalse(caps.allowsTool("spawnSubAgent"));
         assertEquals(30, caps.budgetFor("searchWeb"));
         assertTrue(caps.allowsTool("getUsMarketNews"));
@@ -135,6 +150,18 @@ class UserCapabilityResolverTest {
         assertTrue(caps.allowsTool("queryMarketDb"));
         assertFalse(caps.allowsTool("searchWeb"));
         assertTrue(caps.allowsTool("executePython"));
+        assertFalse(caps.allowsTool("exportMarketHistory"));
+        assertFalse(caps.allowsTool("getPortfolioSiloSnapshot"));
+    }
+
+    @Test
+    void chartVisualizationHidesExportAndSnapshot() {
+        User user = new User();
+        user.setRoleKey("chart_visualization");
+        UserCapabilities caps = resolver.resolve(user);
+        assertFalse(caps.allowsTool("exportMarketHistory"));
+        assertFalse(caps.allowsTool("getPortfolioSiloSnapshot"));
+        assertEquals(0, caps.budgetFor("exportMarketHistory"));
     }
 
     @Test

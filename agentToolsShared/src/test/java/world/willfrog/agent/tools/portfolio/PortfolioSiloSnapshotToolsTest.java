@@ -62,7 +62,9 @@ class PortfolioSiloSnapshotToolsTest {
         JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "20240102"));
         assertTrue(root.path("ok").asBoolean());
         assertEquals("1000.00", root.path("data").path("cash_balance").asText());
-        assertEquals("600519.SH", root.path("data").path("positions").get(0).path("symbol").asText());
+        assertEquals("600519.SH", root.path("data").path("positions").get(0).path("ts_code").asText());
+        assertEquals("250.00", root.path("data").path("positions").get(0).path("price").asText());
+        assertEquals("2024-01-02", root.path("data").path("as_of_date").asText());
         assertEquals("STOCK", root.path("data").path("positions").get(0).path("symbol_type").asText());
         verify(dubbo).listPortfolioSilos(any(ListPortfolioSilosRequest.class));
     }
@@ -78,7 +80,7 @@ class PortfolioSiloSnapshotToolsTest {
         PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
         JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "DISCIPLINE", "2024-01-02"));
         assertFalse(root.path("ok").asBoolean());
-        assertEquals("SILO_NOT_FOUND", root.path("error").path("code").asText());
+        assertEquals("SNAPSHOT_SILO_NOT_FOUND", root.path("error").path("code").asText());
     }
 
     @Test
@@ -86,7 +88,7 @@ class PortfolioSiloSnapshotToolsTest {
         AgentContext.setUserId("user-1");
         PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, mock(PortfolioDubboService.class));
         JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024/01/02"));
-        assertEquals("DATE_INVALID", root.path("error").path("code").asText());
+        assertEquals("SNAPSHOT_DATE_INVALID", root.path("error").path("code").asText());
     }
 
     @Test

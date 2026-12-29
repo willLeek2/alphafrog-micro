@@ -18,6 +18,8 @@ import world.willfrog.alphafrogmicro.common.datasource.MarketDbQuerySourceSelect
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
+import java.time.Year;
+import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -67,18 +69,31 @@ public class MarketHistoryExportTools {
     }
 
     @Tool
-    public String exportMarketHistory(String kinds, String startDate, String endDate) {
-        LocalDate start = MarketHistoryExportPlanner.parseYmd(startDate);
-        LocalDate end = MarketHistoryExportPlanner.parseYmd(endDate);
-        if (start == null || end == null || start.isAfter(end)) {
-            return fail("EXPORT_DATE_INVALID", "startDate/endDate 必须是 YYYYMMDD 且开始不晚于结束",
-                    Map.of("startDate", nvl(startDate), "endDate", nvl(endDate)));
+    public String exportMarketHistory(Integer startYear, Integer endYear, String kinds, Boolean includeDelisted) {
+        int currentYear = Year.now(ZoneId.of("Asia/Shanghai")).getValue();
+        if (startYear == null || endYear == null
+                || startYear < 2017
+                || endYear > currentYear
+                || startYear > endYear
+                || endYear - startYear + 1 > 10) {
+            return fail("EXPORT_INVALID_RANGE",
+                    "start_year/end_year 必须是整数年，下限 2017，跨度不超过 10 年，且不超过当年",
+                    Map.of("start_year", startYear == null ? "" : startYear,
+                            "end_year", endYear == null ? "" : endYear));
         }
+        LocalDate start = LocalDate.of(startYear, 1, 1);
+        LocalDate end = LocalDate.of(endYear, 12, 31);
+        boolean keepDelisted = includeDelisted == null || includeDelisted;
         List<MarketHistoryExportKind> parsedKinds = parseKinds(kinds);
-        if (parsedKinds.isEmpty()) {
+        if (kinds != null && !kinds.isBlank() && parsedKinds.isEmpty()) {
             return fail("EXPORT_KIND_UNKNOWN", "kinds 必须是已登记的行情导出类型，逗号分隔",
                     Map.of("kinds", nvl(kinds)));
         }
+        if (parsedKinds.isEmpty()) {
+            parsedKinds = List.of(MarketHistoryExportKind.values());
+        }
+        String startYmd = MarketHistoryExportPlanner.formatYmd(start);
+        String endYmd = MarketHistoryExportPlanner.formatYmd(end);
         if (marketDbQuerySourceSelector == null || !marketDbQuerySourceSelector.available()) {
             return fail("EXPORT_MARKET_DB_UNAVAILABLE", "行情只读库未启用或专用连接缺席", Map.of());
         }
@@ -97,7 +112,7 @@ public class MarketHistoryExportTools {
                         MarketHistoryExportPlanner.yearShards(kind, start, end));
                 while (!pending.isEmpty()) {
                     MarketHistoryExportShard shard = pending.removeFirst();
-                    String sql = MarketHistoryExportSql.selectSql(shard);
+                    String sql = MarketHistoryExportSql.selectSql(shard, keepDelisted);
                     long estimate = parquetWriter.estimateBytes(source.dataSource(), sql);
                     if (estimate >= MarketHistoryExportPlanner.ESTIMATE_BUDGET_BYTES) {
                         List<MarketHistoryExportShard> finer = MarketHistoryExportPlanner.nextSplit(shard);
@@ -111,7 +126,7 @@ public class MarketHistoryExportTools {
                                 "写前估算达到 28 MiB 且无法继续切分",
                                 Map.of("shard_key", shard.shardKey(), "estimated_bytes", estimate));
                     }
-                    WrittenShard written = writeShard(source.dataSource(), shard, writtenFiles);
+                    WrittenShard written = writeShard(source.dataSource(), shard, writtenFiles, keepDelisted);
                     if (written.bytes() >= MarketHistoryExportPlanner.HARD_LIMIT_BYTES) {
                         throw new ExportFailedException("EXPORT_SHARD_TOO_LARGE",
                                 "按月切分后分片仍达到 32 MiB 硬上限",
@@ -120,11 +135,12 @@ public class MarketHistoryExportTools {
                     shards.add(written);
                 }
             }
-            List<String> datasetIds = registerAll(shards, startDate, endDate);
-            String manifestId = registerManifest(shards, startDate, endDate, datasetIds);
+            List<String> datasetIds = registerAll(shards, startYmd, endYmd);
+            String manifestId = registerManifest(shards, startYmd, endYmd, datasetIds);
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("count", shards.size());
             data.put("dataset_ids", datasetIds);
+            data.put("missing_days_summary", missingDaysSummary(source.dataSource(), startYmd, endYmd));
             if (!datasetIds.isEmpty()) {
                 data.put("dataset_id", manifestId != null ? manifestId : datasetIds.get(0));
             }
@@ -146,7 +162,7 @@ public class MarketHistoryExportTools {
     }
 
     private WrittenShard writeShard(javax.sql.DataSource dataSource, MarketHistoryExportShard shard,
-                                    List<Path> writtenFiles) {
+                                    List<Path> writtenFiles, boolean includeDelisted) {
         try {
             List<String> pathColumns = List.of(shard.kind().name());
             String safeKey = DatabaseFetchedPathStrategy.safeTsCode(shard.shardKey());
@@ -161,7 +177,7 @@ public class MarketHistoryExportTools {
             Path parquet = dir.resolve(fileName);
             Path meta = dir.resolve(safeKey + ".meta.json");
             MarketHistoryParquetWriter.WriteResult result =
-                    parquetWriter.write(dataSource, MarketHistoryExportSql.selectSql(shard), parquet);
+                    parquetWriter.write(dataSource, MarketHistoryExportSql.selectSql(shard, includeDelisted), parquet);
             long bytes = Files.exists(parquet) ? Files.size(parquet) : 0L;
             DatasetSchemaHintResolver.SchemaHints hints = DatasetSchemaHintResolver.resolve(result.columns());
             String datasetId = datasetId(safeKey, shard.startYmd(), shard.endYmd());
@@ -242,6 +258,37 @@ public class MarketHistoryExportTools {
         String runId = AgentContext.getRunId();
         String prefix = (runId != null ? runId : "shared") + "-market_history_export";
         return prefix + "-" + shardKey + "-" + start + "-" + end + "-" + UUID.randomUUID();
+    }
+
+    private Map<String, Object> missingDaysSummary(javax.sql.DataSource dataSource, String startYmd, String endYmd) {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        try {
+            List<String> calendarDays = parquetWriter.queryYmdColumn(
+                    dataSource, MarketHistoryExportSql.calendarOpenDaysSql(startYmd, endYmd));
+            List<String> barDays = parquetWriter.queryYmdColumn(
+                    dataSource, MarketHistoryExportSql.stockDailyDistinctDaysSql(startYmd, endYmd));
+            java.util.LinkedHashSet<String> present = new java.util.LinkedHashSet<>(barDays);
+            List<String> missing = new ArrayList<>();
+            for (String day : calendarDays) {
+                if (!present.contains(day)) {
+                    missing.add(day);
+                }
+            }
+            int sample = Math.min(missing.size(), 31);
+            summary.put("computed", true);
+            summary.put("calendar_open_days", calendarDays.size());
+            summary.put("stock_daily_distinct_days", present.size());
+            summary.put("missing_count", missing.size());
+            summary.put("missing_days", missing.subList(0, sample));
+            return summary;
+        } catch (Exception failure) {
+            summary.put("computed", false);
+            summary.put("calendar_open_days", 0);
+            summary.put("stock_daily_distinct_days", 0);
+            summary.put("missing_count", 0);
+            summary.put("missing_days", List.of());
+            return summary;
+        }
     }
 
     private static List<MarketHistoryExportKind> parseKinds(String kinds) {

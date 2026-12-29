@@ -63,7 +63,7 @@ public class PortfolioSiloSnapshotTools {
         try {
             normalizedDate = normalizeDate(date);
         } catch (IllegalArgumentException invalid) {
-            return fail("DATE_INVALID", invalid.getMessage(), Map.of("date", nvl(date)));
+            return fail("SNAPSHOT_DATE_INVALID", invalid.getMessage(), Map.of("date", nvl(date)));
         }
         if (portfolioDubboService == null) {
             return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合服务未装配", Map.of());
@@ -92,11 +92,11 @@ public class PortfolioSiloSnapshotTools {
         try {
             response = portfolioDubboService.listPortfolioSilos(listRequest.build());
         } catch (RuntimeException failure) {
-            return fail("DATE_NO_VALUATION", "该日期没有估值结果",
+            return fail("SNAPSHOT_DATE_NO_VALUATION", "该日期没有估值结果",
                     Map.of("portfolioId", id, "date", nvl(normalizedDate)));
         }
         if (response.getItemsCount() == 0) {
-            return fail("DATE_NO_VALUATION", "该日期没有估值结果",
+            return fail("SNAPSHOT_DATE_NO_VALUATION", "该日期没有估值结果",
                     Map.of("portfolioId", id, "date", nvl(normalizedDate)));
         }
         String wantedSilo = silo == null ? "" : silo.trim();
@@ -109,18 +109,18 @@ public class PortfolioSiloSnapshotTools {
                 }
             }
             if (matched == null) {
-                return fail("SILO_NOT_FOUND", "组合里没有这个分仓",
+                return fail("SNAPSHOT_SILO_NOT_FOUND", "组合里没有这个分仓",
                         Map.of("portfolioId", id, "silo", wantedSilo));
             }
         } else if (response.getItemsCount() == 1) {
             matched = response.getItems(0);
         } else {
-            return fail("SILO_NOT_FOUND", "未指定分仓且组合有多个分仓",
+            return fail("SNAPSHOT_SILO_NOT_FOUND", "未指定分仓且组合有多个分仓",
                     Map.of("portfolioId", id, "available",
                             response.getItemsList().stream().map(SiloMessage::getSilo).toList()));
         }
         if (matched.getValuationDate() == null || matched.getValuationDate().isBlank()) {
-            return fail("DATE_NO_VALUATION", "该分仓在指定日期没有估值",
+            return fail("SNAPSHOT_DATE_NO_VALUATION", "该分仓在指定日期没有估值",
                     Map.of("portfolioId", id, "silo", matched.getSilo(), "date", nvl(normalizedDate)));
         }
         Map<String, Object> data = new LinkedHashMap<>();
@@ -131,13 +131,14 @@ public class PortfolioSiloSnapshotTools {
         data.put("market_value", matched.getMarketValue());
         data.put("net_value", matched.getNetValue());
         data.put("valuation_date", matched.getValuationDate());
+        data.put("as_of_date", matched.getValuationDate());
         List<Map<String, Object>> positions = new ArrayList<>();
         for (ValuationPositionMessage position : matched.getPositionsList()) {
             Map<String, Object> row = new LinkedHashMap<>();
-            row.put("symbol", position.getSymbol());
+            row.put("ts_code", position.getSymbol());
             row.put("symbol_type", position.getSymbolType());
             row.put("quantity", position.getQuantity());
-            row.put("last_price", position.getLastPrice());
+            row.put("price", position.getLastPrice());
             row.put("market_value", position.getMarketValue());
             row.put("currency", position.getCurrency());
             positions.add(row);

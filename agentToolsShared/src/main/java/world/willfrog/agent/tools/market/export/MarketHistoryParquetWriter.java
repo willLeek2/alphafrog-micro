@@ -52,6 +52,41 @@ class MarketHistoryParquetWriter {
         }
     }
 
+    List<String> queryYmdColumn(DataSource dataSource, String sql) throws SQLException {
+        List<String> values = new ArrayList<>();
+        try (Connection postgres = dataSource.getConnection()) {
+            boolean originalAutoCommit = postgres.getAutoCommit();
+            try {
+                postgres.setReadOnly(true);
+                postgres.setAutoCommit(false);
+                try (Statement query = postgres.createStatement()) {
+                    query.execute("SET LOCAL statement_timeout = '" + QUERY_TIMEOUT_SECONDS + "s'");
+                    query.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
+                    query.setFetchSize(FETCH_SIZE);
+                    try (ResultSet resultSet = query.executeQuery(sql)) {
+                        while (resultSet.next()) {
+                            String value = resultSet.getString(1);
+                            if (value != null && !value.isBlank()) {
+                                values.add(value);
+                            }
+                        }
+                        postgres.commit();
+                        return values;
+                    }
+                }
+            } catch (SQLException failure) {
+                rollbackQuietly(postgres);
+                throw failure;
+            } finally {
+                try {
+                    postgres.setAutoCommit(originalAutoCommit);
+                } catch (SQLException ignored) {
+                    // 归还连接前尽力恢复自动提交
+                }
+            }
+        }
+    }
+
     WriteResult write(DataSource dataSource, String sql, Path parquetFile) throws SQLException {
         Path tmp = Path.of(parquetFile.toAbsolutePath() + ".tmp");
         try (Connection postgres = dataSource.getConnection()) {

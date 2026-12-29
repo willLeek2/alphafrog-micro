@@ -210,7 +210,7 @@ class ToolRouterRegistryConsistencyTest {
         ReflectionTestUtils.setField(router, "promoteDatasetTool", new PromoteDatasetTool(new ObjectMapper()));
         world.willfrog.agent.tools.market.export.MarketHistoryExportTools exportTools =
                 mock(world.willfrog.agent.tools.market.export.MarketHistoryExportTools.class);
-        when(exportTools.exportMarketHistory(any(), any(), any())).thenReturn(okJson("exportMarketHistory"));
+        when(exportTools.exportMarketHistory(any(), any(), any(), any())).thenReturn(okJson("exportMarketHistory"));
         ReflectionTestUtils.setField(router, "marketHistoryExportTools", exportTools);
         world.willfrog.agent.tools.portfolio.PortfolioSiloSnapshotTools snapshotTools =
                 mock(world.willfrog.agent.tools.portfolio.PortfolioSiloSnapshotTools.class);
@@ -250,8 +250,8 @@ class ToolRouterRegistryConsistencyTest {
                     "description", "demo dataset promoted from run");
             case "exportMarketHistory" -> Map.of(
                     "kinds", "stock_daily",
-                    "startDate", "20240101",
-                    "endDate", "20240131");
+                    "start_year", 2024,
+                    "end_year", 2024);
             case "getPortfolioSiloSnapshot" -> Map.of(
                     "portfolioId", "1",
                     "silo", "MANUAL",

@@ -862,11 +862,13 @@ public class ToolRouter {
                 case "exportMarketHistory" -> marketHistoryExportTools == null
                         ? optionalToolUnavailable(toolName)
                         : marketHistoryExportTools.exportMarketHistory(
-                                str(params.get("kinds"), params.get("arg0")),
-                                str(params.get("startDate"), params.get("start_date"),
-                                        params.get("startDateStr"), params.get("arg1")),
-                                str(params.get("endDate"), params.get("end_date"),
-                                        params.get("endDateStr"), params.get("arg2"))
+                                toIntOrNull(params.get("start_year"), params.get("startYear"),
+                                        params.get("arg0")),
+                                toIntOrNull(params.get("end_year"), params.get("endYear"),
+                                        params.get("arg1")),
+                                str(params.get("kinds"), params.get("arg2")),
+                                toBoolOrNull(params.get("include_delisted"),
+                                        params.get("includeDelisted"), params.get("arg3"))
                 );
                 case "getPortfolioSiloSnapshot" -> portfolioSiloSnapshotTools == null
                         ? optionalToolUnavailable(toolName)
@@ -1153,6 +1155,15 @@ public class ToolRouter {
         String value = str(candidates);
         if (value.isEmpty()) {
             return false;
+        }
+        return Boolean.parseBoolean(value);
+    }
+
+    /** 解析可选布尔参数，无值时返回 null，由下游使用自己的默认值。 */
+    private Boolean toBoolOrNull(Object... candidates) {
+        String value = str(candidates);
+        if (value.isEmpty()) {
+            return null;
         }
         return Boolean.parseBoolean(value);
     }
