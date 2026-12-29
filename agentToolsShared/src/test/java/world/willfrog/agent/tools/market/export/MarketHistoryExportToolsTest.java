@@ -126,8 +126,11 @@ class MarketHistoryExportToolsTest {
         assertTrue(root.path("data").has("manifest_dataset_id"));
         assertTrue(root.path("data").has("missing_days_summary"));
         assertEquals(1, root.path("data").path("file_count").asInt());
+        assertFalse(root.path("data").has("count"));
         assertEquals(3, root.path("data").path("total_rows").asInt());
         assertTrue(root.path("data").path("total_bytes").asLong() > 0);
+        assertTrue(root.path("data").has("dataset_id"));
+        assertTrue(root.path("data").has("shards"));
         verify(registry).registerDataset(eq("market_history_export"), anyString(), eq("20250101"), eq("20251231"),
                 anyList(), anyString(), eq(3), eq("parquet"), anyString());
         verify(registry).registerManifest(eq("market_history_export"), eq("20250101"), eq("20251231"),
@@ -221,6 +224,61 @@ class MarketHistoryExportToolsTest {
     @Test
     void jdbcFetchSizeMatchesScheme() {
         assertEquals(5000, MarketHistoryParquetWriter.FETCH_SIZE);
+    }
+
+    @Test
+    void unavailableMarketDbUsesExportDbUnavailable() throws Exception {
+        DatasetRegistry registry = mock(DatasetRegistry.class);
+        MarketHistoryExportTools tools = new MarketHistoryExportTools(
+                objectMapper, registry, mock(ManifestWriter.class));
+        MarketDbQuerySourceSelector selector = mock(MarketDbQuerySourceSelector.class);
+        when(selector.available()).thenReturn(false);
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
+
+        String json = tools.exportMarketHistory(2025, 2025, "trade_calendar", true);
+        JsonNode root = objectMapper.readTree(json);
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("EXPORT_DB_UNAVAILABLE", root.path("error").path("code").asText());
+        verify(registry, never()).isEnabled();
+    }
+
+    @Test
+    void writerRuntimeFailureUsesExportWriteFailedAndDeletesTmp() throws Exception {
+        DatasetRegistry registry = mock(DatasetRegistry.class);
+        MarketHistoryParquetWriter writer = new MarketHistoryParquetWriter() {
+            @Override
+            long estimateBytes(DataSource dataSource, String sql) {
+                return 1L;
+            }
+
+            @Override
+            WriteResult write(DataSource dataSource, String sql, Path parquetFile) {
+                try {
+                    writeTmp(parquetFile, "partial");
+                } catch (Exception failure) {
+                    throw new IllegalStateException(failure);
+                }
+                throw new IllegalStateException("rename failed");
+            }
+        };
+        MarketHistoryExportTools tools = new MarketHistoryExportTools(
+                objectMapper, registry, mock(ManifestWriter.class), writer);
+        ReflectionTestUtils.setField(tools, "databaseFetchedPath", tempDir.toString());
+        MarketDbQuerySourceSelector selector = mock(MarketDbQuerySourceSelector.class);
+        when(selector.available()).thenReturn(true);
+        when(selector.activeSource()).thenReturn(
+                new MarketDbQuerySourceSelector.ActiveSource(mock(DataSource.class), true));
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector", selector);
+
+        String json = tools.exportMarketHistory(2025, 2025, "trade_calendar", true);
+        JsonNode root = objectMapper.readTree(json);
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("EXPORT_WRITE_FAILED", root.path("error").path("code").asText());
+        verify(registry, never()).registerDataset(anyString(), anyString(), anyString(), anyString(),
+                anyList(), anyString(), anyInt(), anyString(), anyString());
+        try (var stream = Files.walk(tempDir)) {
+            assertEquals(0, stream.filter(Files::isRegularFile).count(), "写失败后临时文件应被删除");
+        }
     }
 
     @Test

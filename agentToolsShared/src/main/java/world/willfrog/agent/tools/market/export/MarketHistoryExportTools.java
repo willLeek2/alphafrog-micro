@@ -163,7 +163,6 @@ public class MarketHistoryExportTools {
             long totalBytes = shards.stream().mapToLong(WrittenShard::bytes).sum();
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("file_count", shards.size());
-            data.put("count", shards.size());
             data.put("total_rows", totalRows);
             data.put("total_bytes", totalBytes);
             data.put("dataset_ids", datasetIds);
@@ -190,20 +189,20 @@ public class MarketHistoryExportTools {
 
     private WrittenShard writeShard(javax.sql.DataSource dataSource, MarketHistoryExportShard shard,
                                     boolean includeDelisted) {
+        List<String> pathColumns = List.of(shard.kind().name());
+        String safeKey = DatabaseFetchedPathStrategy.safeTsCode(shard.shardKey());
+        Path dir = DatabaseFetchedPathStrategy.resolveDataPath(
+                Path.of(databaseFetchedPath),
+                DatabaseFetchedPathStrategy.resolveTopic(DATASET_TYPE),
+                safeKey,
+                DatabaseFetchedPathStrategy.encodedString(
+                        DATASET_TYPE, safeKey, shard.startYmd(), shard.endYmd(), pathColumns));
+        String fileName = safeKey + ".parquet";
+        Path parquet = dir.resolve(fileName);
+        Path tmp = MarketHistoryParquetWriter.tmpPath(parquet);
+        Path meta = dir.resolve(safeKey + ".meta.json");
         try {
-            List<String> pathColumns = List.of(shard.kind().name());
-            String safeKey = DatabaseFetchedPathStrategy.safeTsCode(shard.shardKey());
-            Path dir = DatabaseFetchedPathStrategy.resolveDataPath(
-                    Path.of(databaseFetchedPath),
-                    DatabaseFetchedPathStrategy.resolveTopic(DATASET_TYPE),
-                    safeKey,
-                    DatabaseFetchedPathStrategy.encodedString(
-                            DATASET_TYPE, safeKey, shard.startYmd(), shard.endYmd(), pathColumns));
             Files.createDirectories(dir);
-            String fileName = safeKey + ".parquet";
-            Path parquet = dir.resolve(fileName);
-            Path tmp = MarketHistoryParquetWriter.tmpPath(parquet);
-            Path meta = dir.resolve(safeKey + ".meta.json");
             MarketHistoryParquetWriter.WriteResult result =
                     parquetWriter.write(dataSource, MarketHistoryExportSql.selectSql(shard, includeDelisted), parquet);
             long bytes = Files.exists(tmp) ? Files.size(tmp) : 0L;
@@ -211,12 +210,17 @@ public class MarketHistoryExportTools {
             return new WrittenShard(shard, datasetId, fileName, parquet, tmp, meta, result.rowCount(),
                     bytes, result.columns(), pathColumns);
         } catch (ExportFailedException failed) {
+            deleteQuietly(tmp);
             throw failed;
         } catch (SQLException queryFailed) {
+            deleteQuietly(tmp);
             throw new ExportFailedException("EXPORT_QUERY_FAILED",
                     queryFailed.getMessage() == null ? "导出行情查询失败" : queryFailed.getMessage(),
                     Map.of("shard_key", shard.shardKey()));
         } catch (Exception failure) {
+            deleteQuietly(tmp);
+            deleteQuietly(parquet);
+            deleteQuietly(meta);
             throw new ExportFailedException("EXPORT_WRITE_FAILED",
                     failure.getMessage() == null ? "写分片失败" : failure.getMessage(),
                     Map.of("shard_key", shard.shardKey()));

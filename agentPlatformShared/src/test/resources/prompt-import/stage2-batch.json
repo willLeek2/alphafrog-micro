@@ -1568,13 +1568,13 @@
       "request" : {
         "name" : "tool.description.getPortfolioSiloSnapshot",
         "initialVersion" : {
-          "body" : "读取当前用户某个投资组合指定分仓在某一估值日的现金余额与持仓快照。\n\n参数：portfolioId 为正整数；silo 为 MANUAL 或 DISCIPLINE；date 可选，YYYYMMDD 或 YYYY-MM-DD，省略为当天。\n返回 cash_balance、as_of_date、positions（ts_code、symbol_type、quantity、price、market_value）。现金不在持仓里，只在 cash_balance。\n组合不存在返回 SNAPSHOT_PORTFOLIO_NOT_FOUND；分仓不存在返回 SNAPSHOT_SILO_NOT_FOUND；日期格式错误返回 SNAPSHOT_DATE_INVALID；该日无估值返回 SNAPSHOT_DATE_NO_VALUATION。",
+          "body" : "读取当前用户某个投资组合指定分仓在某一估值日的现金余额与持仓快照。\n\n参数：portfolioId 为正整数；silo 为 MANUAL 或 DISCIPLINE，可省略——组合只有一个分仓时自动选中，多个分仓时省略返回 SNAPSHOT_SILO_NOT_FOUND；as_of_date 可选（别名 date），YYYYMMDD 或 YYYY-MM-DD，省略为当天。\n返回 cash_balance、as_of_date、positions（ts_code、symbol_type、quantity、price、market_value）。现金不在持仓里，只在 cash_balance。\n组合不存在返回 SNAPSHOT_PORTFOLIO_NOT_FOUND；分仓不存在或未指定且有多个分仓返回 SNAPSHOT_SILO_NOT_FOUND；日期格式错误返回 SNAPSHOT_DATE_INVALID；该日无估值返回 SNAPSHOT_DATE_NO_VALUATION。",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_DESCRIPTION",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "1361d9f864b2ea92b74a0c21d3a295c1217c3369",
-            "sourceSha256" : "310f3d738eac6e33f7e2d71157e13d74647a93c47c42316bf327853e82cf9e11"
+            "sourceSha256" : "bb6e4b52284bbfca7d027efc68ff41b7eda02a4391a3fe631153c5c50104ba85"
           }
         }
       }

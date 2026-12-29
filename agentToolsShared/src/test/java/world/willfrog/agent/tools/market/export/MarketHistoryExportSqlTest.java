@@ -80,6 +80,8 @@ class MarketHistoryExportSqlTest {
         assertTrue(sw.contains("l2_code"));
         assertTrue(sw.contains("l3_code"));
         assertTrue(sw.contains("is_new"));
+        assertTrue(sw.indexOf("AS out_date") < sw.indexOf("is_new"));
+        assertTrue(sw.indexOf("is_new") < sw.lastIndexOf("AS symbol_type"));
         assertTrue(sw.contains("ORDER BY ts_code ASC, in_date ASC"));
         String list = MarketHistoryExportSql.selectSql(new MarketHistoryExportShard(
                 MarketHistoryExportKind.stock_list, "20250101", "20251231", null, "stock_list"), true);

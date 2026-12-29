@@ -74,9 +74,10 @@ final class MarketHistoryExportSql {
                     + " AS pre_trade_date";
             case index_weight -> "index_code, con_code, " + dateExpr + " AS trade_date, weight, "
                     + type + " AS symbol_type";
-            case sw_member -> "ts_code, " + type + " AS symbol_type, l1_code, l1_name, l2_code, l3_code, is_new, "
+            case sw_member -> "ts_code, l1_code, l1_name, l2_code, l3_code, "
                     + dateExpr + " AS in_date, "
-                    + dateAsYmd("out_date", MarketHistoryExportKind.DateStorage.EPOCH_MS) + " AS out_date";
+                    + dateAsYmd("out_date", MarketHistoryExportKind.DateStorage.EPOCH_MS) + " AS out_date, is_new, "
+                    + type + " AS symbol_type";
             case stock_list -> "ts_code, symbol, " + type + " AS symbol_type, name, area, industry, market, exchange, "
                     + dateExpr + " AS list_date, "
                     + dateAsYmd("delist_date", MarketHistoryExportKind.DateStorage.EPOCH_MS) + " AS delist_date";
