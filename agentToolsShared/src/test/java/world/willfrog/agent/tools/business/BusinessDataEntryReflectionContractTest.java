@@ -61,6 +61,49 @@ class BusinessDataEntryReflectionContractTest {
         assertEquals(26, capabilityToTool.values().stream().distinct().count());
     }
 
+    @Test
+    void requiredParamsMatchFrozenTable() {
+        Map<String, List<String>> frozenRequired = new LinkedHashMap<>();
+        frozenRequired.put("stock_info", List.of("tsCode"));
+        frozenRequired.put("stock_daily", List.of("tsCode", "startDateStr", "endDateStr"));
+        frozenRequired.put("stock_sw_industry", List.of("tsCode"));
+        frozenRequired.put("stock_search", List.of("keyword"));
+        frozenRequired.put("index_search", List.of("keyword"));
+        frozenRequired.put("index_info", List.of("tsCode"));
+        frozenRequired.put("index_daily", List.of("tsCode", "startDateStr", "endDateStr"));
+        frozenRequired.put("asset_search", List.of("query"));
+        frozenRequired.put("trading_days_summary", List.of("startDate", "endDate"));
+        frozenRequired.put("is_trading_day", List.of("date"));
+        frozenRequired.put("market_db_query", List.of("sql"));
+        frozenRequired.put("fund_search", List.of("keyword"));
+        frozenRequired.put("exchange_asset_daily", List.of("tsCode", "assetType", "startDate", "endDate"));
+        frozenRequired.put("off_exchange_asset_daily", List.of("tsCode", "startDate", "endDate"));
+        frozenRequired.put("etf_adj", List.of("tsCode", "startDate", "endDate"));
+        frozenRequired.put("listed_asset_share_size", List.of("tsCode", "startDate", "endDate"));
+        frozenRequired.put("special_asset_daily", List.of("tsCode", "assetType", "startDate", "endDate"));
+        frozenRequired.put("financial_report", List.of("tsCode", "reportType", "startPeriod", "endPeriod"));
+        frozenRequired.put("announcement_research_search", List.of("queryText"));
+        frozenRequired.put("load_document", List.of("ossUrl"));
+        frozenRequired.put("us_market_news", List.of());
+        frozenRequired.put("resolve_finance_methods", List.of("query"));
+        frozenRequired.put("load_tool_guide", List.of("topic"));
+        frozenRequired.put("list_my_data", List.of("query_type"));
+        frozenRequired.put("query_dataset", List.of("sql", "dataset_ids"));
+        frozenRequired.put("promote_dataset", List.of("dataset_id", "name", "description"));
+        assertEquals(26, frozenRequired.size());
+
+        for (BusinessDataCapability capability : BusinessDataCapability.values()) {
+            List<String> actualRequired = new ArrayList<>();
+            for (BusinessDataCapability.ParamSpec param : capability.params()) {
+                if (param.required()) {
+                    actualRequired.add(param.name());
+                }
+            }
+            assertEquals(frozenRequired.get(capability.capability()), actualRequired,
+                    "能力 " + capability.capability() + " 的必填参数与冻结表不一致");
+        }
+    }
+
     private static Method findToolMethod(Class<?> toolClass, String methodName) {
         for (Method method : toolClass.getDeclaredMethods()) {
             if (method.getName().equals(methodName) && method.isAnnotationPresent(Tool.class)) {

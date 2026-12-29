@@ -146,45 +146,50 @@ class BusinessDataEntryToolTest {
         dailyData.put("fields", List.of("ts_code", "trade_date", "close"));
         dailyData.put("preview_rows", List.of(Map.of("ts_code", "510300.SH",
                 "trade_date", "20260101", "close", 4.1)));
-        when(h.marketDataTools.getExchangeAssetDaily("510300.SH", "etf", "", "",
+        when(h.marketDataTools.getExchangeAssetDaily("510300.SH", "etf", "20260101", "20260131",
                 "raw_ohlc", null, null))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("getExchangeAssetDaily", dailyData));
         assertTrue(h.execute("exchange_asset_daily", Map.of("tsCode", "510300.SH",
-                "assetType", "etf"), "etf_daily.csv").path("ok").asBoolean());
-        verify(h.marketDataTools).getExchangeAssetDaily("510300.SH", "etf", "", "",
+                "assetType", "etf", "startDate", "20260101", "endDate", "20260131"),
+                "etf_daily.csv").path("ok").asBoolean());
+        verify(h.marketDataTools).getExchangeAssetDaily("510300.SH", "etf", "20260101", "20260131",
                 "raw_ohlc", null, null);
 
-        when(h.marketDataTools.getOffExchangeAssetDaily("001186.OF", "", "", ""))
+        when(h.marketDataTools.getOffExchangeAssetDaily("001186.OF", "20260101", "20260131", ""))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("getOffExchangeAssetDaily",
                         Map.of("rows", 1, "preview_rows",
                                 List.of(Map.of("nav_date", 20260101, "unit_nav", 1.2)))));
-        assertTrue(h.execute("off_exchange_asset_daily", Map.of("tsCode", "001186.OF"),
+        assertTrue(h.execute("off_exchange_asset_daily", Map.of("tsCode", "001186.OF",
+                "startDate", "20260101", "endDate", "20260131"),
                 "off_exchange.csv").path("ok").asBoolean());
-        verify(h.marketDataTools).getOffExchangeAssetDaily("001186.OF", "", "", "");
+        verify(h.marketDataTools).getOffExchangeAssetDaily("001186.OF", "20260101", "20260131", "");
 
-        when(h.marketDataTools.getEtfAdj("510300.SH", "", ""))
+        when(h.marketDataTools.getEtfAdj("510300.SH", "20260101", "20260131"))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("getEtfAdj",
                         Map.of("rows", 1, "preview_rows",
                                 List.of(Map.of("trade_date", 20260101, "adj_factor", 1.0)))));
-        assertTrue(h.execute("etf_adj", Map.of("tsCode", "510300.SH"), "etf_adj.csv")
+        assertTrue(h.execute("etf_adj", Map.of("tsCode", "510300.SH",
+                "startDate", "20260101", "endDate", "20260131"), "etf_adj.csv")
                 .path("ok").asBoolean());
-        verify(h.marketDataTools).getEtfAdj("510300.SH", "", "");
+        verify(h.marketDataTools).getEtfAdj("510300.SH", "20260101", "20260131");
 
-        when(h.marketDataTools.getListedAssetShareSize("510300.SH", "", "", ""))
+        when(h.marketDataTools.getListedAssetShareSize("510300.SH", "20260101", "20260131", ""))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("getListedAssetShareSize",
                         Map.of("rows", 1, "preview_rows",
                                 List.of(Map.of("trade_date", 20260101, "share_size", 100)))));
-        assertTrue(h.execute("listed_asset_share_size", Map.of("tsCode", "510300.SH"),
+        assertTrue(h.execute("listed_asset_share_size", Map.of("tsCode", "510300.SH",
+                "startDate", "20260101", "endDate", "20260131"),
                 "share_size.csv").path("ok").asBoolean());
-        verify(h.marketDataTools).getListedAssetShareSize("510300.SH", "", "", "");
+        verify(h.marketDataTools).getListedAssetShareSize("510300.SH", "20260101", "20260131", "");
 
-        when(h.marketDataTools.getSpecialAssetDaily("113050.SH", "cb", "", ""))
+        when(h.marketDataTools.getSpecialAssetDaily("113050.SH", "cb", "20260101", "20260131"))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("getSpecialAssetDaily",
                         Map.of("rows", 1, "preview_rows",
                                 List.of(Map.of("ts_code", "113050.SH", "close", 120.0)))));
         assertTrue(h.execute("special_asset_daily", Map.of("tsCode", "113050.SH",
-                "assetType", "cb"), "special.csv").path("ok").asBoolean());
-        verify(h.marketDataTools).getSpecialAssetDaily("113050.SH", "cb", "", "");
+                "assetType", "cb", "startDate", "20260101", "endDate", "20260131"),
+                "special.csv").path("ok").asBoolean());
+        verify(h.marketDataTools).getSpecialAssetDaily("113050.SH", "cb", "20260101", "20260131");
     }
 
     @Test
@@ -237,20 +242,21 @@ class BusinessDataEntryToolTest {
                 "guide.json").path("ok").asBoolean());
         verify(h.loadToolGuideTool).loadToolGuide("python_sandbox");
 
-        when(h.listMyDataTool.listMyData("", "", "", null, null, null, null, ""))
+        when(h.listMyDataTool.listMyData("dataset", "", "", null, null, null, null, ""))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("listMyData",
                         Map.of("datasets", List.of(), "platform_objects", List.of())));
-        assertTrue(h.execute("list_my_data", Map.of(), "my_data.json").path("ok").asBoolean());
-        verify(h.listMyDataTool).listMyData("", "", "", null, null, null, null, "");
+        assertTrue(h.execute("list_my_data", Map.of("query_type", "dataset"), "my_data.json")
+                .path("ok").asBoolean());
+        verify(h.listMyDataTool).listMyData("dataset", "", "", null, null, null, null, "");
 
         Map<String, Object> datasetData = new LinkedHashMap<>();
         datasetData.put("columns", List.of("x"));
         datasetData.put("rows", List.of(List.of(1)));
-        when(h.datasetQueryTools.queryDataset("SELECT 1", "", ""))
+        when(h.datasetQueryTools.queryDataset("SELECT 1", "1", ""))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("queryDataset", datasetData));
-        assertTrue(h.execute("query_dataset", Map.of("sql", "SELECT 1"), "dataset.csv")
-                .path("ok").asBoolean());
-        verify(h.datasetQueryTools).queryDataset("SELECT 1", "", "");
+        assertTrue(h.execute("query_dataset", Map.of("sql", "SELECT 1", "dataset_ids", "1"),
+                "dataset.csv").path("ok").asBoolean());
+        verify(h.datasetQueryTools).queryDataset("SELECT 1", "1", "");
 
         when(h.promoteDatasetTool.promoteDatasetToPlatform("1", "测试对象", "统一入口测试"))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("promoteDatasetToPlatform",
@@ -289,6 +295,8 @@ class BusinessDataEntryToolTest {
         dailyParams.remove("query");
         dailyParams.put("tsCode", "600519.SH");
         dailyParams.put("assetType", "stock");
+        dailyParams.put("startDate", "20260101");
+        dailyParams.put("endDate", "20260131");
         when(h.marketDataTools.getExchangeAssetDailyAdvanced(any(), any(), any(), any(), any()))
                 .thenReturn(BusinessDataEntryTestSupport.okEnvelope("getExchangeAssetDaily",
                         Map.of("row_count", 0, "preview_rows", List.of())));
@@ -339,6 +347,45 @@ class BusinessDataEntryToolTest {
 
         JsonNode wrongStringType = h.execute("stock_info", Map.of("tsCode", 600519), "x.json");
         BusinessDataEntryTestSupport.assertError(wrongStringType, "INVALID_ARGUMENT");
+    }
+
+    @Test
+    void newlyRequiredParamsAreRejectedBeforeQuotaAndOriginalTool() {
+        BusinessDataEntryTestSupport.Harness h = new BusinessDataEntryTestSupport.Harness();
+        h.stubSingleSkillRun();
+        Map<String, Map<String, Object>> partialParams = new LinkedHashMap<>();
+        partialParams.put("exchange_asset_daily", Map.of("tsCode", "510300.SH", "assetType", "etf"));
+        partialParams.put("off_exchange_asset_daily", Map.of("tsCode", "001186.OF"));
+        partialParams.put("etf_adj", Map.of("tsCode", "510300.SH"));
+        partialParams.put("listed_asset_share_size", Map.of("tsCode", "510300.SH"));
+        partialParams.put("special_asset_daily", Map.of("tsCode", "113050.SH", "assetType", "cb"));
+        partialParams.put("list_my_data", Map.of());
+        partialParams.put("query_dataset", Map.of("sql", "SELECT 1"));
+        Map<String, List<String>> expectedMissing = Map.of(
+                "exchange_asset_daily", List.of("startDate", "endDate"),
+                "off_exchange_asset_daily", List.of("startDate", "endDate"),
+                "etf_adj", List.of("startDate", "endDate"),
+                "listed_asset_share_size", List.of("startDate", "endDate"),
+                "special_asset_daily", List.of("startDate", "endDate"),
+                "list_my_data", List.of("query_type"),
+                "query_dataset", List.of("dataset_ids"));
+
+        for (Map.Entry<String, Map<String, Object>> entry : partialParams.entrySet()) {
+            JsonNode body = h.execute(entry.getKey(), entry.getValue(), "out.csv");
+            BusinessDataEntryTestSupport.assertError(body, "INVALID_ARGUMENT");
+            JsonNode missingParams = body.path("error").path("details").path("missing_params");
+            List<String> actual = new java.util.ArrayList<>();
+            missingParams.forEach(node -> actual.add(node.asText()));
+            assertEquals(expectedMissing.get(entry.getKey()), actual,
+                    "能力 " + entry.getKey() + " 缺少必填参数的提示不正确");
+        }
+        verify(h.budgetStore, never()).tryConsume(anyString(), anyInt(), anyString(), anyString(), anyInt());
+        verify(h.marketDataTools, never()).getEtfAdj(anyString(), anyString(), anyString());
+        verify(h.marketDataTools, never()).getExchangeAssetDaily(anyString(), anyString(), anyString(), anyString(),
+                anyString(), any(), any());
+        verify(h.listMyDataTool, never()).listMyData(anyString(), anyString(), anyString(), any(), any(), any(), any(),
+                anyString());
+        verify(h.datasetQueryTools, never()).queryDataset(anyString(), anyString(), anyString());
     }
 
     @Test

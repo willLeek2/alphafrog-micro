@@ -213,7 +213,8 @@ class BusinessDataEntryPermissionTest {
         h.stubSingleSkillRun();
         h.llmProperties.getRuntime().getExecution().setAdjFactorEnabled(false);
 
-        JsonNode body = h.execute("etf_adj", Map.of("tsCode", "510300.SH"), "adj.csv");
+        JsonNode body = h.execute("etf_adj",
+                Map.of("tsCode", "510300.SH", "startDate", "20260101", "endDate", "20260131"), "adj.csv");
         BusinessDataEntryTestSupport.assertError(body, "CAPABILITY_DISABLED");
         assertEquals("ETF adj factor is disabled (adjFactorEnabled=false)",
                 body.path("error").path("message").asText());
@@ -233,7 +234,8 @@ class BusinessDataEntryPermissionTest {
         when(loader.current()).thenReturn(Optional.of(local));
         ReflectionTestUtils.setField(h.entry, "localConfigLoader", loader);
 
-        JsonNode body = h.execute("etf_adj", Map.of("tsCode", "510300.SH"), "adj.csv");
+        JsonNode body = h.execute("etf_adj",
+                Map.of("tsCode", "510300.SH", "startDate", "20260101", "endDate", "20260131"), "adj.csv");
         BusinessDataEntryTestSupport.assertError(body, "CAPABILITY_DISABLED");
         verify(h.marketDataTools, never()).getEtfAdj(anyString(), anyString(), anyString());
     }

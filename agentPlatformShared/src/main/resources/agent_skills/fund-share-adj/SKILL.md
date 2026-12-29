@@ -65,8 +65,8 @@
 |---|---|---|---|---|---|---|
 | tsCode | 是（入口必填） | 字符串 | TuShare 代码，如 `600519.SH`、`510300.SH`、`000300.SH`、`AAPL.US`、`USDCNH.FX`、`BTCUSD.CRYPTO`；批量用 `\|` 分隔或 JSON 数组 | 无 | 无 | 单个代码查单标的日线；多个代码走批量；高级模式也需传非空值（原工具高级模式不参与筛选，可传任意非空占位字符串） |
 | assetType | 是（入口必填） | 字符串 | 枚举，小写 | 无 | `stock`、`etf`、`index`、`us_stock`、`fx`、`crypto` | 决定数据源与输出列；`.US` 结尾的股票必须传 `us_stock`；高级模式也需传非空值（原工具高级模式要求 advancedQuery.asset_type=stock，可传 `stock` 占位） |
-| startDate | 是 | 字符串 | `YYYYMMDD` | 无 | 无 | 区间起点（含）；高级模式同样必填（入口不强制校验，但原能力缺失会返回 `INVALID_ARGUMENT`） |
-| endDate | 是 | 字符串 | `YYYYMMDD` | 无 | 无 | 区间终点（含）；高级模式同样必填（入口不强制校验，但原能力缺失会返回 `INVALID_ARGUMENT`） |
+| startDate | 是（入口必填） | 字符串 | `YYYYMMDD` | 无 | 无 | 区间起点（含）；高级模式同样必填 |
+| endDate | 是（入口必填） | 字符串 | `YYYYMMDD` | 无 | 无 | 区间终点（含）；高级模式同样必填 |
 | priceMode | 否 | 字符串 | 枚举，小写 | 空 | 空、`raw_ohlc`、`adjusted` | 仅 `us_stock` 可传 `adjusted`，空等同 `raw_ohlc`；其它资产只允许空或 `raw_ohlc`，传其它值返回 `INVALID_ARGUMENT` |
 | mode | 否 | 字符串 | 枚举 | 空 | `advanced` | 传 `advanced` 进入高级模式 |
 | advancedQuery | 否 | 字符串（JSON 对象文本） | JSON 字符串，如 `{"asset_type":"stock","conditions":[...]}` | 空 | 仅 `mode=advanced` 使用 | 高级模式的条件；JSON 非法返回 `INVALID_ARGUMENT` |

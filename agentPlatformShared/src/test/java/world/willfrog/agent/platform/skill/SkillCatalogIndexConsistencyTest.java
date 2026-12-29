@@ -36,7 +36,7 @@ class SkillCatalogIndexConsistencyTest {
     private static final String SKILL_ROOT_REL = "agentPlatformShared/src/main/resources/agent_skills";
     private static final String MANIFEST_REL = "agentPlatformShared/src/main/resources/agent_skills_manifest.json";
     private static final String FIXTURE_DIR_REL =
-            "agentPlatformShared/src/test/resources/prompt-fixtures/p01b-prompt-sets";
+            "agentPlatformShared/src/test/resources/prompt-fixtures/skill-prompt-sets";
     private static final String BASELINE_REL = FIXTURE_DIR_REL + "/agentRunSystemPrompt.baseline.txt";
     private static final String INDEX_REL = FIXTURE_DIR_REL + "/skill-catalog-index.txt";
     private static final String SKILL_PROMPT_REL = FIXTURE_DIR_REL + "/agentRunSystemPrompt.skill.txt";

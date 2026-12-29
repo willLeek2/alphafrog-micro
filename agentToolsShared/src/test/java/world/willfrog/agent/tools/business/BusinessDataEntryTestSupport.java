@@ -60,7 +60,7 @@ final class BusinessDataEntryTestSupport {
         final ListMyDataTool listMyDataTool = mock(ListMyDataTool.class);
         final DatasetQueryTools datasetQueryTools = mock(DatasetQueryTools.class);
         final MarketDbQueryTools marketDbQueryTools = mock(MarketDbQueryTools.class);
-        final PromoteDatasetTool promoteDatasetTool = mock(PromoteDatasetTool.class);
+        final PromoteDatasetTool promoteDatasetTool;
         final SandboxFileTools sandboxFileTools = mock(SandboxFileTools.class);
         final AgentRunMapper agentRunMapper = mock(AgentRunMapper.class);
         final PerToolCallBudgetStore budgetStore = mock(PerToolCallBudgetStore.class);
@@ -70,6 +70,11 @@ final class BusinessDataEntryTestSupport {
         final BusinessDataEntryTool entry;
 
         Harness() {
+            this(mock(PromoteDatasetTool.class));
+        }
+
+        Harness(PromoteDatasetTool promoteDatasetTool) {
+            this.promoteDatasetTool = promoteDatasetTool;
             AgentContext.clear();
             AgentContext.setRunId(RUN_ID);
             AgentContext.setUserId(USER_ID);
@@ -207,16 +212,27 @@ final class BusinessDataEntryTestSupport {
                 params.put("endDate", "20260131");
             }
             case "is_trading_day" -> params.put("date", "20260105");
-            case "market_db_query", "query_dataset" -> params.put("sql", "SELECT 1");
+            case "market_db_query" -> params.put("sql", "SELECT 1");
+            case "query_dataset" -> {
+                params.put("sql", "SELECT 1");
+                params.put("dataset_ids", "1");
+            }
             case "exchange_asset_daily" -> {
                 params.put("tsCode", "510300.SH");
                 params.put("assetType", "etf");
+                params.put("startDate", "20260101");
+                params.put("endDate", "20260131");
             }
-            case "off_exchange_asset_daily", "etf_adj", "listed_asset_share_size" ->
-                    params.put("tsCode", "001186.OF");
+            case "off_exchange_asset_daily", "etf_adj", "listed_asset_share_size" -> {
+                params.put("tsCode", "001186.OF");
+                params.put("startDate", "20260101");
+                params.put("endDate", "20260131");
+            }
             case "special_asset_daily" -> {
                 params.put("tsCode", "113050.SH");
                 params.put("assetType", "cb");
+                params.put("startDate", "20260101");
+                params.put("endDate", "20260131");
             }
             case "financial_report" -> {
                 params.put("tsCode", "600519.SH");
@@ -229,9 +245,7 @@ final class BusinessDataEntryTestSupport {
             case "us_market_news" -> params.put("tickers", "AAPL.US");
             case "resolve_finance_methods" -> params.put("query", "市盈率");
             case "load_tool_guide" -> params.put("topic", "python_sandbox");
-            case "list_my_data" -> {
-                // 全部参数可选，空对象即可
-            }
+            case "list_my_data" -> params.put("query_type", "dataset");
             case "promote_dataset" -> {
                 params.put("dataset_id", "1");
                 params.put("name", "测试对象");

@@ -33,8 +33,8 @@
       "files": [
         {
           "path": "fund-share-adj/SKILL.md",
-          "size": 25718,
-          "sha256": "8b2c9219ebaa1f7a00f7a457ffe4eb6ec444ff8a102d1f3dd684eb22d2faa3c2"
+          "size": 25602,
+          "sha256": "a97842be750c0dbc63181e56d59d456f7c8b1cdcf996c6099d30b882a823d75f"
         },
         {
           "path": "fund-share-adj/references/fund_nav_fields.md",
@@ -173,8 +173,8 @@
       "files": [
         {
           "path": "data-assets-transfer/SKILL.md",
-          "size": 26011,
-          "sha256": "8bc22af828f94df32969991e1cc5c3dc4e6c6ab696b40eee78cd4d80e4d0b411"
+          "size": 26202,
+          "sha256": "befac6932f799967eeeeb78afa359f32baaef5701c0122918eb6f5987d3c08d4"
         },
         {
           "path": "data-assets-transfer/references/dataset_manifest.md",
@@ -195,7 +195,7 @@
     }
   ],
   "catalog_index": {
-    "path": "agentPlatformShared/src/test/resources/prompt-fixtures/p01b-prompt-sets/skill-catalog-index.txt",
+    "path": "agentPlatformShared/src/test/resources/prompt-fixtures/skill-prompt-sets/skill-catalog-index.txt",
     "text": "先读再查 /sandbox/skills/<目录>/SKILL.md：stock-index-market、fund-share-adj、financial-reports、announcement-research-news、finance-methods、data-assets-transfer。业务数据统一用 queryBusinessData（能力名+参数对象+输出文件名）。",
     "chars": 193
   }

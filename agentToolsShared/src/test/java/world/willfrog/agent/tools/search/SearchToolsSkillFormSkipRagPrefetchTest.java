@@ -121,6 +121,12 @@ class SearchToolsSkillFormSkipRagPrefetchTest {
         assertFalse(missingApplied.prepareArguments("query", null, null, null, false, false, null, null, 5)
                 .request().getSkipRagPrefetch());
 
+        AgentRunMapper failingMapper = mock(AgentRunMapper.class);
+        when(failingMapper.findById("bad-run")).thenThrow(new IllegalStateException("db unavailable"));
+        SearchTools failingLookup = searchTools(failingMapper);
+        assertFalse(failingLookup.prepareArguments("query", null, null, null, false, false, null, null, 5)
+                .request().getSkipRagPrefetch());
+
         AgentContext.setRunId("");
         SearchTools emptyRun = searchTools(mapper);
         assertFalse(emptyRun.prepareArguments("query", null, null, null, false, false, null, null, 5)

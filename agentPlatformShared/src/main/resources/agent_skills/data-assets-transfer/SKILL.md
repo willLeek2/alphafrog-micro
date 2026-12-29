@@ -60,11 +60,12 @@
   "tool": "queryBusinessData",
   "data": {},
   "error": {
-    "code": "MISSING_IDS",
-    "message": "dataset_ids is empty; at least one is required",
+    "code": "INVALID_ARGUMENT",
+    "message": "能力 query_dataset 缺少必填参数：dataset_ids；详见 /sandbox/skills/data-assets-transfer/SKILL.md",
     "details": {
-      "retryable": true,
-      "capability": "query_dataset"
+      "capability": "query_dataset",
+      "missing_params": ["dataset_ids"],
+      "skill_doc": "/sandbox/skills/data-assets-transfer/SKILL.md"
     },
     "category": "INVALID_ARGUMENT"
   }
@@ -109,7 +110,7 @@
 
 | 键名 | 必填 | 类型 | 格式 | 默认值 | 可选值 | 说明 |
 |---|---|---|---|---|---|---|
-| query_type | 入口标注可选，原能力实际必填 | 字符串 | 单词 | 无 | `dataset`、`manifest`（也接受 `datasets`、`manifests` 别名） | 查询类型；空或非法返回 `INVALID_QUERY_TYPE`（以实际返回为准） |
+| query_type | 是（入口必填） | 字符串 | 单词 | 无 | `dataset`、`manifest`（也接受 `datasets`、`manifests` 别名） | 查询类型；不传或空白在入口返回 `INVALID_ARGUMENT`；传了非法值由原能力返回 `INVALID_QUERY_TYPE` |
 | from_ts_code | 否 | 字符串 | 标的代码片段 | 无 | — | 按条目的 `from_ts_code` 子串过滤（`#` 分隔的多代码同样按子串匹配） |
 | grep | 否 | 字符串 | 非空文本 | 无 | — | 仅在 `query_type=dataset` 时对数据集原始文件内容做不区分大小写的子串匹配；不能用来查 manifest（`query_type=manifest` 时即使传了 `grep` 也按普通列表返回，以实际返回为准） |
 | file_offset | 否 | 整数 | ≥ 0 | 0 | — | 仅 `grep` 时生效，从第几个数据集开始扫描 |
@@ -135,7 +136,7 @@
 | 键名 | 必填 | 类型 | 格式 | 默认值 | 可选值 | 说明 |
 |---|---|---|---|---|---|---|
 | sql | 是 | 字符串 | 单条只读 SQL（DuckDB 语法） | 无 | — | 只接受单条语句；空白返回 `MISSING_SQL`；无需也不应自己调用 `read_csv`、`read_parquet` 等文件读取函数 |
-| dataset_ids | 入口标注可选，原能力实际必填 | 字符串 | 运行内数据集编号，逗号分隔（如 `1` 或 `1,2`）或 JSON 数组字符串（如 `["1","2"]`） | 无 | — | 不传或为空返回 `MISSING_IDS`；也支持本次运行登记过的 `dataset_id` 以及平台对象 `ds_...`；非法编号返回 `ILLEGAL_RUN_LEVEL_IDS`（`details` 给 `illegal_dataset_refs` 与 `legal_dataset_numbers`，可重试） |
+| dataset_ids | 是（入口必填） | 字符串 | 运行内数据集编号，逗号分隔（如 `1` 或 `1,2`）或 JSON 数组字符串（如 `["1","2"]`） | 无 | — | 不传或空白在入口返回 `INVALID_ARGUMENT`；也支持本次运行登记过的 `dataset_id` 以及平台对象 `ds_...`；非法编号返回 `ILLEGAL_RUN_LEVEL_IDS`（`details` 给 `illegal_dataset_refs` 与 `legal_dataset_numbers`，可重试） |
 | product_tier | 否 | 字符串 | 档位名 | `INTERACTIVE` | `INTERACTIVE`、`BACKGROUND` | `INTERACTIVE` 为 30 秒超时、最多 100 行；`BACKGROUND` 为 120 秒超时、最多 1000 行；其它值返回 `UNKNOWN_TIER`（`details` 给 `legal_tiers`） |
 
 输出与行为：
@@ -227,7 +228,7 @@ SQL 写法建议：
 
 ## 常见坑
 
-- `query_type` 在入口能力表里标为可选，但原能力实际必填：不传、传空或传非法值会返回 `INVALID_QUERY_TYPE`，总是显式传 `dataset` 或 `manifest`。
+- `query_type` 在入口能力表里是必填参数：不传或传空会在入口直接返回 `INVALID_ARGUMENT`；传非法值由原能力返回 `INVALID_QUERY_TYPE`。总是显式传 `dataset` 或 `manifest`。
 - `query_dataset` 只查本次运行登记表里的数据集；工作区里的 CSV（包括 `queryBusinessData` 生成的文件）不能用它查，改用 `executePython`。
 - `dataset_ids` 用运行内整数编号（或登记过的 `dataset_id`），不要传文件名或磁盘路径；不确定编号时先调 `list_my_data`。
 - SQL 表名是 `t1`、`t2` 这类 `t<编号>`，不是原数据集名；只能引用 `dataset_ids` 选中的表，不要写 `read_csv` 或访问网络。

@@ -8,8 +8,13 @@ import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
+import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
+import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
+import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
+import world.willfrog.datafrog.idl.RegisterDataObjectRequest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -17,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -138,6 +144,45 @@ class PromoteDatasetGuardTest {
         assertEquals("ds-1", fileContent.path("dataset_id").asText());
         assertEquals("po-1", fileContent.path("platform_object_id").asText());
         assertTrue(body.path("data").path("preview_text").asText().contains("dataset_number"));
+    }
+
+    @Test
+    void workspaceFilenameIsRejectedByRealToolAndWritesNoFile() {
+        PromoteDatasetTool realTool = new PromoteDatasetTool(BusinessDataEntryTestSupport.MAPPER);
+        AgentRunDatasetRegistry registry = mock(AgentRunDatasetRegistry.class);
+        DataFrogObjectClient client = mock(DataFrogObjectClient.class);
+        ReflectionTestUtils.setField(realTool, "agentRunDatasetRegistry", registry);
+        ReflectionTestUtils.setField(realTool, "dataFrogObjectClient", client);
+        BusinessDataEntryTestSupport.Harness h = new BusinessDataEntryTestSupport.Harness(realTool);
+        h.stubSingleSkillRun();
+
+        Map<String, Object> params = promoteParams();
+        params.put("dataset_id", "result.csv");
+        JsonNode body = h.execute("promote_dataset", params, "promote.json");
+
+        BusinessDataEntryTestSupport.assertError(body, "INVALID_DATASET_ID");
+        verify(h.sandboxFileTools, never()).writeWorkspaceFileBytes(anyString(), anyString(), any());
+        verify(client, never()).listMyDataObjects(anyString());
+        verify(client, never()).registerDataObject(any(RegisterDataObjectRequest.class));
+    }
+
+    @Test
+    void guardRejectionNeverCallsDataFrogObjectClient() {
+        PromoteDatasetTool realTool = new PromoteDatasetTool(BusinessDataEntryTestSupport.MAPPER);
+        AgentRunDatasetRegistry registry = mock(AgentRunDatasetRegistry.class);
+        DataFrogObjectClient client = mock(DataFrogObjectClient.class);
+        ReflectionTestUtils.setField(realTool, "agentRunDatasetRegistry", registry);
+        ReflectionTestUtils.setField(realTool, "dataFrogObjectClient", client);
+        BusinessDataEntryTestSupport.Harness h = new BusinessDataEntryTestSupport.Harness(realTool);
+        h.stubRun(BusinessDataEntryTestSupport.RUN_ID, BusinessDataEntryTestSupport.USER_ID,
+                extWithContext(Map.of("readOnlyBacktest", true)));
+
+        JsonNode body = h.execute("promote_dataset", promoteParams(), "promote.json");
+
+        BusinessDataEntryTestSupport.assertError(body, "READ_ONLY_SCENARIO_FORBIDDEN");
+        verify(client, never()).listMyDataObjects(anyString());
+        verify(client, never()).registerDataObject(any(RegisterDataObjectRequest.class));
+        verify(h.sandboxFileTools, never()).writeWorkspaceFileBytes(anyString(), anyString(), any());
     }
 
     private static Map<String, Object> promoteResultData() {

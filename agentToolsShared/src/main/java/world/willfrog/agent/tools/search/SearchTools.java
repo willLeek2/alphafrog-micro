@@ -266,7 +266,7 @@ public class SearchTools {
             @SuppressWarnings("unchecked")
             Map<String, Object> extMap = objectMapper.convertValue(rootExt, Map.class);
             return RootFormLock.isSkillModeStrict(extMap);
-        } catch (IllegalArgumentException failure) {
+        } catch (RuntimeException failure) {
             log.warn("searchWeb 读取根运行形态失败，按旧形态处理: runId={}, error={}", runId, failure.getMessage());
             return false;
         }
