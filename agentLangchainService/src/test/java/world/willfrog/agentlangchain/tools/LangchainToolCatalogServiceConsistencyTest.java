@@ -123,7 +123,7 @@ class LangchainToolCatalogServiceConsistencyTest {
                 .filter(name -> !FormToolPolicy.SKILL_WORKSPACE_FILE_TOOLS.contains(name))
                 .collect(Collectors.toSet());
         assertEquals(expected, apiNames,
-                "API 全量视图应包含旧形态 31 个声明，不包含技能形态六项文件工具");
+                "API 全量视图应包含旧形态 33 个声明，不包含技能形态六项文件工具");
     }
 
     @Test

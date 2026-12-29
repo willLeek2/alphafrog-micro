@@ -123,6 +123,9 @@ public class FetchTopicConsumer {
         SUPPORTED_TASK_SUBTYPES.put("fina_indicator", Set.of(1));
         SUPPORTED_TASK_SUBTYPES.put("rag_ann_fetch", Set.of());
         SUPPORTED_TASK_SUBTYPES.put("rag_report_fetch", Set.of());
+        SUPPORTED_TASK_SUBTYPES.put("stock_dividend", Set.of(1, 2, 3));
+        SUPPORTED_TASK_SUBTYPES.put("stk_limit", Set.of(1, 2));
+        SUPPORTED_TASK_SUBTYPES.put("stock_namechange", Set.of(1, 2));
         SUPPORTED_TASK_SUBTYPES.put("tiingo_us_window1", Set.of(1));
         SUPPORTED_TASK_SUBTYPES.put("tiingo_us_window2", Set.of(1));
     }
@@ -1264,6 +1267,47 @@ public class FetchTopicConsumer {
                     if (taskSubType == 1) {
                         result = FetchLaneScope.call(trafficScopeId,
                                 () -> tiingoUsMarketFetchJob.runWindow2(TiingoFetchParams.from(p)));
+                    } else {
+                        result = -1;
+                    }
+                    break;
+
+                case "stock_dividend":
+                    if (taskSubType == 1) {
+                        result = domesticStockFetchService.fetchStockDividendByTsCode(
+                                str(p, "ts_code"), num(p, "offset"), num(p, "limit"));
+                    } else if (taskSubType == 2) {
+                        result = domesticStockFetchService.fetchStockDividendByAnnDate(
+                                str(p, "ann_date"), num(p, "offset"), num(p, "limit"));
+                    } else if (taskSubType == 3) {
+                        result = domesticStockFetchService.fetchStockDividendByImpAnnDate(
+                                str(p, "imp_ann_date"), num(p, "offset"), num(p, "limit"));
+                    } else {
+                        result = -1;
+                    }
+                    break;
+
+                case "stk_limit":
+                    if (taskSubType == 1) {
+                        result = domesticStockFetchService.fetchStkLimitByTradeDate(
+                                str(p, "trade_date"), num(p, "offset"), num(p, "limit"));
+                    } else if (taskSubType == 2) {
+                        result = domesticStockFetchService.fetchStkLimitByTsCode(
+                                str(p, "ts_code"), str(p, "start_date"), str(p, "end_date"),
+                                num(p, "offset"), num(p, "limit"));
+                    } else {
+                        result = -1;
+                    }
+                    break;
+
+                case "stock_namechange":
+                    if (taskSubType == 1) {
+                        result = domesticStockFetchService.fetchStockNamechangeByTsCode(
+                                str(p, "ts_code"), num(p, "offset"), num(p, "limit"));
+                    } else if (taskSubType == 2) {
+                        result = domesticStockFetchService.fetchStockNamechangeByDateWindow(
+                                str(p, "start_date"), str(p, "end_date"),
+                                num(p, "offset"), num(p, "limit"));
                     } else {
                         result = -1;
                     }

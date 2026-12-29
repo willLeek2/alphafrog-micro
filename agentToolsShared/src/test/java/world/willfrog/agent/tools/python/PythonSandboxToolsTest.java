@@ -614,6 +614,45 @@ class PythonSandboxToolsTest {
         verify(sandboxService, never()).createTask(any());
     }
 
+    @Test
+    void afterMarketHistoryExportSameRunExecutePythonSeesPathManifestMembers() throws Exception {
+        AgentRunDatasetEntry parquet = datasetEntry(1, "run-test-market_history_export-stock_list",
+                "stock_list.parquet");
+        AgentRunDatasetEntry manifest = manifestEntry(1, "manifest-market_history_export",
+                "manifest.json", List.of("1"));
+        when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
+        when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
+        when(registry.findDatasetByNumber("run-test", 1)).thenReturn(Optional.of(parquet));
+        when(registry.findManifestByNumber("run-test", 1)).thenReturn(Optional.of(manifest));
+        when(registry.snapshot("run-test"))
+                .thenReturn(new world.willfrog.agent.workflow.AgentRunDatasetSnapshot(
+                        List.of(parquet), List.of(manifest)));
+        ExecuteResponse createResp = ExecuteResponse.newBuilder().setTaskId("task-export").build();
+        when(sandboxService.createTask(any())).thenReturn(createResp);
+        when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class)))
+                .thenReturn(TaskStatusResponse.newBuilder().setStatus("SUCCEEDED").build());
+        when(sandboxService.getTaskResult(any(GetTaskResultRequest.class)))
+                .thenReturn(TaskResultResponse.newBuilder().setExitCode(0).setStdout("ok").setStderr("").build());
+
+        executeAsMember("import pandas as pd\nprint(pd.read_csv('/sandbox/path_manifest.csv'))", null, "1", null);
+
+        ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
+        verify(sandboxService, times(1)).createTask(captor.capture());
+        ExecuteRequest sent = captor.getValue();
+        String mfCsv = sent.getPathManifestCsv();
+        assertTrue(mfCsv.contains("agent_run_manifest_id,manifest_file_path,related_dataset_ids"),
+                "path_manifest.csv 应有表头; got: " + mfCsv);
+        assertTrue(mfCsv.contains("manifest-market_history_export"),
+                "清单行应能解析到导出清单; got: " + mfCsv);
+        boolean relatedPointsToShard = mfCsv.contains("_run_manifest_1/manifest.json,1\n")
+                || mfCsv.contains("_run_manifest_1/manifest.json,1,");
+        assertTrue(relatedPointsToShard,
+                "related_dataset_ids 应指向运行级分片编号 1; got: " + mfCsv);
+        String dsCsv = sent.getPathsDatasetCsv();
+        assertTrue(dsCsv.contains("stock_list.parquet"),
+                "paths_dataset.csv 应含导出分片文件名; got: " + dsCsv);
+    }
+
     private DebugObservabilityService enableObservability() {
         DebugObservabilityService observability = mock(DebugObservabilityService.class);
         when(observability.isEnabled()).thenReturn(true);

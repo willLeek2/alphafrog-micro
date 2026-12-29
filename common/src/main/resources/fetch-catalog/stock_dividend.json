@@ -1,0 +1,136 @@
+{
+  "dataType": "stock_dividend",
+  "label": "股票分红送股",
+  "description": "通过 TuShare dividend 接口抓取 A 股分红送股。单次最多 2000 行，只有单日参数，没有年份或区间。",
+  "serviceModule": "domesticStockFetchService",
+  "taskVariants": [
+    {
+      "subType": 1,
+      "label": "按股票代码回填",
+      "description": "按 ts_code 一次拉取该股票全部历史分红记录。",
+      "requiredParams": ["ts_code"],
+      "optionalParams": ["offset", "limit"],
+      "paramDefs": {
+        "ts_code": {
+          "label": "股票代码",
+          "description": "TuShare 股票代码，如 600519.SH",
+          "type": "string",
+          "default": null
+        },
+        "offset": {
+          "label": "偏移量",
+          "description": "TuShare 分页偏移量",
+          "type": "number",
+          "default": 0
+        },
+        "limit": {
+          "label": "每页条数",
+          "description": "TuShare 分页每页条数，接口上限 2000",
+          "type": "number",
+          "default": 2000
+        }
+      },
+      "specialFlags": []
+    },
+    {
+      "subType": 2,
+      "label": "按公告日单日抓取",
+      "description": "按 ann_date 单日参数拉取当天公告的分红预案。",
+      "requiredParams": ["ann_date"],
+      "optionalParams": ["offset", "limit"],
+      "paramDefs": {
+        "ann_date": {
+          "label": "公告日",
+          "description": "公告日期，格式 yyyyMMdd",
+          "type": "string",
+          "format": "yyyyMMdd",
+          "default": null
+        },
+        "offset": {
+          "label": "偏移量",
+          "description": "TuShare 分页偏移量",
+          "type": "number",
+          "default": 0
+        },
+        "limit": {
+          "label": "每页条数",
+          "description": "TuShare 分页每页条数，接口上限 2000",
+          "type": "number",
+          "default": 2000
+        }
+      },
+      "specialFlags": []
+    },
+    {
+      "subType": 3,
+      "label": "按实施公告日单日抓取",
+      "description": "按 imp_ann_date 单日参数拉取当天实施公告。",
+      "requiredParams": ["imp_ann_date"],
+      "optionalParams": ["offset", "limit"],
+      "paramDefs": {
+        "imp_ann_date": {
+          "label": "实施公告日",
+          "description": "实施公告日期，格式 yyyyMMdd",
+          "type": "string",
+          "format": "yyyyMMdd",
+          "default": null
+        },
+        "offset": {
+          "label": "偏移量",
+          "description": "TuShare 分页偏移量",
+          "type": "number",
+          "default": 0
+        },
+        "limit": {
+          "label": "每页条数",
+          "description": "TuShare 分页每页条数，接口上限 2000",
+          "type": "number",
+          "default": 2000
+        }
+      },
+      "specialFlags": []
+    }
+  ],
+  "taskSetVariants": [
+    {
+      "subType": 1,
+      "label": "按交易日展开公告日",
+      "description": "将日期范围内每个交易日生成一条 ann_date 叶子任务",
+      "expandParam": "trade_dates",
+      "expandDescription": "将 trade_dates.start_date 到 trade_dates.end_date 之间的每个交易日生成一条叶子任务",
+      "expandStrategy": "trade_dates",
+      "requiredParams": ["trade_dates"],
+      "optionalParams": ["offset", "limit"],
+      "paramDefs": {
+        "trade_dates.start_date": {
+          "label": "开始日期",
+          "description": "交易日范围的开始日期，格式 yyyyMMdd",
+          "type": "string",
+          "format": "yyyyMMdd",
+          "default": null
+        },
+        "trade_dates.end_date": {
+          "label": "结束日期",
+          "description": "交易日范围的结束日期，格式 yyyyMMdd",
+          "type": "string",
+          "format": "yyyyMMdd",
+          "default": null
+        },
+        "offset": {
+          "label": "偏移量",
+          "description": "TuShare 分页偏移量",
+          "type": "number",
+          "default": 0
+        },
+        "limit": {
+          "label": "每页条数",
+          "description": "TuShare 分页每页条数",
+          "type": "number",
+          "default": 2000
+        }
+      },
+      "specialFlags": [],
+      "outputTaskVariantSubType": 2
+    }
+  ]
+}

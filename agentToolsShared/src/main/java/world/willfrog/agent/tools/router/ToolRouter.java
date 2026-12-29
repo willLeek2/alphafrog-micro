@@ -42,6 +42,8 @@ import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
+import world.willfrog.agent.tools.market.export.MarketHistoryExportTools;
+import world.willfrog.agent.tools.portfolio.PortfolioSiloSnapshotTools;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.compaction.ToolOutputCompactionService;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
@@ -209,6 +211,12 @@ public class ToolRouter {
      */
     @Autowired(required = false)
     private PromoteDatasetTool promoteDatasetTool;
+
+    @Autowired(required = false)
+    private MarketHistoryExportTools marketHistoryExportTools;
+
+    @Autowired(required = false)
+    private PortfolioSiloSnapshotTools portfolioSiloSnapshotTools;
 
     @Autowired(required = false)
     private ToolRouterPromptPreparation promptPreparation;
@@ -981,6 +989,25 @@ public class ToolRouter {
                                 str(params.get("name"), params.get("arg1")),
                                 str(params.get("description"), params.get("arg2"))
                 );
+                case "exportMarketHistory" -> marketHistoryExportTools == null
+                        ? optionalToolUnavailable(toolName)
+                        : marketHistoryExportTools.exportMarketHistory(
+                                toIntOrNull(params.get("start_year"), params.get("startYear"),
+                                        params.get("arg0")),
+                                toIntOrNull(params.get("end_year"), params.get("endYear"),
+                                        params.get("arg1")),
+                                str(params.get("kinds"), params.get("arg2")),
+                                toBoolOrNull(params.get("include_delisted"),
+                                        params.get("includeDelisted"), params.get("arg3"))
+                );
+                case "getPortfolioSiloSnapshot" -> portfolioSiloSnapshotTools == null
+                        ? optionalToolUnavailable(toolName)
+                        : portfolioSiloSnapshotTools.getPortfolioSiloSnapshot(
+                                str(params.get("portfolioId"), params.get("portfolio_id"), params.get("arg0")),
+                                str(params.get("silo"), params.get("arg1")),
+                                str(params.get("as_of_date"), params.get("asOfDate"),
+                                        params.get("date"), params.get("arg2"))
+                );
                 case "rereadToolResult" -> rereadToolHandler.reread(
                         str(params.get("rawRef"), params.get("raw_ref"), params.get("arg0")),
                         str(params.get("keyword"), params.get("arg1")),
@@ -1159,15 +1186,6 @@ public class ToolRouter {
         return "";
     }
 
-    /** 解析可选布尔参数，无值时返回 null。 */
-    private Boolean toBoolOrNull(Object... candidates) {
-        String value = str(candidates);
-        if (value.isEmpty()) {
-            return null;
-        }
-        return Boolean.parseBoolean(value);
-    }
-
     private ToolResultCacheService.ToolExecutionOutcome unexecutedDirectOutcome(
             String toolName, String result, long startedAt, boolean consumedPerTool) {
         if (consumedPerTool) {
@@ -1192,6 +1210,17 @@ public class ToolRouter {
                 "error", Map.of(
                         "code", "TOOL_UNAVAILABLE",
                         "message", "promoteDatasetToPlatform is unavailable in this runtime",
+                        "details", Map.of())));
+    }
+
+    private String optionalToolUnavailable(String toolName) {
+        return writeJson(Map.of(
+                "ok", false,
+                "tool", nvl(toolName),
+                "data", Map.of(),
+                "error", Map.of(
+                        "code", "TOOL_UNAVAILABLE",
+                        "message", nvl(toolName) + " is unavailable in this runtime",
                         "details", Map.of())));
     }
 
@@ -1373,6 +1402,15 @@ public class ToolRouter {
         String value = str(candidates);
         if (value.isEmpty()) {
             return false;
+        }
+        return Boolean.parseBoolean(value);
+    }
+
+    /** 解析可选布尔参数，无值时返回 null，由下游使用自己的默认值。 */
+    private Boolean toBoolOrNull(Object... candidates) {
+        String value = str(candidates);
+        if (value.isEmpty()) {
+            return null;
         }
         return Boolean.parseBoolean(value);
     }

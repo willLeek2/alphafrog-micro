@@ -27,7 +27,7 @@ import java.util.Map;
  * 按测试加载的批次清单导出第二阶段清单：导出工具片段，另加两条 searchStock 隐藏说明。
  */
 final class PromptStage2BatchCatalog {
-    static final String BASELINE_COMMIT = "c241f5c0f2f04ab021faac354af274368543c039";
+    static final String BASELINE_COMMIT = "1361d9f864b2ea92b74a0c21d3a295c1217c3369";
     static final String HIDDEN_DESCRIPTION_KEY = "tool.marketQueryHidden.description.searchStock";
     static final String HIDDEN_CAPABILITY_KEY = "tool.marketQueryHidden.capability.searchStock";
     static final String RESOURCE_PATH = "prompt-import/stage2-batch.json";

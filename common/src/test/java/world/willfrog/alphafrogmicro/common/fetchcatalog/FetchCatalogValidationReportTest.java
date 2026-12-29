@@ -17,14 +17,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * 真实 classpath 目录（common/src/main/resources/fetch-catalog）的校验试跑报告测试。
  * <p>
- * 按负责人 2026-12-19 裁定口径，对 38 个数据文件逐个调用
+ * 按负责人 2026-12-19 裁定口径，对 41 个数据文件逐个调用
  * {@link FetchCatalogConfigLoader#collectBlockingIssues(String, FetchDataTypeConfig)} 与
  * {@link FetchCatalogConfigLoader#collectValidationWarnings(String, FetchDataTypeConfig)}，
  * 统计并打印：跑过的数据文件数、检查的模板总数（taskVariant + taskSetVariant）、
  * 被判为坏定义（blocking）的模板数、warning 总数与逐条明细（按 dataType 打印）。
  * </p>
  * <p>
- * 断言：文件数为 38、blocking 坏定义模板数为 0；<b>不断言 warnings 为空</b>
+ * 断言：文件数为 41、blocking 坏定义模板数为 0；<b>不断言 warnings 为空</b>
  * （当前真实目录已知有悬空 expandParam 等只告警问题）。本测试只读资源目录，不修改任何 fetch-catalog JSON，
  * 也不启动 Spring 上下文。
  * </p>
@@ -105,10 +105,10 @@ class FetchCatalogValidationReportTest {
                 + " blockingIssues=" + totalBlockingIssues
                 + " warnings=" + totalWarnings);
 
-        // 真实目录断言：文件数 38（与 verify-A 文档一致），blocking 坏定义模板数必须为 0；
+        // 真实目录断言：文件数 41（原 38 个加上分红、涨跌停、曾用名），blocking 坏定义模板数必须为 0；
         // 不断言 warnings 为空，只输出统计数字与逐条明细。
-        assertEquals(38, loadedCount, "真实目录应加载 38 个数据文件");
-        assertEquals(38, index.getDataTypes().size(), "catalog-index.json 应声明 38 个数据类型");
+        assertEquals(41, loadedCount, "真实目录应加载 41 个数据文件");
+        assertEquals(41, index.getDataTypes().size(), "catalog-index.json 应声明 41 个数据类型");
         assertEquals(0, blockedTemplateKeys.size(),
                 "真实目录不应有 blocking（fixed 又出现在 requiredParams）坏定义模板，实际: " + blockedTemplateKeys);
         assertEquals(0, totalBlockingIssues, "真实目录不应有 blocking 问题");
