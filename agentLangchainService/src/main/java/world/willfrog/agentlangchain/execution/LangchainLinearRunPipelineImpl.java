@@ -1265,7 +1265,7 @@ public class LangchainLinearRunPipelineImpl {
             putNullableText(payload, "rejectionArtifactId", answer.get("rejectionArtifactId"));
             String payloadJson = objectMapper.writeValueAsString(payload);
             // 收尾写回可能跑在协调线程上，线程本地泳道标签经常是空的。
-            // 出站 Dubbo 过滤器读的是 LaneContext，必须改用这条 Run 落库的泳道标签。
+            // 出站 Dubbo 过滤器读的是线程泳道上下文，必须改用这条 Run 落库的泳道标签。
             LaneScopeGateway.call(run, () -> service.updatePortfolioSiloPayload(
                     UpdatePortfolioSiloPayloadRequest.newBuilder()
                             .setUserId(run.getUserId())
