@@ -40,5 +40,6 @@ class PromptHotPushIndexConsistencyTest {
         }
         assertTrue(index.textFields().contains("toolSummarySystemPrompt"));
         assertTrue(index.toolNames().contains("executePython"));
+        assertTrue(index.toolNames().contains("queryBusinessData"));
     }
 }

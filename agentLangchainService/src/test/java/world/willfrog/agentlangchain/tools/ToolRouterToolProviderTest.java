@@ -541,7 +541,7 @@ class ToolRouterToolProviderTest {
         skillRun.setId("run-skill");
         skillRun.setExt("{\"form_experiment\":{\"applied\":{\"mode\":\"SKILL_ON_DEMAND\"}},"
                 + "\"allowed_tools\":[\"executePython\",\"searchWeb\",\"listFiles\",\"readFile\","
-                + "\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\"]}");
+                + "\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\",\"queryBusinessData\"]}");
         when(runMapper.findById("run-skill")).thenReturn(skillRun);
         AgentContext.setRunId("run-skill");
         ToolRouterToolProvider skillProvider = providerWithSandboxFileTools(runMapper, new SandboxFileTools(objectMapper));
@@ -549,8 +549,8 @@ class ToolRouterToolProviderTest {
         Set<String> skillNames = skillProvider.provideTools(request(Map.of())).tools().keySet().stream()
                 .map(ToolSpecification::name).collect(Collectors.toSet());
         assertTrue(skillNames.containsAll(Set.of(
-                "listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles")),
-                "技能形态锁定且文件工具 Bean 存在时，六项文件工具进入模型目录");
+                "listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles", "queryBusinessData")),
+                "技能形态锁定且文件工具 Bean 存在时，六项文件工具与统一业务数据入口进入模型目录");
         assertFalse(skillNames.contains("getStockInfo"), "技能形态只暴露 allowed_tools 名单内的工具");
 
         AgentRun legacyRun = new AgentRun();
@@ -562,7 +562,8 @@ class ToolRouterToolProviderTest {
         Set<String> legacyNames = skillProvider.provideTools(request(Map.of())).tools().keySet().stream()
                 .map(ToolSpecification::name).collect(Collectors.toSet());
         assertTrue(legacyNames.contains("getStockInfo"));
-        assertFalse(legacyNames.contains("listFiles"), "旧形态即使注入文件工具 Bean 也不展示六项新工具");
+        assertFalse(legacyNames.contains("listFiles"), "旧形态即使注入文件工具 Bean 也不展示六项文件工具");
+        assertFalse(legacyNames.contains("queryBusinessData"), "旧形态不展示统一业务数据入口");
     }
 
     private ToolRouterToolProvider providerWithSandboxFileTools(AgentRunMapper agentRunMapper,

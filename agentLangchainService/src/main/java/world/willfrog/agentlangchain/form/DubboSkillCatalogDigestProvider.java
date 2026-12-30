@@ -9,7 +9,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.form.SkillCatalogDigestProvider;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
-import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.sandbox.idl.GetSkillCatalogDigestReply;
 import world.willfrog.alphafrogmicro.sandbox.idl.GetSkillCatalogDigestRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
@@ -46,7 +45,7 @@ public class DubboSkillCatalogDigestProvider implements SkillCatalogDigestProvid
 
     @Override
     public Digest currentDigest(String laneTag) {
-        String scope = LaneContext.toOfficialDubboTag(laneTag);
+        String scope = LaneScopeGateway.officialTag(laneTag);
         long now = clock.getAsLong();
         CachedDigest cached = cache.get();
         if (cached != null && Objects.equals(cached.laneTag(), scope) && cached.expiresAtMillis() > now) {

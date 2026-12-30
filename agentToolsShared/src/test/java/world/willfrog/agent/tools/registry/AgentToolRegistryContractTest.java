@@ -20,10 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AgentToolRegistryContractTest {
 
     @Test
-    void declaredToolNames_hasExactly39UniqueNames() {
+    void declaredToolNames_hasExactly40UniqueNames() {
         Set<String> names = AgentToolRegistry.declaredToolNames();
-        assertEquals(39, names.size(), "生产声明面应保持 39 个工具名（基线 31 + 技能形态六项文件工具 + 行情历史批量导出与分仓只读快照）");
-        assertEquals(39, names.stream().distinct().count(), "工具名必须唯一");
+        assertEquals(40, names.size(), "生产声明面应保持 40 个工具名（基线 31 + 技能形态六项文件工具 + 行情历史批量导出与分仓只读快照 + 统一业务数据入口）");
+        assertEquals(40, names.stream().distinct().count(), "工具名必须唯一");
     }
 
     @Test
@@ -126,7 +126,8 @@ class AgentToolRegistryContractTest {
                 "getIndexInfo",
                 "searchIndex",
                 "searchAssetInfo",
-                "getUsMarketNews"
+                "getUsMarketNews",
+                "queryBusinessData"
         );
         Set<String> actual = AgentToolRegistry.namesInParallelGroup(AgentToolRegistry.ParallelGroup.SEARCH);
         assertEquals(expected, actual);
@@ -137,7 +138,8 @@ class AgentToolRegistryContractTest {
         Set<String> expected = Set.of(
                 "getStockDaily",
                 "getIndexDaily",
-                "getExchangeAssetDaily"
+                "getExchangeAssetDaily",
+                "queryBusinessData"
         );
         Set<String> actual = AgentToolRegistry.namesInParallelGroup(AgentToolRegistry.ParallelGroup.DAILY);
         assertEquals(expected, actual);
@@ -145,14 +147,14 @@ class AgentToolRegistryContractTest {
 
     @Test
     void parallelCalendarGroup_matchesFrozenGroundTruth() {
-        Set<String> expected = Set.of("isTradingDay");
+        Set<String> expected = Set.of("isTradingDay", "queryBusinessData");
         Set<String> actual = AgentToolRegistry.namesInParallelGroup(AgentToolRegistry.ParallelGroup.CALENDAR);
         assertEquals(expected, actual);
     }
 
     @Test
     void parallelAdvancedGroup_matchesFrozenGroundTruth() {
-        Set<String> expected = Set.of("searchIndex", "searchAssetInfo", "getExchangeAssetDaily");
+        Set<String> expected = Set.of("searchIndex", "searchAssetInfo", "getExchangeAssetDaily", "queryBusinessData");
         Set<String> actual = AgentToolRegistry.namesInParallelGroup(AgentToolRegistry.ParallelGroup.ADVANCED);
         assertEquals(expected, actual);
     }
@@ -210,7 +212,7 @@ class AgentToolRegistryContractTest {
                 AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.ADJ_FACTOR));
         assertEquals(Set.of("ragSearch", "loadDocument"),
                 AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.SMART_RETRIEVAL));
-        assertEquals(Set.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles"),
+        assertEquals(Set.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles", "queryBusinessData"),
                 AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.SKILL_WORKSPACE));
     }
 
@@ -294,6 +296,7 @@ class AgentToolRegistryContractTest {
                 "writeFile",
                 "editFile",
                 "deleteFile",
+                "queryBusinessData",
                 "exportMarketHistory",
                 "getPortfolioSiloSnapshot"
         );
@@ -304,7 +307,7 @@ class AgentToolRegistryContractTest {
     void retrySafety_matchesFrozenGroundTruth() {
         assertEquals(Set.of("executePython", "queryDataset", "queryMarketDb"),
                 AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.IDEMPOTENT));
-        assertEquals(Set.of("spawnSubAgent", "promoteDatasetToPlatform", "writeFile", "editFile", "deleteFile"),
+        assertEquals(Set.of("spawnSubAgent", "promoteDatasetToPlatform", "writeFile", "editFile", "deleteFile", "queryBusinessData"),
                 AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.UNSAFE));
         assertEquals(31, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
                 "其余 31 个工具为 READ_ONLY");
@@ -392,9 +395,10 @@ class AgentToolRegistryContractTest {
                 Map.entry("writeFile", "写入文件"),
                 Map.entry("editFile", "替换文件文本"),
                 Map.entry("deleteFile", "删除文件"),
-                Map.entry("grepFiles", "检索文件内容")
+                Map.entry("grepFiles", "检索文件内容"),
+                Map.entry("queryBusinessData", "业务数据入口")
         );
-        assertEquals(39, expected.size(), "冻结表应覆盖 39 个内置工具");
+        assertEquals(40, expected.size(), "冻结表应覆盖 40 个内置工具");
         assertEquals(AgentToolRegistry.declaredToolNames(), expected.keySet(), "冻结表工具名应与声明面一致");
 
         Set<String> seenDisplayNames = new java.util.HashSet<>();
@@ -409,7 +413,7 @@ class AgentToolRegistryContractTest {
             assertEquals(displayName, AgentToolRegistry.displayName(declaration.name()));
             assertEquals(displayName, AgentToolRegistry.findDisplayName(declaration.name()).orElse(null));
         }
-        assertEquals(39, seenDisplayNames.size(), "39 个内置工具应各有不同的中文短名");
+        assertEquals(40, seenDisplayNames.size(), "40 个内置工具应各有不同的中文短名");
     }
 
     @Test

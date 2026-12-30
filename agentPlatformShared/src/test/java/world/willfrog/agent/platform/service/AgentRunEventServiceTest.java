@@ -943,7 +943,7 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         ArgumentCaptor<String> extCaptor = ArgumentCaptor.forClass(String.class);
         verify(runMapper).updateExt(eq("r1"), eq("u1"), extCaptor.capture());
         Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
-        assertEquals(List.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles"),
+        assertEquals(List.of("listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles", "queryBusinessData"),
                 ext.get("allowed_tools"));
         assertEquals(2, ext.get("turn_generation"));
         assertEquals("strategy_backtest", ext.get("role_key"));
@@ -963,7 +963,7 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         ArgumentCaptor<String> extCaptor = ArgumentCaptor.forClass(String.class);
         verify(runMapper).updateExt(eq("r1"), eq("u1"), extCaptor.capture());
         Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
-        assertEquals(List.of("executePython", "listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles"),
+        assertEquals(List.of("executePython", "listFiles", "readFile", "writeFile", "editFile", "deleteFile", "grepFiles", "queryBusinessData"),
                 ext.get("allowed_tools"));
     }
 
@@ -988,7 +988,7 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         verify(runMapper).updateExt(eq("child-1"), eq("u1"), extCaptor.capture());
         Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
         assertEquals("root-1", ext.get("root_run_id"));
-        assertEquals(List.of("searchWeb", "listFiles", "writeFile", "editFile", "deleteFile", "grepFiles"),
+        assertEquals(List.of("searchWeb", "listFiles", "writeFile", "editFile", "deleteFile", "grepFiles", "queryBusinessData"),
                 ext.get("allowed_tools"));
         assertEquals(4, ext.get("turn_generation"));
     }

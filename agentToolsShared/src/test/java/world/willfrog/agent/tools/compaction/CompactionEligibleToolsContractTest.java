@@ -45,6 +45,15 @@ class CompactionEligibleToolsContractTest {
     }
 
     @Test
+    void queryBusinessData_isExemptWithReasonAndNotEligible() {
+        AgentToolRegistry.ToolDeclaration declaration = AgentToolRegistry.require("queryBusinessData");
+        assertEquals(AgentToolRegistry.Compression.EXEMPT, declaration.compression());
+        assertTrue(declaration.compressionExemptionReason() != null
+                && !declaration.compressionExemptionReason().isBlank());
+        assertFalse(CompactionEligibleTools.isEligible("queryBusinessData"));
+    }
+
+    @Test
     void eligibilityMatchesRegistryForAllDeclaredTools() {
         for (AgentToolRegistry.ToolDeclaration declaration : AgentToolRegistry.all()) {
             boolean eligible = declaration.compression() == AgentToolRegistry.Compression.ELIGIBLE;

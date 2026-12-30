@@ -82,22 +82,28 @@ class ToolGovernanceMembersConsumerTest {
         assertTrue(LangchainRepeatedToolCallGuard.isGuardedDatabaseTool("getStockDaily"));
         assertTrue(LangchainRepeatedToolCallGuard.isGuardedDatabaseTool("queryDataset"));
         assertTrue(LangchainRepeatedToolCallGuard.isGuardedDatabaseTool("queryMarketDb"));
+        assertTrue(LangchainRepeatedToolCallGuard.isGuardedDatabaseTool("queryBusinessData"));
         assertFalse(LangchainRepeatedToolCallGuard.isGuardedDatabaseTool("searchWeb"));
         assertFalse(LangchainRepeatedToolCallGuard.isGuardedDatabaseTool("futureWriteTool"));
 
         assertTrue(LangchainToolConcurrencyThrottle.isConcurrencyThrottled("executePython"));
         assertFalse(LangchainToolConcurrencyThrottle.isConcurrencyThrottled("searchAssetInfo"));
+        assertFalse(LangchainToolConcurrencyThrottle.isConcurrencyThrottled("queryBusinessData"));
 
         ToolRetrySafetyCatalog catalog = new ToolRetrySafetyCatalog();
         assertThat(catalog.declaredSafety().keySet())
                 .containsExactlyInAnyOrderElementsOf(AgentToolRegistry.declaredToolNames());
         assertEquals(ToolRetrySafety.IDEMPOTENT, catalog.safetyOf("queryDataset"));
         assertEquals(ToolRetrySafety.READ_ONLY, catalog.safetyOf("getSpecialAssetDaily"));
+        assertEquals(ToolRetrySafety.UNSAFE, catalog.safetyOf("queryBusinessData"));
         assertEquals(ToolRetrySafety.UNSAFE, catalog.safetyOf("futureWriteTool"));
 
         assertEquals(ToolCreditRuleLookup.EXECUTE_PYTHON, ToolCreditRuleLookup.of("executePython"));
+        assertEquals(ToolCreditRuleLookup.DEFAULT, ToolCreditRuleLookup.of("queryBusinessData"));
         assertFalse(ToolCreditRuleLookup.isCreditExempt("getStockDaily"));
+        assertFalse(ToolCreditRuleLookup.isCreditExempt("queryBusinessData"));
         assertTrue(ToolWeightedLimitService.isWeightLimitExempt("searchWeb"));
         assertFalse(ToolWeightedLimitService.isWeightLimitExempt("getStockDaily"));
+        assertFalse(ToolWeightedLimitService.isWeightLimitExempt("queryBusinessData"));
     }
 }

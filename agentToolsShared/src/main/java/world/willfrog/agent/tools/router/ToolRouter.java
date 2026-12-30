@@ -46,6 +46,7 @@ import world.willfrog.agent.tools.market.export.MarketHistoryExportTools;
 import world.willfrog.agent.tools.portfolio.PortfolioSiloSnapshotTools;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.compaction.ToolOutputCompactionService;
+import world.willfrog.agent.tools.business.BusinessDataEntryTool;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
@@ -228,6 +229,13 @@ public class ToolRouter {
      */
     @Autowired(required = false)
     private SandboxFileTools sandboxFileTools;
+
+    /**
+     * 统一业务数据入口实现。可选注入（@Autowired(required = false)），
+     * 未装配时返回工作区获取不可用的标准错误信封。
+     */
+    @Autowired(required = false)
+    private BusinessDataEntryTool businessDataEntryTool;
 
     /** 工具中文短名与单行摘要生成器；未注入时退回纯规则实现。 */
     @Autowired(required = false)
@@ -1020,6 +1028,7 @@ public class ToolRouter {
                 case "editFile" -> invokeEditFile(params);
                 case "deleteFile" -> invokeDeleteFile(params);
                 case "grepFiles" -> invokeGrepFiles(params);
+                case "queryBusinessData" -> invokeQueryBusinessData(params);
                 default -> unsupported(toolName);
             };
         } catch (ToolJobInjectedInterruption interruption) {
@@ -1154,6 +1163,33 @@ public class ToolRouter {
                 str(params.get("root")),
                 str(params.get("input_root"), params.get("inputRoot"))
         );
+    }
+
+    private String invokeQueryBusinessData(Map<String, Object> params) {
+        if (businessDataEntryTool == null) {
+            return workspaceToolsUnavailable("queryBusinessData");
+        }
+        // 次级配额按原工具名扣减/释放，入口从该分支接收发放器：
+        // 权限校验通过后、业务执行前扣减；写文件/整形未执行错误返回前释放。
+        return businessDataEntryTool.execute(params, new BusinessDataEntryTool.SecondaryQuota() {
+            @Override
+            public PerToolCallBudgetStore.Decision consume(String rootRunId, int turnGeneration,
+                                                           String originalTool, String operationId, int limit) {
+                if (perToolCallBudgetStore == null) {
+                    return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+                }
+                return perToolCallBudgetStore.tryConsume(
+                        rootRunId, turnGeneration, originalTool, operationId, limit);
+            }
+
+            @Override
+            public void release(String rootRunId, int turnGeneration, String originalTool, String operationId) {
+                if (perToolCallBudgetStore == null) {
+                    return;
+                }
+                perToolCallBudgetStore.release(rootRunId, turnGeneration, originalTool, operationId);
+            }
+        });
     }
 
     /**
@@ -1702,6 +1738,53 @@ public class ToolRouter {
     }
 
     /**
+     * 未执行结果码表：这些错误码表示本次调用没有真正执行工具，
+     * 需要释放按工具配额、不计入防重计数。
+     *
+     * <p>写文件阶段「没有写入任何文件」的沙箱错误码也列入；{@code FINISH_RELEASE_FAILED}
+     * 表示文件已经写入，不算未执行。</p>
+     */
+    public static final Set<String> UNEXECUTED_RESULT_CODES = Set.of(
+            "CAPABILITY_DISABLED",
+            "MARKET_DB_UNAVAILABLE",
+            UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED,
+            UserCapabilities.TOOL_PERMISSION_DENIED,
+            UserCapabilities.TOOL_PERMISSION_CHECK_UNAVAILABLE,
+            "WRITE_PERMISSION_DENIED",
+            "READ_ONLY_SCENARIO_FORBIDDEN",
+            "RESULT_TOO_LARGE",
+            "WORKSPACE_BUSY",
+            "WORKSPACE_TOO_LARGE",
+            "WORKSPACE_TOO_MANY_ENTRIES",
+            "WORKSPACE_ACQUIRE_UNAVAILABLE",
+            "FILE_TOO_LARGE",
+            "WORKSPACE_DIRTY",
+            "WORKSPACE_NOT_FOUND",
+            "WORKSPACE_DELETING",
+            "WORKSPACE_DELETED",
+            "WORKSPACE_OWNERSHIP_MISMATCH",
+            "WORKSPACE_IDENTITY_CONFLICT",
+            "WORKSPACE_UNSUPPORTED",
+            "WORKSPACE_RUN_INELIGIBLE",
+            "SANDBOX_UNAVAILABLE",
+            "PATH_TRAVERSAL",
+            "PATH_OUT_OF_SCOPE",
+            "EXCLUDED_NAME",
+            "SENSITIVE_FILE_FORBIDDEN",
+            "HIDDEN_FILE_FORBIDDEN",
+            "READ_ONLY_ROOT",
+            "IS_DIRECTORY",
+            "SYMLINK_FORBIDDEN",
+            "CHUNK_OUT_OF_ORDER",
+            "CHUNK_TOO_LARGE",
+            "UPLOAD_NOT_FOUND",
+            "UPLOAD_SIZE_MISMATCH",
+            "CHECKSUM_MISMATCH",
+            "FINISH_REPLACE_FAILED",
+            "OWNERSHIP_NORMALIZATION_FAILED"
+    );
+
+    /**
      * 结果信封表示这次调用没有执行工具，防重计数不算。
      */
     private boolean isUnexecutedResult(String result) {
@@ -1711,11 +1794,7 @@ public class ToolRouter {
         try {
             JsonNode node = objectMapper.readTree(result);
             String code = node.path("error").path("code").asText();
-            return "CAPABILITY_DISABLED".equals(code)
-                    || "MARKET_DB_UNAVAILABLE".equals(code)
-                    || UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED.equals(code)
-                    || UserCapabilities.TOOL_PERMISSION_DENIED.equals(code)
-                    || UserCapabilities.TOOL_PERMISSION_CHECK_UNAVAILABLE.equals(code);
+            return UNEXECUTED_RESULT_CODES.contains(code);
         } catch (Exception e) {
             return false;
         }

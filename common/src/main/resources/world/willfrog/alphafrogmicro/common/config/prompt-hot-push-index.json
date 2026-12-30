@@ -68,6 +68,7 @@
     "loadDocument",
     "loadToolGuide",
     "promoteDatasetToPlatform",
+    "queryBusinessData",
     "queryDataset",
     "queryMarketDb",
     "ragSearch",

@@ -139,6 +139,31 @@ class ToolRouterToolExecutorRepeatGuardTest {
     }
 
     @Test
+    void writeStageUnexecutedCode_threeIdenticalCalls_doNotBlockAndDoNotIncrement() {
+        String writeFailed = "{\"ok\":false,\"error\":{\"code\":\"WORKSPACE_BUSY\"}}";
+        when(toolRouter.invokeWithMeta(eq(TOOL), anyMap()))
+                .thenReturn(ToolRouter.ToolInvocationResult.builder()
+                        .output(writeFailed)
+                        .success(false)
+                        .executed(false)
+                        .build());
+
+        ToolExecutionRequest request = request();
+        String first = executor.execute(request, null);
+        String second = executor.execute(request, null);
+        String third = executor.execute(request, null);
+
+        assertTrue(first.contains("WORKSPACE_BUSY"));
+        assertTrue(second.contains("WORKSPACE_BUSY"));
+        assertTrue(third.contains("WORKSPACE_BUSY"));
+        assertFalse(first.contains("REPEATED_TOOL_CALL"));
+        assertFalse(second.contains("REPEATED_TOOL_CALL"));
+        assertFalse(third.contains("REPEATED_TOOL_CALL"));
+        assertEquals(0, storedRepeatCount());
+        verify(toolRouter, times(3)).invokeWithMeta(eq(TOOL), anyMap());
+    }
+
+    @Test
     void weightLimitReject_writesWaitMillisIntoFinishedParams() {
         when(toolRouter.invokeWithMeta(eq(TOOL), anyMap()))
                 .thenReturn(ToolRouter.ToolInvocationResult.builder()

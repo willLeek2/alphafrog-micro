@@ -88,7 +88,7 @@ class ToolCatalogBuilderRegistryContractTest {
         assertEquals(AgentToolRegistry.declaredToolNames(), built,
                 "两个门控都开启时，构建出的目录应与注册表声明完全一致");
         // 声明面含 getUsMarketNews（本地英文美股新闻查询）。
-        assertEquals(39, built.size(), "注册表声明面应保持 39 个工具（含技能形态六项文件工具与导出快照两项工具）");
+        assertEquals(40, built.size(), "注册表声明面应保持 40 个工具（含技能形态专属新工具、统一业务数据入口与导出快照两项工具）");
     }
 
     @Test
@@ -173,40 +173,42 @@ class ToolCatalogBuilderRegistryContractTest {
     }
 
     @Test
-    void withSkillWorkspaceOff_sixFileToolsAbsentAndOthersPresent() {
+    void withSkillWorkspaceOff_skillExclusiveToolsAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                 loadToolGuideTool, rereadToolHandler, true, true, true, sandboxFileTools, false));
 
         assertFalse(built.contains("listFiles"), "技能形态开关关闭时应移除 listFiles");
         assertFalse(built.contains("grepFiles"), "技能形态开关关闭时应移除 grepFiles");
+        assertFalse(built.contains("queryBusinessData"), "技能形态开关关闭时应移除 queryBusinessData");
         Set<String> expected = AgentToolRegistry.declaredToolNames().stream()
-                .filter(n -> !world.willfrog.agent.platform.form.FormToolPolicy.SKILL_WORKSPACE_FILE_TOOLS.contains(n))
+                .filter(n -> !world.willfrog.agent.platform.form.FormToolPolicy.SKILL_EXCLUSIVE_TOOLS.contains(n))
                 .collect(Collectors.toSet());
         assertEquals(expected, built, "非技能形态只包含旧形态 33 个工具");
     }
 
     @Test
-    void withSkillWorkspaceOnButSandboxFileToolsNull_sixFileToolsAbsent() {
+    void withSkillWorkspaceOnButSandboxFileToolsNull_fileToolsAbsentButBusinessDataPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                 loadToolGuideTool, rereadToolHandler, true, true, true, null, true));
 
         assertFalse(built.contains("readFile"), "文件工具 Bean 为空时不应出现 readFile");
-        assertEquals(33, built.size(), "文件工具 Bean 为空时仍只构建旧形态 33 个工具");
+        assertTrue(built.contains("queryBusinessData"), "统一业务数据入口不依赖文件工具 Bean，技能形态下应进入目录");
+        assertEquals(34, built.size(), "文件工具 Bean 为空时应构建旧形态 33 个工具加统一业务数据入口");
     }
 
     @Test
-    void withSkillWorkspaceOnAndSandboxFileToolsPresent_sixFileToolsPresentWithAuthorityDescriptions() {
+    void withSkillWorkspaceOnAndSandboxFileToolsPresent_skillExclusiveToolsPresentWithAuthorityDescriptions() {
         List<ToolSpecification> specs = ToolCatalogBuilder.buildSpecifications(
                 marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                 loadToolGuideTool, rereadToolHandler, true, true, true, sandboxFileTools, true);
 
         Set<String> built = names(specs);
-        assertTrue(built.containsAll(world.willfrog.agent.platform.form.FormToolPolicy.SKILL_WORKSPACE_FILE_TOOLS),
-                "技能形态开关打开且文件工具 Bean 存在时，六项文件工具必须进入目录");
+        assertTrue(built.containsAll(world.willfrog.agent.platform.form.FormToolPolicy.SKILL_EXCLUSIVE_TOOLS),
+                "技能形态开关打开且文件工具 Bean 存在时，六项文件工具与统一业务数据入口必须进入目录");
         for (ToolSpecification spec : specs) {
-            if (world.willfrog.agent.platform.form.FormToolPolicy.SKILL_WORKSPACE_FILE_TOOLS.contains(spec.name())) {
+            if (world.willfrog.agent.platform.form.FormToolPolicy.SKILL_EXCLUSIVE_TOOLS.contains(spec.name())) {
                 assertEquals(ToolDescriptionTexts.require(spec.name()), spec.description(),
                         spec.name() + " 的目录说明必须来自提示词集合权威正文");
             }

@@ -19,6 +19,7 @@ class ToolRetrySafetyCatalogTest {
     void unknownToolsFailClosedAndSpawnIsUnsafe() {
         assertThat(catalog.safetyOf("futureWriteTool")).isEqualTo(ToolRetrySafety.UNSAFE);
         assertThat(catalog.safetyOf("spawnSubAgent")).isEqualTo(ToolRetrySafety.UNSAFE);
+        assertThat(catalog.safetyOf("queryBusinessData")).isEqualTo(ToolRetrySafety.UNSAFE);
         assertThat(catalog.canReplay("searchWeb")).isTrue();
         assertThat(catalog.canReplay("executePython")).isTrue();
     }

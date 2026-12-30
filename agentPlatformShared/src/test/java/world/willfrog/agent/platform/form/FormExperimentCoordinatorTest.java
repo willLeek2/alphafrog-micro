@@ -68,14 +68,14 @@ class FormExperimentCoordinatorTest {
     private static final String PINNED_CONTEXT_JSON =
             "{\"architectureExperimentId\":\"exp-pin\",\"pinnedCandidateId\":\"cand-p\"}";
 
-    private static final String ALL_FILE_TOOLS_JSON =
-            "[\"listFiles\",\"readFile\",\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\"]";
+    private static final String ALL_SKILL_EXCLUSIVE_TOOLS_JSON =
+            "[\"listFiles\",\"readFile\",\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\",\"queryBusinessData\"]";
     private static final String SKILL_DIRECT_TOOLS_JSON =
-            "[\"executePython\",\"searchWeb\",\"listFiles\",\"readFile\",\"editFile\",\"deleteFile\",\"grepFiles\"]";
+            "[\"executePython\",\"searchWeb\",\"listFiles\",\"readFile\",\"editFile\",\"deleteFile\",\"grepFiles\",\"queryBusinessData\"]";
     private static final String SKILL_PLANNED_TOOLS_JSON =
-            "[\"executePython\",\"listFiles\",\"readFile\",\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\"]";
+            "[\"executePython\",\"listFiles\",\"readFile\",\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\",\"queryBusinessData\"]";
     private static final String PINNED_SKILL_TOOLS_JSON =
-            "[\"executePython\",\"listFiles\",\"readFile\",\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\"]";
+            "[\"executePython\",\"listFiles\",\"readFile\",\"writeFile\",\"editFile\",\"deleteFile\",\"grepFiles\",\"queryBusinessData\"]";
 
     private AgentRunMapper runMapper;
     private AgentExperimentClient experimentClient;
@@ -302,7 +302,7 @@ class FormExperimentCoordinatorTest {
                 .isEqualTo("SKILL_ON_DEMAND:planned:alphafrog.agent.skill.planned");
         assertThat(outcome.formExperiment().usageStatus).isEqualTo(FormExperimentRecord.USAGE_PENDING);
         assertThat(outcome.promptBusinessNameParam()).isEqualTo("alphafrog.agent.skill.planned");
-        assertThat(outcome.allowedToolsJson()).isEqualTo(ALL_FILE_TOOLS_JSON);
+        assertThat(outcome.allowedToolsJson()).isEqualTo(ALL_SKILL_EXCLUSIVE_TOOLS_JSON);
         assertThat(outcome.pendingEvents()).isEmpty();
     }
 
@@ -373,7 +373,7 @@ class FormExperimentCoordinatorTest {
         assertThat(record.usageStatus).isEqualTo(FormExperimentRecord.USAGE_SKIPPED);
         assertThat(record.skippedReason).isEqualTo(FormExperimentCoordinator.SKIPPED_NO_ASSIGNMENT);
         assertThat(outcome.promptBusinessNameParam()).isEqualTo("alphafrog.agent.skill.planned");
-        assertThat(outcome.allowedToolsJson()).isEqualTo(ALL_FILE_TOOLS_JSON);
+        assertThat(outcome.allowedToolsJson()).isEqualTo(ALL_SKILL_EXCLUSIVE_TOOLS_JSON);
         assertThat(outcome.pendingEvents()).isEmpty();
         verify(runMapper, never()).confirmFormExperiment(any(), any(), any(), any(), any(), any(), any());
     }
@@ -1021,7 +1021,7 @@ class FormExperimentCoordinatorTest {
                 new FormArchitecture("SKILL_ON_DEMAND", "direct", "alphafrog.agent.skill"));
         assertThat(outcome.promptBusinessNameParam()).isEqualTo("alphafrog.agent.skill");
         assertThat(outcome.debugOverrideJsonParam()).isEqualTo("\"true\"");
-        assertThat(outcome.allowedToolsJson()).isEqualTo(ALL_FILE_TOOLS_JSON);
+        assertThat(outcome.allowedToolsJson()).isEqualTo(ALL_SKILL_EXCLUSIVE_TOOLS_JSON);
         assertThat(outcome.pendingEvents()).isEmpty();
         verifyNoInteractions(experimentClient);
     }
