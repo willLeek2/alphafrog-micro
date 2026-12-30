@@ -17,8 +17,10 @@ from app.af_backtest_ledger import (
     LEDGER_DIGEST_CONSTANT,
     LOT_REJECT_MESSAGE,
     BacktestLedger,
+    _gzip_combined_size,
     _json_dump,
     _money,
+    _parquet_kind,
     _rate,
     _sha256_hex,
 )
@@ -243,6 +245,11 @@ class BacktestLedgerParquetTest(unittest.TestCase):
                     ledger.get_trading_days(),
                     ["2020-01-02", "2020-01-03", "2020-01-06"],
                 )
+                self.assertIn("2019-12-31", ledger._trading_days)
+                self.assertNotIn("2019-12-31", ledger.get_trading_days())
+                self.assertNotIn("2020-01-07", ledger.get_trading_days())
+                for day in ledger.get_trading_days():
+                    ledger.advance_to(day)
 
     def test_seven_price_modes_including_vwap_amount_times_ten_over_vol(self):
         expected = {
@@ -337,6 +344,8 @@ class BacktestLedgerParquetTest(unittest.TestCase):
             self.assertEqual(sides["STK_DIV"]["qty"], 200)
             self.assertEqual(sides["CASH_DIV"]["qty"], 1000)
             self.assertEqual(sides["CASH_DIV"]["price"], "0.150000")
+            self.assertEqual(sides["CASH_DIV"]["cash_ps"], "0.150000")
+            self.assertEqual(len(sides["CASH_DIV"]["cash_ps"].split(".")[-1]), 6)
             summary = json.loads((artifacts / "规则分仓回测汇总.json").read_text(encoding="utf-8"))
             # 1000 * 0.15 = 150.00；若错误地再除以 10，现金只会多 15.00。
             self.assertEqual(summary["endingCash"], "100150.00")
@@ -696,8 +705,7 @@ class BacktestLedgerParquetTest(unittest.TestCase):
 
     def test_gzip_size_is_sum_of_independent_file_compressions(self):
         import gzip as gzip_mod
-
-        from app.af_backtest_ledger import _gzip_combined_size
+        import io
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -705,10 +713,24 @@ class BacktestLedgerParquetTest(unittest.TestCase):
             second = root / "b.json"
             first.write_bytes(b"alpha-alpha-alpha")
             second.write_bytes(b"beta-beta-beta-beta")
-            self.assertEqual(
-                _gzip_combined_size([first, second]),
-                len(gzip_mod.compress(first.read_bytes())) + len(gzip_mod.compress(second.read_bytes())),
+            independent = len(gzip_mod.compress(first.read_bytes())) + len(
+                gzip_mod.compress(second.read_bytes())
             )
+            self.assertEqual(_gzip_combined_size([first, second]), independent)
+            buf = io.BytesIO()
+            with gzip_mod.GzipFile(fileobj=buf, mode="wb", mtime=0) as handle:
+                handle.write(first.read_bytes())
+                handle.write(second.read_bytes())
+            self.assertNotEqual(len(buf.getvalue()), independent)
+
+    def test_parquet_kind_exact_name_longest_match_and_pending_excluded(self):
+        self.assertEqual(_parquet_kind("stock_daily.parquet"), "stock_daily")
+        self.assertEqual(_parquet_kind("etf_daily_2020_SSE.parquet"), "etf_daily")
+        self.assertEqual(_parquet_kind("etf_adj_2020_SSE.parquet"), "etf_adj")
+        self.assertNotEqual(_parquet_kind("etf_adj_2020_SSE.parquet"), "etf_daily")
+        self.assertEqual(_parquet_kind("stock_dividend_2020.parquet"), "stock_dividend")
+        self.assertIsNone(_parquet_kind("stock_dividend_pending_2020.parquet"))
+        self.assertIsNone(_parquet_kind("notes.txt"))
 
 
 if __name__ == "__main__":
