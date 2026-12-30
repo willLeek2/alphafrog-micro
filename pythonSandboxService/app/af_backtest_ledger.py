@@ -6,7 +6,6 @@ import atexit
 import csv
 import gzip
 import hashlib
-import io
 import json
 import os
 import sys
@@ -134,7 +133,7 @@ def _parquet_kind(filename: str) -> Optional[str]:
         return None
     matched: Optional[str] = None
     for kind in EXPORT_KINDS:
-        if filename.startswith(kind + "_"):
+        if filename == ("%s.parquet" % kind) or filename.startswith(kind + "_"):
             if matched is None or len(kind) > len(matched):
                 matched = kind
     return matched
@@ -181,11 +180,7 @@ def _process_atexit() -> None:
 
 
 def _gzip_combined_size(files: Sequence[Path]) -> int:
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-        for path in sorted(files, key=lambda item: item.name):
-            gz.write(path.read_bytes())
-    return len(buf.getvalue())
+    return sum(len(gzip.compress(path.read_bytes())) for path in files)
 
 
 def _assert_artifact_size_limits(artifact_dir: Path, written: Sequence[Path]) -> None:
@@ -244,22 +239,38 @@ class BacktestLedger:
         for item in self._initial.get("otcPositions") or []:
             ts_code = str(item["tsCode"])
             self._otc[ts_code] = self._otc.get(ts_code, Decimal("0")) + Decimal(str(item["qty"]))
-        self._cash_flows = list(self._initial.get("cashFlows") or [])
+        self._cash_flows = []
+        for flow in self._initial.get("cashFlows") or []:
+            raw_date = flow.get("date") or flow.get("flow_date")
+            if raw_date is None or str(raw_date).strip() == "":
+                continue
+            flow_date = _as_iso(str(raw_date))
+            if self._start <= flow_date <= self._end:
+                self._cash_flows.append(flow)
         self._bought_today: Dict[str, int] = {}
         self._trades: List[Dict[str, Any]] = []
+        self._corporate_actions: List[Dict[str, Any]] = []
         self._opened_days: set[str] = set()
         self._close_recorded: set[str] = set()
         self._exported = False
         self._aborted = False
         self._instantiated = True
+        self._duck = None
+        self._ohlc_by_code: Dict[str, List[Dict[str, Any]]] = {}
+        self._nav_by_code: Dict[str, List[Dict[str, Any]]] = {}
+        self._limit_by_code: Dict[str, List[Dict[str, Any]]] = {}
+        self._dividends_by_ex_date: Dict[str, List[Dict[str, Any]]] = {}
         self._bar_cache: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}
         self._limit_cache: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}
+        self._ensure_duck()
         self._trading_days = self._load_trading_days()
         window = [day for day in self._trading_days if self._start <= day <= self._end]
         if not window:
             raise RuntimeError(
                 "交易日历里没有 startDate=%s 到 endDate=%s 之间的开市日" % (self._start, self._end)
             )
+        self._window_days = list(window)
+        self._preload_dividends()
         listed_mv = self._listed_market_value(self._start, initial=True)
         otc_mv = self._otc_market_value(self._start, initial=True)
         self._initial_asset = _money(self._cash + listed_mv + otc_mv)
@@ -303,20 +314,49 @@ class BacktestLedger:
             raise FileNotFoundError("第一号数据集 00_backtest_initial_state.json 未出现在 paths_dataset.csv")
         return dataset1, parquet_by_kind
 
+    def _ensure_duck(self) -> None:
+        if self._duck is None:
+            import duckdb
+
+            self._duck = duckdb.connect()
+
+    def _date_bound(self, kind: str) -> Tuple[str, List[Any]]:
+        end_ymd = _as_ymd(self._end)
+        if kind in ("stock_daily", "etf_daily", "etf_adj", "stk_limit"):
+            return " AND trade_date <= ?", [end_ymd]
+        if kind == "fund_nav":
+            return " AND nav_date <= ?", [end_ymd]
+        if kind == "stock_dividend":
+            return " AND ex_date <= ?", [end_ymd]
+        return "", []
+
     def _query(self, kind: str, where_sql: str, params: List[Any]) -> List[Dict[str, Any]]:
         paths = [path for path in self._parquet_by_kind.get(kind, []) if path.is_file()]
         if not paths:
             return []
-        import duckdb
+        self._ensure_duck()
+        bound_sql, bound_params = self._date_bound(kind)
+        sql = "SELECT * FROM read_parquet(?, union_by_name=true) WHERE " + where_sql + bound_sql
+        cursor = self._duck.execute(sql, [[str(path) for path in paths]] + list(params) + bound_params)
+        columns = [item[0] for item in cursor.description]
+        rows = []
+        for tup in cursor.fetchall():
+            rows.append(dict(zip(columns, tup)))
+        return rows
 
-        sql = "SELECT * FROM read_parquet(?, union_by_name=true) WHERE " + where_sql
-        with duckdb.connect() as con:
-            cursor = con.execute(sql, [ [str(path) for path in paths] ] + params)
-            columns = [item[0] for item in cursor.description]
-            rows = []
-            for tup in cursor.fetchall():
-                rows.append(dict(zip(columns, tup)))
-            return rows
+    def _preload_dividends(self) -> None:
+        rows = self._query(
+            "stock_dividend",
+            "div_proc = ? AND ex_date BETWEEN ? AND ?",
+            ["实施", _as_ymd(self._start), _as_ymd(self._end)],
+        )
+        by_ex: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            raw = row.get("ex_date")
+            if raw is None:
+                continue
+            by_ex.setdefault(_as_iso(str(raw)), []).append(row)
+        self._dividends_by_ex_date = by_ex
 
     def _load_trading_days(self) -> List[str]:
         rows = self._query("trade_calendar", "1=1", [])
@@ -370,15 +410,38 @@ class BacktestLedger:
         return None if best is None else best[1]
 
     def _ohlc_rows_for(self, ts_code: str) -> List[Dict[str, Any]]:
+        cached = self._ohlc_by_code.get(ts_code)
+        if cached is not None:
+            return cached
         rows = self._query("stock_daily", "ts_code = ?", [ts_code])
         rows.extend(self._query("etf_daily", "ts_code = ?", [ts_code]))
+        self._ohlc_by_code[ts_code] = rows
+        return rows
+
+    def _nav_rows_for(self, ts_code: str) -> List[Dict[str, Any]]:
+        cached = self._nav_by_code.get(ts_code)
+        if cached is not None:
+            return cached
+        rows = self._query("fund_nav", "ts_code = ?", [ts_code])
+        self._nav_by_code[ts_code] = rows
+        return rows
+
+    def _limit_rows_for(self, ts_code: str) -> List[Dict[str, Any]]:
+        cached = self._limit_by_code.get(ts_code)
+        if cached is not None:
+            return cached
+        rows = self._query("stk_limit", "ts_code = ?", [ts_code])
+        self._limit_by_code[ts_code] = rows
         return rows
 
     def _listed_unit_price(self, ts_code: str, as_of: str, *, initial: bool) -> Decimal:
         rows = self._ohlc_rows_for(ts_code)
         usable = []
         for row in rows:
-            if _decimal_or_none(row.get("close")) is None:
+            if not _is_true(row.get("has_ohlc")):
+                continue
+            close = _decimal_or_none(row.get("close"))
+            if close is None or close <= 0:
                 continue
             usable.append(row)
         if initial:
@@ -400,7 +463,7 @@ class BacktestLedger:
         return price
 
     def _otc_unit_nav(self, ts_code: str, as_of: str, *, initial: bool) -> Decimal:
-        rows = self._query("fund_nav", "ts_code = ?", [ts_code])
+        rows = self._nav_rows_for(ts_code)
         if initial:
             nav = self._pick_initial_price(rows, "nav_date", "unit_nav", as_of)
         else:
@@ -434,10 +497,10 @@ class BacktestLedger:
             return self._bar_cache[key]
         ymd = _as_ymd(iso_date)
         bar = None
-        for kind in ("stock_daily", "etf_daily"):
-            rows = self._query(kind, "ts_code = ? AND trade_date = ?", [ts_code, ymd])
-            if rows:
-                bar = rows[0]
+        for row in self._ohlc_rows_for(ts_code):
+            raw = row.get("trade_date")
+            if raw is not None and _as_ymd(str(raw)) == ymd:
+                bar = row
                 break
         self._bar_cache[key] = bar
         return bar
@@ -446,13 +509,18 @@ class BacktestLedger:
         key = (ts_code, iso_date)
         if key in self._limit_cache:
             return self._limit_cache[key]
-        rows = self._query("stk_limit", "ts_code = ? AND trade_date = ?", [ts_code, _as_ymd(iso_date)])
-        row = rows[0] if rows else None
+        ymd = _as_ymd(iso_date)
+        row = None
+        for item in self._limit_rows_for(ts_code):
+            raw = item.get("trade_date")
+            if raw is not None and _as_ymd(str(raw)) == ymd:
+                row = item
+                break
         self._limit_cache[key] = row
         return row
 
     def _next_open_day(self, iso_date: str) -> Optional[str]:
-        for day in self._trading_days:
+        for day in self._window_days:
             if day > iso_date:
                 return day
         return None
@@ -461,8 +529,11 @@ class BacktestLedger:
         if mode == "hl_avg":
             return (Decimal(str(bar["high"])) + Decimal(str(bar["low"]))) / Decimal(2)
         if mode == "vwap":
-            vol = Decimal(str(bar["vol"]))
-            return Decimal(str(bar["amount"])) * Decimal(10) / vol
+            vol = _decimal_or_none(bar.get("vol"))
+            amount = _decimal_or_none(bar.get("amount"))
+            if vol is None or vol <= 0 or amount is None or amount <= 0:
+                return (Decimal(str(bar["high"])) + Decimal(str(bar["low"]))) / Decimal(2)
+            return amount * Decimal(10) / vol
         if mode == "open":
             return Decimal(str(bar["open"]))
         if mode == "close":
@@ -514,6 +585,8 @@ class BacktestLedger:
 
     def advance_to(self, date: str) -> None:
         target = _as_iso(date)
+        if target < self._start or target > self._end:
+            raise ValueError("推进日期必须落在回测开始日与结束日之间：%s" % target)
         if target < self._current:
             raise ValueError("日期只能向前推进: %s < %s" % (target, self._current))
         self._walk_to(target)
@@ -538,7 +611,7 @@ class BacktestLedger:
         return _money(self._cash + self._listed_market_value(self._current) + self._otc_market_value(self._current))
 
     def get_trading_days(self) -> list[str]:
-        return list(self._trading_days)
+        return list(self._window_days)
 
     def load_market_bars(self, ts_codes, start, end, columns=None):
         if isinstance(ts_codes, str):
@@ -564,11 +637,11 @@ class BacktestLedger:
                 close = _decimal_or_none(item.get("close"))
                 adj = _decimal_or_none(item.get("adj_factor"))
                 if close is not None and adj is not None:
-                    item["adj_close"] = close * adj
-            if columns is not None:
-                item = {key: item[key] for key in columns if key in item}
+                    item["adj_close"] = float(close * adj)
             out.append(item)
-        out.sort(key=lambda row: (str(row.get("trade_date") or ""), str(row.get("ts_code") or "")))
+        out.sort(key=lambda row: (str(row.get("ts_code") or ""), str(row.get("trade_date") or "")))
+        if columns is not None:
+            out = [{key: item[key] for key in columns if key in item} for item in out]
         return out
 
     def buy(self, ts_code: str, qty: int, *, date: str | None = None) -> TradeResult:
@@ -582,15 +655,29 @@ class BacktestLedger:
         target = _as_iso(date) if date else self._current
         if target < self._current:
             raise ValueError("日期只能向前推进: %s < %s" % (target, self._current))
-        if target not in self._trading_days:
+        if target < self._start or target > self._end:
+            raise ValueError("成交日期必须落在回测开始日与结束日之间：%s" % target)
+        if target not in self._window_days:
             raise ValueError("不是交易日历中的开市日，不能成交：%s" % target)
         self._walk_to(target)
         if _is_unsupported_exchange(ts_code):
             return TradeResult(False, skip_reason="UNSUPPORTED_EXCHANGE")
         self._check_lot_or_abort(side, ts_code, qty)
-        price, skip = self._resolve_trade_price(ts_code, target, side)
-        if skip:
-            return TradeResult(False, skip_reason=skip)
+        fill_day = target
+        if self._price_mode == "next_open":
+            next_day = self._next_open_day(target)
+            next_bar = self._fetch_bar(ts_code, next_day) if next_day else None
+            if next_day is None or next_bar is None:
+                return TradeResult(False, skip_reason="NEXT_OPEN_UNAVAILABLE")
+            price = self._bar_price(next_bar, "open")
+            skip = self._halt_or_limit(ts_code, next_day, side, price)
+            if skip:
+                return TradeResult(False, skip_reason=skip)
+            fill_day = next_day
+        else:
+            price, skip = self._resolve_trade_price(ts_code, target, side)
+            if skip:
+                return TradeResult(False, skip_reason=skip)
         assert price is not None
         commission = (
             _money(price * Decimal(qty) * self._commission_rate)
@@ -601,13 +688,18 @@ class BacktestLedger:
             cost = _money(price * Decimal(qty) + commission)
             if cost > self._cash:
                 return TradeResult(False, skip_reason="INSUFFICIENT_CASH")
-            self._cash = _money(self._cash - cost)
-            self._listed[ts_code] = self._listed.get(ts_code, 0) + qty
-            self._bought_today[ts_code] = self._bought_today.get(ts_code, 0) + qty
         else:
             available = self.get_available_qty(ts_code)
             if qty > available:
                 return TradeResult(False, skip_reason="INSUFFICIENT_QTY")
+        if fill_day != self._current:
+            self._walk_to(fill_day)
+        if side == "BUY":
+            cost = _money(price * Decimal(qty) + commission)
+            self._cash = _money(self._cash - cost)
+            self._listed[ts_code] = self._listed.get(ts_code, 0) + qty
+            self._bought_today[ts_code] = self._bought_today.get(ts_code, 0) + qty
+        else:
             proceeds = _money(price * Decimal(qty) - commission)
             self._cash = _money(self._cash + proceeds)
             remain = self._listed.get(ts_code, 0) - qty
@@ -617,7 +709,7 @@ class BacktestLedger:
                 self._listed.pop(ts_code, None)
         self._trades.append(
             {
-                "date": target,
+                "date": fill_day,
                 "tsCode": ts_code,
                 "side": side,
                 "qty": qty,
@@ -725,7 +817,11 @@ class BacktestLedger:
             "integritySha256": integrity,
             **digest_obj,
         }
-        trades_doc = {"schemaVersion": "1", "trades": self._trades}
+        trades_doc = {
+            "schemaVersion": "1",
+            "trades": self._trades,
+            "corporateActions": self._corporate_actions,
+        }
         self._write_artifact_files(
             {
                 "规则分仓回测汇总.json": json.dumps(summary, ensure_ascii=False, separators=(",", ":")),
@@ -753,7 +849,7 @@ class BacktestLedger:
             raise
 
     def _walk_to(self, until: str) -> None:
-        days = [day for day in self._trading_days if self._start <= day <= until]
+        days = [day for day in self._window_days if day <= until]
         for day in days:
             if self._current in self._opened_days and self._current < day and self._current not in self._close_recorded:
                 self._record_close(self._current)
@@ -773,6 +869,11 @@ class BacktestLedger:
             flow_date = _as_iso(str(flow.get("date") or flow.get("flow_date") or ""))
             if flow_date <= day:
                 amount = _money(flow.get("amount") or 0)
+                if self._cash + amount < 0:
+                    raise ValueError(
+                        "现金流转出后现金不能为负：日期 %s，金额 %s，当前现金 %s"
+                        % (flow_date, _money_text(amount), _money_text(self._cash))
+                    )
                 self._cash = _money(self._cash + amount)
                 self._external_cf_today = _money(self._external_cf_today + amount)
             else:
@@ -782,13 +883,7 @@ class BacktestLedger:
     def _apply_dividends(self, day: str) -> None:
         if not self._listed:
             return
-        codes = list(self._listed.keys())
-        placeholders = ",".join(["?"] * len(codes))
-        rows = self._query(
-            "stock_dividend",
-            "ts_code IN (%s) AND div_proc = ? AND ex_date = ?" % placeholders,
-            list(codes) + ["实施", _as_ymd(day)],
-        )
+        rows = self._dividends_by_ex_date.get(day) or []
         seen = set()
         for row in rows:
             ts_code = str(row.get("ts_code") or "")
@@ -809,7 +904,7 @@ class BacktestLedger:
                 added = int((Decimal(qty) * stk_div).to_integral_value(rounding=ROUND_DOWN))
                 if added > 0:
                     self._listed[ts_code] = self._listed.get(ts_code, 0) + added
-                    self._trades.append(
+                    self._corporate_actions.append(
                         {
                             "date": day,
                             "tsCode": ts_code,
@@ -826,13 +921,15 @@ class BacktestLedger:
             if cash_ps is not None and cash_ps != 0:
                 cash_amount = _money(Decimal(qty) * cash_ps)
                 self._cash = _money(self._cash + cash_amount)
-                self._trades.append(
+                self._corporate_actions.append(
                     {
                         "date": day,
                         "tsCode": ts_code,
                         "side": "CASH_DIV",
                         "qty": qty,
-                        "price": _money_text(cash_ps),
+                        "cash_ps": _rate_text(cash_ps),
+                        "amount": _money_text(cash_amount),
+                        "price": _rate_text(cash_ps),
                         "commission": "0.00",
                         "note": "",
                     }
@@ -843,7 +940,7 @@ class BacktestLedger:
             return
         v_close = self.get_total_value()
         denom = self._v_prev + self._external_cf_today
-        if denom == 0:
+        if denom <= 0:
             r_t = Decimal("0")
         else:
             r_t = v_close / denom - 1

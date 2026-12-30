@@ -56,8 +56,10 @@ def _write_paths_csv(root: Path, files: list[tuple[Path, str]]) -> Path:
 
 def _calendar_sql() -> str:
     return """
-    SELECT 'SSE'::VARCHAR AS exchange, '20200102'::VARCHAR AS cal_date, TRUE AS is_open,
-           '20191231'::VARCHAR AS pre_trade_date
+    SELECT 'SSE'::VARCHAR AS exchange, '20191231'::VARCHAR AS cal_date, TRUE AS is_open,
+           '20191230'::VARCHAR AS pre_trade_date
+    UNION ALL SELECT 'SZSE', '20191231', TRUE, '20191230'
+    UNION ALL SELECT 'SSE', '20200102', TRUE, '20191231'
     UNION ALL SELECT 'SZSE', '20200102', TRUE, '20191231'
     UNION ALL SELECT 'SSE', '20200103', TRUE, '20200102'
     UNION ALL SELECT 'SZSE', '20200103', TRUE, '20200102'
@@ -66,6 +68,8 @@ def _calendar_sql() -> str:
     UNION ALL SELECT 'SSE', '20200105', FALSE, '20200103'
     UNION ALL SELECT 'SSE', '20200106', TRUE, '20200103'
     UNION ALL SELECT 'SZSE', '20200106', TRUE, '20200103'
+    UNION ALL SELECT 'SSE', '20200107', TRUE, '20200106'
+    UNION ALL SELECT 'SZSE', '20200107', TRUE, '20200106'
     """
 
 
@@ -235,8 +239,10 @@ class BacktestLedgerParquetTest(unittest.TestCase):
             self.assertNotEqual(rows[0]["from_ts_code"], rows[0]["dataset_file_path"])
             with open_ledger(csv_path, artifacts) as ledger:
                 self.assertEqual(ledger._dataset1_path, dataset)
-                self.assertTrue(ledger.get_trading_days())
-                self.assertEqual(ledger.get_trading_days()[0], "2020-01-02")
+                self.assertEqual(
+                    ledger.get_trading_days(),
+                    ["2020-01-02", "2020-01-03", "2020-01-06"],
+                )
 
     def test_seven_price_modes_including_vwap_amount_times_ten_over_vol(self):
         expected = {
@@ -325,14 +331,16 @@ class BacktestLedgerParquetTest(unittest.TestCase):
             )
             with open_ledger(csv_path, artifacts) as ledger:
                 ledger.export()
-            trades = json.loads((artifacts / "规则分仓完整交易记录.json").read_text(encoding="utf-8"))["trades"]
-            sides = {item["side"]: item for item in trades}
+            payload = json.loads((artifacts / "规则分仓完整交易记录.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["trades"], [])
+            sides = {item["side"]: item for item in payload["corporateActions"]}
             self.assertEqual(sides["STK_DIV"]["qty"], 200)
             self.assertEqual(sides["CASH_DIV"]["qty"], 1000)
-            self.assertEqual(sides["CASH_DIV"]["price"], "0.15")
+            self.assertEqual(sides["CASH_DIV"]["price"], "0.150000")
             summary = json.loads((artifacts / "规则分仓回测汇总.json").read_text(encoding="utf-8"))
             # 1000 * 0.15 = 150.00；若错误地再除以 10，现金只会多 15.00。
             self.assertEqual(summary["endingCash"], "100150.00")
+            self.assertEqual(summary["tradeCount"], 0)
             self.assertEqual(sides["STK_DIV"]["qty"] + 1000, 1200)
 
     def test_bse_prefixes_and_otc_of_are_rejected_and_of_stays_otc(self):
@@ -539,6 +547,168 @@ class BacktestLedgerParquetTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 2)
             self.assertEqual(proc.returncode, 1)
+
+    def test_window_days_clip_and_next_open_settles_on_fill_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp), {"endDate": "2020-01-03"})
+            with open_ledger(csv_path, artifacts) as ledger:
+                self.assertEqual(ledger.get_trading_days(), ["2020-01-02", "2020-01-03"])
+                with self.assertRaises(ValueError) as before_start:
+                    ledger.advance_to("2019-12-31")
+                self.assertIn("开始日与结束日", str(before_start.exception))
+                with self.assertRaises(ValueError) as after_end:
+                    ledger.buy("600000.SH", 100, date="2020-01-06")
+                self.assertIn("开始日与结束日", str(after_end.exception))
+                ledger.set_price_mode("next_open")
+                last = ledger.buy("600000.SH", 100, date="2020-01-03")
+                self.assertFalse(last.executed)
+                self.assertEqual(last.skip_reason, "NEXT_OPEN_UNAVAILABLE")
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp))
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.set_price_mode("next_open")
+                bought = ledger.buy("600000.SH", 100, date="2020-01-02")
+                self.assertTrue(bought.executed, bought.skip_reason)
+                self.assertEqual(bought.price, Decimal("11"))
+                self.assertEqual(ledger._current, "2020-01-03")
+                self.assertEqual(ledger._trades[0]["date"], "2020-01-03")
+                self.assertEqual(ledger.get_available_qty("600000.SH"), 0)
+                same_fill_day = ledger.sell("600000.SH", 100, date="2020-01-03")
+                self.assertFalse(same_fill_day.executed)
+                self.assertEqual(same_fill_day.skip_reason, "INSUFFICIENT_QTY")
+                ledger.set_price_mode("close")
+                later = ledger.sell("600000.SH", 100, date="2020-01-06")
+                self.assertTrue(later.executed, later.skip_reason)
+
+    def test_duckdb_connection_reused_and_kind_parquet_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, artifacts, _ = build_world(root)
+            plain = root / "stock_daily.parquet"
+            import shutil
+
+            shutil.copy(root / "stock_daily_2020_SSE_Q1_202001.parquet", plain)
+            with csv_path.open("a", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle,
+                    fieldnames=["agent_run_dataset_id", "dataset_file_path", "from_ts_code"],
+                )
+                writer.writerow(
+                    {
+                        "agent_run_dataset_id": "99",
+                        "dataset_file_path": str(plain),
+                        "from_ts_code": "UNCERTAIN",
+                    }
+                )
+            with open_ledger(csv_path, artifacts) as ledger:
+                first = ledger._duck
+                bars = ledger.load_market_bars(["600000.SH", "510300.SH"], "2019-12-31", "2020-01-02")
+                self.assertIs(ledger._duck, first)
+                ledger._ohlc_rows_for("600000.SH")
+                ledger._nav_rows_for("000001.OF")
+                self.assertIn("600000.SH", ledger._ohlc_by_code)
+                self.assertIn("000001.OF", ledger._nav_by_code)
+                self.assertIs(ledger._duck, first)
+                self.assertTrue(any(row.get("ts_code") == "510300.SH" for row in bars))
+                self.assertLessEqual(
+                    [str(row.get("ts_code")) for row in bars],
+                    sorted(str(row.get("ts_code")) for row in bars),
+                )
+                etf = [row for row in bars if row.get("ts_code") == "510300.SH"]
+                self.assertTrue(etf)
+                self.assertIsInstance(etf[-1]["adj_close"], float)
+                self.assertIn("stock_daily.parquet", [path.name for path in ledger._parquet_by_kind["stock_daily"]])
+                self.assertTrue(ledger._parquet_by_kind["etf_adj"])
+
+    def test_halt_zero_close_skipped_and_vwap_falls_back_to_hl_avg(self):
+        halt_zero_sql = """
+        SELECT '600000.SH'::VARCHAR AS ts_code, 'stock'::VARCHAR AS symbol_type,
+               '20191231'::VARCHAR AS trade_date, 10.0 AS open, 10.0 AS high, 10.0 AS low, 10.0 AS close,
+               10.0 AS pre_close, 0.0 AS change, 0.0 AS pct_chg, 100.0 AS vol, 100.0 AS amount,
+               1.0 AS adj_factor, TRUE AS has_ohlc
+        UNION ALL SELECT '600000.SH', 'stock', '20200102', 10.0, 14.0, 6.0, 12.0, 10.0, 2.0, 20.0, 100.0, 500.0, 1.0, TRUE
+        UNION ALL SELECT '600000.SH', 'stock', '20200103', 0.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 1.0, TRUE
+        UNION ALL SELECT '600000.SH', 'stock', '20200106', 12.0, 12.0, 8.0, 10.0, 12.0, -2.0, -16.67, 100.0, 100.0, 1.0, TRUE
+        """
+        vwap_sql = """
+        SELECT '600000.SH'::VARCHAR AS ts_code, 'stock'::VARCHAR AS symbol_type,
+               '20191231'::VARCHAR AS trade_date, 10.0 AS open, 10.0 AS high, 10.0 AS low, 10.0 AS close,
+               10.0 AS pre_close, 0.0 AS change, 0.0 AS pct_chg, 100.0 AS vol, 100.0 AS amount,
+               1.0 AS adj_factor, TRUE AS has_ohlc
+        UNION ALL SELECT '600000.SH', 'stock', '20200102', 10.0, 14.0, 6.0, 12.0, 10.0, 2.0, 20.0, 0.0, 0.0, 1.0, TRUE
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, artifacts, _ = build_world(
+                root,
+                {"cash": "0.00", "listedPositions": [{"tsCode": "600000.SH", "qty": 100}]},
+            )
+            _copy_parquet(root / "stock_daily_2020_SSE_Q1_202001.parquet", halt_zero_sql)
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.advance_to("2020-01-03")
+                self.assertEqual(ledger._listed_unit_price("600000.SH", "2020-01-03", initial=False), Decimal("12"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, artifacts, _ = build_world(root)
+            _copy_parquet(root / "stock_daily_2020_SSE_Q1_202001.parquet", vwap_sql)
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.set_price_mode("vwap")
+                result = ledger.buy("600000.SH", 100, date="2020-01-02")
+                self.assertTrue(result.executed, result.skip_reason)
+                self.assertEqual(result.price, Decimal("10"))
+
+    def test_cashflow_window_overdraft_and_nonpositive_denom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(
+                Path(tmp),
+                {
+                    "cash": "100000.00",
+                    "cashFlows": [
+                        {"date": "2019-12-31", "amount": "9999.00"},
+                        {"date": "2020-01-02", "amount": "500.00"},
+                        {"date": "2020-01-07", "amount": "888.00"},
+                    ],
+                },
+            )
+            with open_ledger(csv_path, artifacts) as ledger:
+                self.assertEqual(ledger.get_cash(), Decimal("100500.00"))
+                ledger.export()
+            summary = json.loads((artifacts / "规则分仓回测汇总.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["endingCash"], "100500.00")
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(
+                Path(tmp),
+                {"cash": "100.00", "cashFlows": [{"date": "2020-01-02", "amount": "-200.00"}]},
+            )
+            with self.assertRaises(ValueError) as caught:
+                with open_ledger(csv_path, artifacts) as ledger:
+                    pass
+            self.assertIn("现金不能为负", str(caught.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp), {"cash": "100000.00"})
+            with open_ledger(csv_path, artifacts) as ledger:
+                before = ledger._twr_nav
+                ledger._v_prev = Decimal("0")
+                ledger._external_cf_today = Decimal("-1")
+                ledger._close_recorded.discard(ledger._current)
+                ledger._record_close(ledger._current)
+                self.assertEqual(ledger._twr_nav, before)
+
+    def test_gzip_size_is_sum_of_independent_file_compressions(self):
+        import gzip as gzip_mod
+
+        from app.af_backtest_ledger import _gzip_combined_size
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "a.json"
+            second = root / "b.json"
+            first.write_bytes(b"alpha-alpha-alpha")
+            second.write_bytes(b"beta-beta-beta-beta")
+            self.assertEqual(
+                _gzip_combined_size([first, second]),
+                len(gzip_mod.compress(first.read_bytes())) + len(gzip_mod.compress(second.read_bytes())),
+            )
 
 
 if __name__ == "__main__":
