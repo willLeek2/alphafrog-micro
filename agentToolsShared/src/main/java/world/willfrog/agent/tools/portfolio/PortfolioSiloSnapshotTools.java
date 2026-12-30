@@ -70,7 +70,10 @@ public class PortfolioSiloSnapshotTools {
             return fail("SNAPSHOT_DATE_INVALID", invalid.getMessage(), Map.of("date", nvl(date)));
         }
         if (portfolioDubboService == null) {
-            return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合服务未装配", Map.of());
+            log.warn("组合分仓快照下游不可用 portfolioId={} silo={} asOfDate={} summary={}",
+                    id, wantedSiloOrEmpty(silo), nvl(normalizedDate), "组合服务未装配");
+            return fail("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", "组合服务未装配",
+                    Map.of("portfolioId", id, "silo", wantedSiloOrEmpty(silo), "asOfDate", nvl(normalizedDate)));
         }
         PortfolioMessage portfolio;
         try {
@@ -189,31 +192,45 @@ public class PortfolioSiloSnapshotTools {
         }
     }
 
-    private String failGetPortfolio(RuntimeException failure, Long portfolioId, String silo, String date) {
-        if (isBizNotFound(failure)) {
-            return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合不存在或无权读取",
-                    Map.of("portfolioId", portfolioId));
-        }
-        log.warn("组合分仓快照下游不可用 portfolioId={} silo={} date={} summary={}",
-                portfolioId, silo, date, exceptionSummary(failure));
-        return fail("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", "组合服务暂时不可用",
-                Map.of("portfolioId", portfolioId, "silo", silo, "date", date));
-    }
-
-    private String failListSilos(RuntimeException failure, Long portfolioId, String silo, String date) {
-        if (isBizNotFound(failure)) {
-            return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合不存在或无权读取",
-                    Map.of("portfolioId", portfolioId));
-        }
-        log.warn("组合分仓快照下游不可用 portfolioId={} silo={} date={} summary={}",
-                portfolioId, silo, date, exceptionSummary(failure));
-        return fail("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", "组合服务暂时不可用",
-                Map.of("portfolioId", portfolioId, "silo", silo, "date", date));
-    }
-
-    private static boolean isBizNotFound(RuntimeException failure) {
+    private String failGetPortfolio(RuntimeException failure, Long portfolioId, String silo, String asOfDate) {
         String[] payload = PortfolioRpcMarkers.parseBizPayload(failure.getMessage());
-        return payload != null && "404".equals(payload[0]);
+        if (payload != null && "404".equals(payload[0])) {
+            return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合不存在或无权读取",
+                    Map.of("portfolioId", portfolioId));
+        }
+        return failDownstreamUnavailable(failure, portfolioId, silo, asOfDate);
+    }
+
+    private String failListSilos(RuntimeException failure, Long portfolioId, String silo, String asOfDate) {
+        String[] payload = PortfolioRpcMarkers.parseBizPayload(failure.getMessage());
+        if (payload != null && "404".equals(payload[0])) {
+            return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合不存在或无权读取",
+                    Map.of("portfolioId", portfolioId));
+        }
+        if (is4xxBiz(payload)) {
+            return fail("SNAPSHOT_DATE_NO_VALUATION", "该日期没有估值结果",
+                    Map.of("portfolioId", portfolioId, "date", nvl(asOfDate)));
+        }
+        return failDownstreamUnavailable(failure, portfolioId, silo, asOfDate);
+    }
+
+    private String failDownstreamUnavailable(RuntimeException failure, Long portfolioId, String silo, String asOfDate) {
+        log.warn("组合分仓快照下游不可用 portfolioId={} silo={} asOfDate={} summary={}",
+                portfolioId, silo, asOfDate, exceptionSummary(failure));
+        return fail("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", "组合服务暂时不可用",
+                Map.of("portfolioId", portfolioId, "silo", silo, "asOfDate", nvl(asOfDate)));
+    }
+
+    private static boolean is4xxBiz(String[] payload) {
+        if (payload == null || payload[0] == null || payload[0].isBlank()) {
+            return false;
+        }
+        try {
+            int code = Integer.parseInt(payload[0]);
+            return code >= 400 && code < 500;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
     }
 
     private static String wantedSiloOrEmpty(String silo) {

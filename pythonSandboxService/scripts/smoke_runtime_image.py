@@ -48,7 +48,7 @@ EXPECTED_API_VERSION = "1.0"
 PLATFORM_DIR = "/opt/alphafrog/sandbox-platform"
 PLATFORM_MANIFEST_PATH = "/opt/alphafrog/build/platform-scripts.json"
 
-# 七个预装平台脚本：装载器两个在顶层，包装器五个在 app/ 子目录。
+# 八个预装平台脚本：装载器两个和规则分仓回测记账辅助库在顶层，包装器五个在 app/ 子目录。
 # 与 app/platform_manifest.py 的 PLATFORM_SCRIPT_NAMES 保持一致。
 PLATFORM_SCRIPT_NAMES: Tuple[str, ...] = (
     "af_dataset_loader.py",

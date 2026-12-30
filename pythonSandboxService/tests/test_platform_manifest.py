@@ -23,7 +23,7 @@ from pathlib import Path
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
 PLATFORM_MANIFEST_SCRIPT = SERVICE_ROOT / "app" / "platform_manifest.py"
 
-# 与 app/platform_manifest.py 保持一致的七件套（测试钉住这份名单本身）。
+# 与 app/platform_manifest.py 保持一致的八件套（测试钉住这份名单本身）。
 EXPECTED_NAMES = frozenset(
     {
         "af_dataset_loader.py",
@@ -39,7 +39,7 @@ EXPECTED_NAMES = frozenset(
 
 
 def _write_platform_layout(root: Path, *, payload: bytes = b"content") -> None:
-    """在 root 下物化「服务仓库平铺」布局：七个文件全部直接在 root 里。"""
+    """在 root 下物化「服务仓库平铺」布局：八个文件全部直接在 root 里。"""
     root.mkdir(parents=True, exist_ok=True)
     for name in EXPECTED_NAMES:
         (root / name).write_bytes(payload + name.encode("utf-8"))
@@ -88,7 +88,7 @@ class NormalizePackageNameTest(unittest.TestCase):
 
 
 class PlatformScriptsManifestTest(unittest.TestCase):
-    def test_manifest_lists_exactly_the_seven_platform_scripts(self):
+    def test_manifest_lists_exactly_the_eight_platform_scripts(self):
         from app.platform_manifest import (
             PLATFORM_SCRIPT_NAMES,
             platform_scripts_manifest,
@@ -96,7 +96,7 @@ class PlatformScriptsManifestTest(unittest.TestCase):
 
         self.assertEqual(8, len(PLATFORM_SCRIPT_NAMES))
         self.assertEqual(EXPECTED_NAMES, set(PLATFORM_SCRIPT_NAMES))
-        # 真实服务仓库本身就是一份平铺布局：清单必须完整覆盖七个文件。
+        # 真实服务仓库本身就是一份平铺布局：清单必须完整覆盖八个文件。
         entries = platform_scripts_manifest(SERVICE_ROOT / "app")
         self.assertEqual(
             sorted(EXPECTED_NAMES), [entry["name"] for entry in entries]

@@ -411,6 +411,37 @@ class LangchainFollowUpServiceTest {
         return run;
     }
 
+    @Test
+    void backtestFollowUpWithoutExecutePythonRejectsBeforeAdmissionWrite() {
+        UserCapabilities noPython = UserCapabilities.builder()
+                .roleKey("info_collection")
+                .allowedTools(List.of("searchWeb"))
+                .deniedTools(List.of("executePython"))
+                .build();
+        when(userCapabilityResolver.resolve(nullable(User.class))).thenReturn(noPython);
+        AgentRun completed = run(AgentRunStatus.COMPLETED);
+        completed.setExt("{\"context_json\":\"{\\\"scenario\\\":\\\"portfolio_rule_backtest\\\"}\"}");
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
+                .thenReturn(completed);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(completed);
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(completed);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                service.sendMessage(SendAgentMessageRequest.newBuilder()
+                        .setUserId("u1")
+                        .setRunId("r1")
+                        .setContent("follow up")
+                        .setDeploymentId("stable")
+                        .setDeploymentGenerationId(GENERATION)
+                        .build()));
+        assertTrue(thrown.getMessage().contains("executePython"));
+        verify(messageService, never()).createUserMessage(anyString(), anyString(), anyString());
+        verify(runMapper, never()).admitFollowUpForDeployment(
+                anyString(), anyString(), anyString(), anyString(), any());
+        verify(eventService, never()).refreshCapabilitySnapshot(anyString(), anyString(), any());
+        verify(eventService, never()).refreshCapabilitySnapshot(anyString(), anyString(), any(), any());
+    }
+
     private static UserCapabilities defaultCapabilities() {
         return new UserCapabilityResolver(new ObjectMapper(), null, true, "")
                 .resolve(new User());

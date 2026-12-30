@@ -884,6 +884,9 @@ public class LangchainLinearRunPipelineImpl {
         // 写入顺序：运行快照带可观测摘要 → 数据库终态 → Redis 控制状态 → 事件 → assistant 消息。
         // 这样前端先看到终态时，通常也能拿到完整答案和可观测摘要；assistant 消息最后写，
         // 是因为 follow-up 只应该引用已经确定落库的最终答案。
+        if (backtestArtifactsMissing(run)) {
+            return persistBacktestArtifactFailure(run, userGoal, result);
+        }
         attachBacktestStructuredAnswer(run, result);
         String snapshot = attachObservability(
                 runId, buildSnapshot(userGoal, result, AgentRunStatus.COMPLETED), AgentRunStatus.COMPLETED, null, null);
@@ -912,6 +915,9 @@ public class LangchainLinearRunPipelineImpl {
                                           LangchainWorkflowResult result) {
         String runId = run.getId();
         String userId = run.getUserId();
+        if (backtestArtifactsMissing(run)) {
+            return persistBacktestArtifactFailure(run, userGoal, result);
+        }
         attachBacktestStructuredAnswer(run, result);
         String snapshot = attachObservability(
                 runId, buildPartialSnapshot(userGoal, result), AgentRunStatus.PARTIAL, null,
@@ -1185,6 +1191,26 @@ public class LangchainLinearRunPipelineImpl {
         return writeJson(snapshot);
     }
 
+    private boolean backtestArtifactsMissing(AgentRun run) {
+        if (run == null || backtestLedgerArtifactValidator == null
+                || !BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper)) {
+            return false;
+        }
+        return !backtestLedgerArtifactValidator.validate(run).complete();
+    }
+
+    private boolean persistBacktestArtifactFailure(AgentRun run, String userGoal, LangchainWorkflowResult result) {
+        LangchainWorkflowResult failed = LangchainWorkflowResult.builder()
+                .success(false)
+                .failureReason("backtest_ledger_artifacts_missing_or_invalid")
+                .finalAnswer(result == null ? null : result.getFinalAnswer())
+                .plan(result == null ? null : result.getPlan())
+                .completedTodos(result == null ? null : result.getCompletedTodos())
+                .toolCallsUsed(result == null ? 0 : result.getToolCallsUsed())
+                .build();
+        return publishFailureInternal(run.getId(), run.getUserId(), userGoal, failed, null, "backtest_artifacts");
+    }
+
     private void attachBacktestStructuredAnswer(AgentRun run, LangchainWorkflowResult result) {
         if (result == null || result.getStructuredAnswer() != null) {
             return;
@@ -1201,8 +1227,8 @@ public class LangchainLinearRunPipelineImpl {
     }
 
     /**
-     * 运行收尾完成后写入规则分仓扩展字段：本次运行编号、结构化摘要和产物编号。
-     * 创建时写下的 {@code latestRunId} 与 {@code lastInput} 原样保留。写入失败只记日志，
+     * 运行收尾完成后写入规则分仓扩展字段：只写 {@code lastCompletedRunId}、结构化摘要和产物编号。
+     * 不改创建时写下的 {@code latestRunId} 与 {@code lastInput}。写入失败只记日志，
      * 不改已经落库的运行终态。
      */
     private void writeBacktestFinishPayload(AgentRun run, LangchainWorkflowResult result) {
@@ -1245,18 +1271,13 @@ public class LangchainLinearRunPipelineImpl {
                         run.getId(), portfolioId);
                 return;
             }
-            Map<String, Object> existing = readPayloadMap(discipline.getPayloadJson());
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("latestRunId", existing.getOrDefault("latestRunId", run.getId()));
-            if (existing.get("lastInput") != null) {
-                payload.put("lastInput", existing.get("lastInput"));
-            }
-            payload.put("lastCompletedRunId", run.getId());
             Map<String, Object> answer = result.getStructuredAnswer();
-            payload.put("structuredAnswer", answer);
-            payload.put("summaryArtifactId", answer.get("summaryArtifactId"));
-            payload.put("tradesArtifactId", answer.get("tradesArtifactId"));
-            payload.put("rejectionArtifactId", answer.get("rejectionArtifactId"));
+            com.fasterxml.jackson.databind.node.ObjectNode payload = objectMapper.createObjectNode();
+            payload.put("lastCompletedRunId", run.getId());
+            payload.set("structuredAnswer", objectMapper.valueToTree(answer));
+            putNullableText(payload, "summaryArtifactId", answer.get("summaryArtifactId"));
+            putNullableText(payload, "tradesArtifactId", answer.get("tradesArtifactId"));
+            putNullableText(payload, "rejectionArtifactId", answer.get("rejectionArtifactId"));
             service.updatePortfolioSiloPayload(UpdatePortfolioSiloPayloadRequest.newBuilder()
                     .setUserId(run.getUserId())
                     .setPortfolioId(portfolioId)
@@ -1267,6 +1288,21 @@ public class LangchainLinearRunPipelineImpl {
             log.warn("收尾写入规则分仓扩展字段失败: runId={} portfolioId={} error={}",
                     run.getId(), portfolioId, failure.getMessage());
         }
+    }
+
+    private static void putNullableText(com.fasterxml.jackson.databind.node.ObjectNode node,
+                                        String field,
+                                        Object value) {
+        if (value == null) {
+            node.putNull(field);
+            return;
+        }
+        String text = String.valueOf(value);
+        if (text.isBlank() || "null".equals(text)) {
+            node.putNull(field);
+            return;
+        }
+        node.put(field, text);
     }
 
     @SuppressWarnings("unchecked")

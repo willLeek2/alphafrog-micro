@@ -13,8 +13,11 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -34,6 +37,7 @@ import java.util.TreeMap;
 public class BacktestLedgerArtifactValidator {
 
     public static final BigDecimal VALUE_TOLERANCE = new BigDecimal("0.01");
+    public static final BigDecimal RATE_TOLERANCE = new BigDecimal("0.000001");
     public static final int MAX_TAIL_REPAIR_ATTEMPTS = 3;
 
     private final ObjectMapper objectMapper;
@@ -63,12 +67,24 @@ public class BacktestLedgerArtifactValidator {
         List<AgentRunArtifact> artifacts = artifactMapper == null
                 ? List.of()
                 : artifactMapper.listByRunId(run.getId());
-        AgentRunArtifact rejection = latest(artifacts, BacktestSceneSupport.REJECTION_FILE);
+        for (List<AgentRunArtifact> group : groupsByTaskNewestFirst(artifacts)) {
+            BacktestValidationResult result = validateGroup(group, initial, dataset1Sha256);
+            if (result.complete()) {
+                return result;
+            }
+        }
+        return BacktestValidationResult.incomplete();
+    }
+
+    private BacktestValidationResult validateGroup(List<AgentRunArtifact> group,
+                                                   JsonNode initial,
+                                                   String dataset1Sha256) {
+        AgentRunArtifact rejection = named(group, BacktestSceneSupport.REJECTION_FILE);
         if (rejection != null) {
             return validateRejection(rejection, initial, dataset1Sha256);
         }
-        AgentRunArtifact summary = latest(artifacts, BacktestSceneSupport.SUMMARY_FILE);
-        AgentRunArtifact trades = latest(artifacts, BacktestSceneSupport.TRADES_FILE);
+        AgentRunArtifact summary = named(group, BacktestSceneSupport.SUMMARY_FILE);
+        AgentRunArtifact trades = named(group, BacktestSceneSupport.TRADES_FILE);
         if (summary == null || trades == null) {
             return BacktestValidationResult.incomplete();
         }
@@ -85,10 +101,14 @@ public class BacktestLedgerArtifactValidator {
         if (!BacktestSceneSupport.REJECT_STATUS.equals(body.path("status").asText())) {
             return BacktestValidationResult.incomplete();
         }
+        int violationCount = positiveInt(body.path("violationCount"));
+        if (violationCount < 1) {
+            return BacktestValidationResult.incomplete();
+        }
         Map<String, Object> digest = new TreeMap<>();
         digest.put("message", BacktestSceneSupport.LOT_REJECT_MESSAGE);
         digest.put("status", BacktestSceneSupport.REJECT_STATUS);
-        digest.put("violationCount", 1);
+        digest.put("violationCount", violationCount);
         if (!matchesIntegrity(BacktestSceneSupport.REJECT_DIGEST_CONSTANT, dataset1Sha256,
                 digest, body.path("integritySha256").asText())) {
             return BacktestValidationResult.incomplete();
@@ -120,7 +140,13 @@ public class BacktestLedgerArtifactValidator {
         if (!expectedStart.equals(summary.path("startDate").asText())
                 || !expectedEnd.equals(summary.path("endDate").asText())
                 || expectedRate.subtract(decimal(summary.path("commissionRate"))).abs()
-                .compareTo(VALUE_TOLERANCE) > 0) {
+                .compareTo(RATE_TOLERANCE) > 0) {
+            return BacktestValidationResult.incomplete();
+        }
+        if (!summary.path("exportComplete").asBoolean(false)
+                || !isPresentNumber(summary.path("initialAssetValue"))
+                || !isPresentNumber(summary.path("returnRate"))
+                || !isPresentNumber(summary.path("maxDrawdown"))) {
             return BacktestValidationResult.incomplete();
         }
         JsonNode trades = tradesDoc.path("trades");
@@ -216,9 +242,13 @@ public class BacktestLedgerArtifactValidator {
         if (artifact == null || artifact.getRelativePath() == null || artifact.getRelativePath().isBlank()) {
             return null;
         }
-        Path file = storagePaths.artifactRoot().resolve(artifact.getRelativePath()).normalize();
+        Path root = storagePaths.artifactRoot().toAbsolutePath().normalize();
+        Path file = root.resolve(artifact.getRelativePath()).normalize();
         try {
-            if (!Files.isRegularFile(file)) {
+            if (!file.startsWith(root)) {
+                return null;
+            }
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                 return null;
             }
             return objectMapper.readTree(Files.readString(file, StandardCharsets.UTF_8));
@@ -229,16 +259,63 @@ public class BacktestLedgerArtifactValidator {
         }
     }
 
-    private AgentRunArtifact latest(List<AgentRunArtifact> artifacts, String filename) {
+    private static List<List<AgentRunArtifact>> groupsByTaskNewestFirst(List<AgentRunArtifact> artifacts) {
+        if (artifacts == null || artifacts.isEmpty()) {
+            return List.of();
+        }
+        Map<String, List<AgentRunArtifact>> grouped = new LinkedHashMap<>();
+        for (AgentRunArtifact artifact : artifacts) {
+            if (artifact == null) {
+                continue;
+            }
+            String taskId = artifact.getTaskId() == null || artifact.getTaskId().isBlank()
+                    ? ""
+                    : artifact.getTaskId();
+            grouped.computeIfAbsent(taskId, ignored -> new ArrayList<>()).add(artifact);
+        }
+        List<List<AgentRunArtifact>> groups = new ArrayList<>(grouped.values());
+        groups.sort(Comparator.comparing(BacktestLedgerArtifactValidator::groupRank,
+                Comparator.nullsLast(Comparator.reverseOrder())));
+        return groups;
+    }
+
+    private static GroupRank groupRank(List<AgentRunArtifact> group) {
+        OffsetDateTime producedAt = null;
+        Long id = null;
+        for (AgentRunArtifact artifact : group) {
+            if (artifact.getProducedAt() != null
+                    && (producedAt == null || artifact.getProducedAt().isAfter(producedAt))) {
+                producedAt = artifact.getProducedAt();
+            }
+            if (artifact.getId() != null && (id == null || artifact.getId() > id)) {
+                id = artifact.getId();
+            }
+        }
+        return new GroupRank(producedAt, id);
+    }
+
+    private record GroupRank(OffsetDateTime producedAt, Long id) implements Comparable<GroupRank> {
+        @Override
+        public int compareTo(GroupRank other) {
+            int byTime = Comparator.nullsLast(OffsetDateTime::compareTo)
+                    .compare(producedAt, other.producedAt);
+            if (byTime != 0) {
+                return byTime;
+            }
+            return Comparator.nullsLast(Long::compareTo).compare(id, other.id);
+        }
+    }
+
+    private static AgentRunArtifact named(List<AgentRunArtifact> artifacts, String filename) {
         if (artifacts == null || artifacts.isEmpty()) {
             return null;
         }
-        return artifacts.stream()
-                .filter(row -> filename.equals(row.getFilename()))
-                .max(Comparator.comparing(AgentRunArtifact::getProducedAt,
-                                Comparator.nullsLast(Comparator.naturalOrder()))
-                        .thenComparing(AgentRunArtifact::getId, Comparator.nullsLast(Comparator.naturalOrder())))
-                .orElse(null);
+        for (AgentRunArtifact artifact : artifacts) {
+            if (filename.equals(artifact.getFilename())) {
+                return artifact;
+            }
+        }
+        return null;
     }
 
     private boolean matchesIntegrity(String constant,
@@ -286,13 +363,50 @@ public class BacktestLedgerArtifactValidator {
     }
 
     private static Object numberOrNull(JsonNode node) {
-        if (node == null || node.isMissingNode() || node.isNull() || node.asText("").isBlank()) {
+        if (!isPresentNumber(node)) {
             return null;
         }
         try {
             return new BigDecimal(node.asText()).doubleValue();
         } catch (NumberFormatException ignored) {
             return null;
+        }
+    }
+
+    private static boolean isPresentNumber(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return false;
+        }
+        if (node.isNumber()) {
+            return true;
+        }
+        String text = node.asText("");
+        if (text.isBlank()) {
+            return false;
+        }
+        try {
+            new BigDecimal(text);
+            return true;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
+
+    private static int positiveInt(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return -1;
+        }
+        if (node.isInt() || node.isLong() || node.isIntegralNumber()) {
+            return node.asInt(-1);
+        }
+        String text = node.asText("");
+        if (text.isBlank()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(text.trim());
+        } catch (NumberFormatException ignored) {
+            return -1;
         }
     }
 

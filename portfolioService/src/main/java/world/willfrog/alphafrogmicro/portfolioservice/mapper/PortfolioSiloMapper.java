@@ -11,6 +11,12 @@ public interface PortfolioSiloMapper {
 
     int insert(PortfolioSiloPo po);
 
+    /**
+     * 补默认分仓：已有 (portfolio_id, silo) 时什么都不做。
+     * 对应唯一约束 uq_portfolio_silo (portfolio_id, silo)。
+     */
+    int insertIgnore(PortfolioSiloPo po);
+
     /** 按主键升序返回，手动分仓先于纪律分仓建出来，所以排在前面。 */
     List<PortfolioSiloPo> listByPortfolio(@Param("portfolioId") Long portfolioId, @Param("userId") String userId);
 
@@ -19,5 +25,8 @@ public interface PortfolioSiloMapper {
 
     PortfolioSiloPo findById(@Param("portfolioId") Long portfolioId, @Param("id") Long id);
 
-    int updatePayload(@Param("id") Long id, @Param("payloadJson") String payloadJson);
+    int updatePayload(@Param("id") Long id,
+                      @Param("portfolioId") Long portfolioId,
+                      @Param("userId") String userId,
+                      @Param("payloadJson") String payloadJson);
 }

@@ -889,6 +889,36 @@ class AgentControllerTest {
     }
 
     @Test
+    void create_mapsPortfolioDownstreamUnavailableRpcToErrorCode() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "PORTFOLIO_DOWNSTREAM_UNAVAILABLE: 组合服务暂时不可用"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.EXTERNAL_SERVICE_ERROR.getCode(), response.getCode());
+        assertEquals("PORTFOLIO_DOWNSTREAM_UNAVAILABLE", response.getErrorCode());
+        assertEquals("组合服务暂时不可用", response.getMessage());
+    }
+
+    @Test
+    void create_mapsInvalidBacktestDatesRpcToParamError() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "BACKTEST_INVALID_DATES: 回测结束日期不能早于开始日期"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
+        assertEquals("BACKTEST_INVALID_DATES", response.getErrorCode());
+        assertEquals("回测结束日期不能早于开始日期", response.getMessage());
+    }
+
+    @Test
     void result_roleChangeUsesFreshAuthContextAndSeparateResultCacheEntry() {
         User currentAdmin = new User();
         currentAdmin.setUserId(99L);

@@ -144,7 +144,7 @@ public class AgentLangchainRunService {
                         List.of(BacktestSceneCapabilityComposer.EXECUTE_PYTHON),
                         capabilities.roleKey());
             }
-            rejectIfBacktestSpanExceedsTenYears(request.getContextJson());
+            rejectIfBacktestCreateInvalid(request.getContextJson());
             verifyPortfolioAccessForBacktest(userId, request.getContextJson());
         }
         // 第二层来源校验：网关之后，运行服务按账号权限与实时渠道目录再校验一次来源选择，
@@ -199,7 +199,7 @@ public class AgentLangchainRunService {
                 return AgentLangchainRunMessageMapper.toRunMessage(run);
             }
             if (BacktestSceneCapabilityComposer.isBacktestContextJson(validatedContextJson)) {
-                writeBacktestCreatePayload(userId, run.getId(), validatedContextJson);
+                writeBacktestCreatePayload(userId, run.getId(), validatedContextJson, message);
             }
 
             if (pipeline != null) {
@@ -600,17 +600,41 @@ public class AgentLangchainRunService {
         return list.contains(toolName);
     }
 
-    private void rejectIfBacktestSpanExceedsTenYears(String contextJson) {
+    private void rejectIfBacktestCreateInvalid(String contextJson) {
         Map<String, Object> context = readJsonMap(contextJson);
         LocalDate startDate = parseIsoDate(firstText(context, "startDate", "start_date"));
         LocalDate endDate = parseIsoDate(firstText(context, "endDate", "end_date"));
         if (startDate == null || endDate == null) {
-            return;
+            throw new LangchainRunRejectedException(
+                    "BACKTEST_INVALID_DATES: 回测必须提供开始日期和结束日期",
+                    "BACKTEST_INVALID_DATES");
+        }
+        if (endDate.isBefore(startDate)) {
+            throw new LangchainRunRejectedException(
+                    "BACKTEST_INVALID_DATES: 回测结束日期不能早于开始日期",
+                    "BACKTEST_INVALID_DATES");
         }
         if (endDate.isAfter(startDate.plusYears(10))) {
             throw new LangchainRunRejectedException(
                     "BACKTEST_SPAN_EXCEEDS_TEN_YEARS: 回测区间不能超过十年",
                     "BACKTEST_SPAN_EXCEEDS_TEN_YEARS");
+        }
+        Object rawRate = firstValue(context, "commissionRate", "commission_rate");
+        if (rawRate == null) {
+            return;
+        }
+        try {
+            java.math.BigDecimal rate = new java.math.BigDecimal(String.valueOf(rawRate).trim());
+            if (rate.compareTo(java.math.BigDecimal.ZERO) < 0
+                    || rate.compareTo(new java.math.BigDecimal("0.05")) > 0) {
+                throw new LangchainRunRejectedException(
+                        "BACKTEST_INVALID_COMMISSION_RATE: 佣金比例必须在 0 到 0.05 之间",
+                        "BACKTEST_INVALID_COMMISSION_RATE");
+            }
+        } catch (NumberFormatException ignored) {
+            throw new LangchainRunRejectedException(
+                    "BACKTEST_INVALID_COMMISSION_RATE: 佣金比例必须在 0 到 0.05 之间",
+                    "BACKTEST_INVALID_COMMISSION_RATE");
         }
     }
 
@@ -654,10 +678,10 @@ public class AgentLangchainRunService {
     }
 
     /**
-     * 运行创建落库后写入规则分仓扩展字段：本次运行编号和表单输入覆盖 {@code latestRunId}、
-     * {@code lastInput}，上次已完成的结构化摘要和产物编号原样保留。
+     * 运行创建落库后只写入 {@code latestRunId} 与 {@code lastInput}。
+     * 上次完成摘要和产物编号由收尾写入，创建时不覆盖。
      */
-    private void writeBacktestCreatePayload(String userId, String runId, String contextJson) {
+    private void writeBacktestCreatePayload(String userId, String runId, String contextJson, String message) {
         Map<String, Object> context = readJsonMap(contextJson);
         Long portfolioId = parsePortfolioId(firstValue(context, "portfolioId", "portfolio_id"));
         if (portfolioId == null) {
@@ -689,15 +713,9 @@ public class AgentLangchainRunService {
                         "PORTFOLIO_ACCESS_DENIED: 组合里没有规则分仓",
                         "PORTFOLIO_ACCESS_DENIED");
             }
-            Map<String, Object> existing = readJsonMap(discipline.getPayloadJson());
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("latestRunId", runId);
-            payload.put("lastInput", lastInputFromContext(context));
-            copyIfPresent(existing, payload, "lastCompletedRunId");
-            copyIfPresent(existing, payload, "structuredAnswer");
-            copyIfPresent(existing, payload, "summaryArtifactId");
-            copyIfPresent(existing, payload, "tradesArtifactId");
-            copyIfPresent(existing, payload, "rejectionArtifactId");
+            payload.put("lastInput", lastInputFromContext(context, message));
             service.updatePortfolioSiloPayload(UpdatePortfolioSiloPayloadRequest.newBuilder()
                     .setUserId(userId)
                     .setPortfolioId(portfolioId)
@@ -723,7 +741,7 @@ public class AgentLangchainRunService {
         }
     }
 
-    private static Map<String, Object> lastInputFromContext(Map<String, Object> context) {
+    private static Map<String, Object> lastInputFromContext(Map<String, Object> context, String message) {
         Map<String, Object> lastInput = new LinkedHashMap<>();
         copyIfPresent(context, lastInput, "portfolioId");
         copyIfPresent(context, lastInput, "startDate");
@@ -736,6 +754,10 @@ public class AgentLangchainRunService {
         copyIfPresent(context, lastInput, "priceMode");
         copyIfPresent(context, lastInput, "scenario");
         copyIfPresent(context, lastInput, "readOnlyBacktest");
+        copyIfPresent(context, lastInput, "strategy");
+        if (message != null && !message.isBlank()) {
+            lastInput.put("message", message);
+        }
         return lastInput;
     }
 

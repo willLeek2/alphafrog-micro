@@ -73,12 +73,12 @@ public class BacktestInitialDatasetPreparer {
         }
         Map<String, Object> stored = readStoredMetadata(run);
         String content = storedContent(stored);
-        if (content == null || content.isBlank()) {
+        if (content == null || content.isEmpty()) {
             Map<String, Object> normalized = normalizeInitialState(
                     BacktestSceneSupport.readContextMap(run.getExt(), objectMapper));
             content = writeJson(normalized);
             stored = persistMetadata(run, normalized, content, writeFiles(run.getId(), content));
-        } else if (!Files.isRegularFile(Path.of(stringValue(stored.get("persistedPath"))))) {
+        } else if (!bothInitialFilesExist(stored)) {
             writeFiles(run.getId(), content);
         }
         restoreDatasetOne(run.getId(), stored, content);
@@ -139,6 +139,11 @@ public class BacktestInitialDatasetPreparer {
             meta.put("format", BacktestSceneSupport.DATASET_FORMAT);
             meta.put("dataFileName", BacktestSceneSupport.INITIAL_STATE_FILE);
             meta.put("bytes", (long) bytes.length);
+            meta.put("rowCount", 1);
+            meta.put("columns", List.of(
+                    "schemaVersion", "portfolioId", "startDate", "endDate", "priceMode",
+                    "commissionRate", "cash", "listedPositions", "otcPositions", "cashFlows"));
+            meta.put("metadataStatus", "complete");
             Files.writeString(dir.resolve(BacktestSceneSupport.INITIAL_STATE_META_FILE),
                     writeJson(meta), StandardCharsets.UTF_8);
             return dataFile.toAbsolutePath().normalize();
@@ -178,15 +183,33 @@ public class BacktestInitialDatasetPreparer {
     }
 
     private String storedContent(Map<String, Object> stored) {
-        String content = stringValue(stored.get("content"));
-        if (!content.isBlank()) {
-            return content;
+        Object raw = stored.get("content");
+        if (raw instanceof String text && !text.isEmpty()) {
+            return text;
+        }
+        if (raw != null && !(raw instanceof String)) {
+            String content = String.valueOf(raw);
+            if (!content.isEmpty()) {
+                return content;
+            }
         }
         Object normalized = stored.get("normalized");
         if (normalized instanceof Map<?, ?>) {
             return writeJson(normalized);
         }
         return "";
+    }
+
+    private static boolean bothInitialFilesExist(Map<String, Object> stored) {
+        String persistedPath = stringValue(stored.get("persistedPath"));
+        if (persistedPath.isBlank()) {
+            return false;
+        }
+        Path dataFile = Path.of(persistedPath);
+        Path metaFile = dataFile.getParent() == null
+                ? null
+                : dataFile.getParent().resolve(BacktestSceneSupport.INITIAL_STATE_META_FILE);
+        return Files.isRegularFile(dataFile) && metaFile != null && Files.isRegularFile(metaFile);
     }
 
     private Map<String, Object> readExtMap(String extJson) {

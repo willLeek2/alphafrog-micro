@@ -22,6 +22,12 @@
         VALUES (#{portfolioId}, #{userId}, #{silo}, CAST(#{payloadJson} AS jsonb))
     </insert>
 
+    <insert id="insertIgnore">
+        INSERT INTO alphafrog_portfolio_silo (portfolio_id, user_id, silo, payload)
+        VALUES (#{portfolioId}, #{userId}, #{silo}, CAST(#{payloadJson} AS jsonb))
+        ON CONFLICT (portfolio_id, silo) DO NOTHING
+    </insert>
+
     <select id="listByPortfolio" resultMap="SiloResultMap">
         SELECT <include refid="siloColumns"/>
         FROM alphafrog_portfolio_silo
@@ -48,8 +54,11 @@
 
     <update id="updatePayload">
         UPDATE alphafrog_portfolio_silo
-        SET payload = CAST(#{payloadJson} AS jsonb),
+        SET payload = COALESCE(payload, '{}'::jsonb) || CAST(#{payloadJson} AS jsonb),
             updated_at = now()
         WHERE id = #{id}
+          AND portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+          AND silo = 'DISCIPLINE'
     </update>
 </mapper>

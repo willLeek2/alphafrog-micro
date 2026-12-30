@@ -2130,21 +2130,9 @@ public class AgentController {
                             : e.getMessage(),
                     null);
         }
-        if (msg.contains("backtest_span_exceeds_ten_years")) {
-            return ResponseWrapper.<T>builder()
-                    .code(ResponseCode.PARAM_ERROR.getCode())
-                    .errorCode(BacktestHttpStatusAdvice.SPAN_EXCEEDS_TEN_YEARS)
-                    .message(extractChineseReason(e.getMessage(), "回测区间不能超过十年"))
-                    .timestamp(System.currentTimeMillis())
-                    .build();
-        }
-        if (msg.contains("portfolio_access_denied")) {
-            return ResponseWrapper.<T>builder()
-                    .code(ResponseCode.FORBIDDEN.getCode())
-                    .errorCode(BacktestHttpStatusAdvice.PORTFOLIO_ACCESS_DENIED)
-                    .message(extractChineseReason(e.getMessage(), "无权访问该组合"))
-                    .timestamp(System.currentTimeMillis())
-                    .build();
+        ResponseWrapper<T> backtestError = mapBacktestError(e.getMessage());
+        if (backtestError != null) {
+            return backtestError;
         }
         ResponseWrapper<T> restoreError = mapWorkspaceRestoreError(e.getMessage());
         if (restoreError != null) {
@@ -2230,11 +2218,60 @@ public class AgentController {
         if (msg.contains("invalid status filter")) {
             return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "status 参数非法");
         }
+        ResponseWrapper<T> backtestError = mapBacktestError(e.getMessage());
+        if (backtestError != null) {
+            return backtestError;
+        }
         ResponseWrapper<T> restoreError = mapWorkspaceRestoreError(e.getMessage());
         if (restoreError != null) {
             return restoreError;
         }
         return ResponseWrapper.error(ResponseCode.SYSTEM_ERROR, action + "失败");
+    }
+
+    private <T> ResponseWrapper<T> mapBacktestError(String rawMessage) {
+        String msg = rawMessage == null ? "" : rawMessage.toLowerCase();
+        if (msg.contains("backtest_span_exceeds_ten_years")) {
+            return ResponseWrapper.<T>builder()
+                    .code(ResponseCode.PARAM_ERROR.getCode())
+                    .errorCode(BacktestHttpStatusAdvice.SPAN_EXCEEDS_TEN_YEARS)
+                    .message(extractChineseReason(rawMessage, "回测区间不能超过十年"))
+                    .timestamp(System.currentTimeMillis())
+                    .build();
+        }
+        if (msg.contains("backtest_invalid_dates")) {
+            return ResponseWrapper.<T>builder()
+                    .code(ResponseCode.PARAM_ERROR.getCode())
+                    .errorCode(BacktestHttpStatusAdvice.INVALID_DATES)
+                    .message(extractChineseReason(rawMessage, "回测必须提供开始日期和结束日期"))
+                    .timestamp(System.currentTimeMillis())
+                    .build();
+        }
+        if (msg.contains("backtest_invalid_commission_rate")) {
+            return ResponseWrapper.<T>builder()
+                    .code(ResponseCode.PARAM_ERROR.getCode())
+                    .errorCode(BacktestHttpStatusAdvice.INVALID_COMMISSION_RATE)
+                    .message(extractChineseReason(rawMessage, "佣金比例必须在 0 到 0.05 之间"))
+                    .timestamp(System.currentTimeMillis())
+                    .build();
+        }
+        if (msg.contains("portfolio_access_denied")) {
+            return ResponseWrapper.<T>builder()
+                    .code(ResponseCode.FORBIDDEN.getCode())
+                    .errorCode(BacktestHttpStatusAdvice.PORTFOLIO_ACCESS_DENIED)
+                    .message(extractChineseReason(rawMessage, "无权访问该组合"))
+                    .timestamp(System.currentTimeMillis())
+                    .build();
+        }
+        if (msg.contains("portfolio_downstream_unavailable")) {
+            return ResponseWrapper.<T>builder()
+                    .code(ResponseCode.EXTERNAL_SERVICE_ERROR.getCode())
+                    .errorCode(BacktestHttpStatusAdvice.PORTFOLIO_DOWNSTREAM_UNAVAILABLE)
+                    .message(extractChineseReason(rawMessage, "组合服务暂时不可用"))
+                    .timestamp(System.currentTimeMillis())
+                    .build();
+        }
+        return null;
     }
 
     private <T> ResponseWrapper<T> mapWorkspaceRestoreError(String rawMessage) {

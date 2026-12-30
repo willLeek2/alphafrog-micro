@@ -79,6 +79,14 @@ class BacktestInitialDatasetPreparerTest {
         JsonNode meta = JSON.readTree(Files.readString(metaFile));
         assertThat(meta.path("format").asText()).isEqualTo("json");
         assertThat(meta.path("dataFileName").asText()).isEqualTo(BacktestSceneSupport.INITIAL_STATE_FILE);
+        assertThat(meta.path("rowCount").asInt()).isEqualTo(1);
+        assertThat(meta.path("metadataStatus").asText()).isEqualTo("complete");
+        assertThat(meta.path("columns").isArray()).isTrue();
+        List<String> columns = new java.util.ArrayList<>();
+        meta.path("columns").forEach(node -> columns.add(node.asText()));
+        assertThat(columns).containsExactly(
+                "schemaVersion", "portfolioId", "startDate", "endDate", "priceMode",
+                "commissionRate", "cash", "listedPositions", "otcPositions", "cashFlows");
 
         ArgumentCaptor<AgentRunDatasetSnapshot> snapshot = ArgumentCaptor.forClass(AgentRunDatasetSnapshot.class);
         verify(datasetRegistry).restore(eq(RUN_ID), snapshot.capture());
@@ -108,10 +116,49 @@ class BacktestInitialDatasetPreparerTest {
         preparer.ensurePrepared(run);
 
         assertThat(dataFile).exists();
+        Path metaFile = tempDir.resolve("ds").resolve("backtest_initial").resolve(RUN_ID)
+                .resolve(BacktestSceneSupport.INITIAL_STATE_META_FILE);
+        assertThat(metaFile).exists();
         JsonNode body = JSON.readTree(Files.readString(dataFile));
         assertThat(body.path("cash").asText()).isEqualTo("100000.00");
         verify(datasetRegistry, org.mockito.Mockito.times(2)).restore(eq(RUN_ID),
                 org.mockito.ArgumentMatchers.any(AgentRunDatasetSnapshot.class));
+    }
+
+    @Test
+    void ensurePreparedRewritesWhenMetaFileMissingEvenIfJsonExists() throws Exception {
+        AgentRun run = backtestRun(sampleContext());
+        preparer.ensurePrepared(run);
+        Path metaFile = tempDir.resolve("ds").resolve("backtest_initial").resolve(RUN_ID)
+                .resolve(BacktestSceneSupport.INITIAL_STATE_META_FILE);
+        Files.delete(metaFile);
+        assertThat(metaFile).doesNotExist();
+
+        preparer.ensurePrepared(run);
+
+        assertThat(metaFile).exists();
+        JsonNode meta = JSON.readTree(Files.readString(metaFile));
+        assertThat(meta.path("rowCount").asInt()).isEqualTo(1);
+        assertThat(meta.path("metadataStatus").asText()).isEqualTo("complete");
+    }
+
+    @Test
+    void storedContentIsNotTrimmedWhenRewriting() throws Exception {
+        AgentRun run = backtestRun(sampleContext());
+        preparer.ensurePrepared(run);
+        JsonNode ext = JSON.readTree(run.getExt());
+        com.fasterxml.jackson.databind.node.ObjectNode stored =
+                (com.fasterxml.jackson.databind.node.ObjectNode) ext.path(BacktestSceneSupport.EXT_INITIAL_DATASET_KEY);
+        String padded = "  " + stored.path("content").asText() + "  ";
+        stored.put("content", padded);
+        run.setExt(JSON.writeValueAsString(ext));
+        Path dataFile = tempDir.resolve("ds").resolve("backtest_initial").resolve(RUN_ID)
+                .resolve(BacktestSceneSupport.INITIAL_STATE_FILE);
+        Files.deleteIfExists(dataFile);
+
+        preparer.ensurePrepared(run);
+
+        assertThat(Files.readString(dataFile)).isEqualTo(padded);
     }
 
     @Test

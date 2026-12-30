@@ -1107,4 +1107,45 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
                 .anySatisfy(text -> assertThat(text)
                         .contains("RUN_BUDGET_EXCEEDED", "rejected_before_dispatch", "请根据已有结果回答"));
     }
+
+    @Test
+    void backtestTailRepairFailsAfterThreePersistedCheckpointInstructions() throws Exception {
+        world.willfrog.agent.platform.backtest.BacktestLedgerArtifactValidator validator =
+                mock(world.willfrog.agent.platform.backtest.BacktestLedgerArtifactValidator.class);
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        AgentRun run = new AgentRun();
+        run.setId(RUN_ID);
+        run.setExt("{\"context_json\":\"{\\\"scenario\\\":\\\"portfolio_rule_backtest\\\"}\"}");
+        when(runs.findById(RUN_ID)).thenReturn(run);
+        when(validator.validate(run)).thenReturn(
+                world.willfrog.agent.platform.backtest.BacktestLedgerArtifactValidator.BacktestValidationResult.incomplete());
+        ReflectionTestUtils.setField(executor, "agentRunMapper", runs);
+        ReflectionTestUtils.setField(executor, "backtestLedgerArtifactValidator", validator);
+
+        List<world.willfrog.agent.platform.input.PromptMessage> persisted = new ArrayList<>();
+        persisted.add(world.willfrog.agent.platform.input.PromptMessage.runtimeData(
+                UserMessage.from("请完成规则分仓回测")));
+        for (int i = 0; i < 3; i++) {
+            persisted.add(world.willfrog.agent.platform.input.PromptMessage.runtimeData(
+                    UserMessage.from(DualPoolWaitGroupNodeExecutor.BACKTEST_TAIL_REPAIR_INSTRUCTION)));
+        }
+        NodeSegmentCheckpoint checkpoint = NodeSegmentCheckpoint.withPromptMessages(3, null, persisted, 0);
+        com.fasterxml.jackson.databind.node.ObjectNode payload =
+                (com.fasterxml.jackson.databind.node.ObjectNode) startPayload();
+        payload.put("remainingTodosExist", false);
+        payload.put("backtestScene", true);
+        payload.set(NodeSegmentCheckpoint.FIELD, checkpoint.toJson(objectMapper));
+        model.enqueue(AiMessage.from("我已经写完表格"));
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(
+                segment(segmentIdentity(0), payload));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> {
+                    assertThat(completed.resultPatch()).containsEntry("success", false);
+                    assertThat(completed.resultPatch()).containsEntry("failureReason",
+                            "backtest_ledger_artifacts_missing_or_invalid");
+                });
+        assertThat(model.requests).hasSize(1);
+    }
 }

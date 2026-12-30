@@ -83,7 +83,7 @@ public final class BacktestSceneCapabilityComposer {
             "workflowFinalSystemPrompt"
     );
 
-    public static final String PROMPT_RESOURCE_DIR = "prompts/scenarios/portfolio_rule_backtest/";
+    public static final String PROMPT_RESOURCE_DIR = "scenario_prompts/portfolio_rule_backtest/";
 
     private static final Map<String, Integer> SCENE_BUDGETS = sceneBudgets();
     private static final ObjectMapper JSON = new ObjectMapper();

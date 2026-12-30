@@ -29,6 +29,8 @@ import world.willfrog.agent.platform.idempotency.RunRequestDigest;
 import world.willfrog.agent.platform.idempotency.RunRequestFingerprint;
 import world.willfrog.agent.platform.idempotency.RunUnacceptedCreateClosedException;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
+import world.willfrog.agent.platform.backtest.BacktestSceneCapabilityComposer;
+import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.form.FormArchitecture;
 import world.willfrog.agent.platform.form.FormExperimentCoordinator;
 import world.willfrog.agent.platform.form.FormExperimentException;
@@ -1755,14 +1757,74 @@ public class AgentRunEventService {
             throw new IllegalStateException("根运行形态锁定结构无法识别，拒绝刷新: rootRunId=" + rootId, invalid);
         }
         int nextTurn = world.willfrog.agent.platform.capability.RunCapabilitySnapshot.turnGeneration(writable) + 1;
-        world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(writable, capabilitySnapshot);
-        if (FormArchitecture.MODE_SKILL_ON_DEMAND.equals(lockedMode)) {
+        boolean backtestRoot = BacktestSceneCapabilityComposer.isBacktestRunExt(
+                objectMapper.valueToTree(rootExt));
+        Map<String, Object> incoming = new HashMap<>();
+        if (capabilitySnapshot != null) {
+            incoming.putAll(capabilitySnapshot);
+        }
+        if (backtestRoot) {
+            BacktestSceneCapabilityComposer.overlay(incoming, capabilitiesFromSnapshot(incoming));
+        }
+        world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(writable, incoming);
+        if (backtestRoot) {
+            BacktestSceneCapabilityComposer.overlay(writable, capabilitiesFromSnapshot(incoming));
+        } else if (FormArchitecture.MODE_SKILL_ON_DEMAND.equals(lockedMode)) {
             List<String> allowed = FormToolPolicy.intersectAllowedTools(lockedMode, capabilitySnapshot);
             writable.put("allowed_tools", allowed == null ? List.of() : allowed);
         }
         writable.put("turn_generation", nextTurn);
         if (runMapper.updateExt(runId, userId, writeJson(writable)) <= 0) {
             throw new IllegalStateException("未能刷新运行权限快照: " + runId);
+        }
+    }
+
+    private static UserCapabilities capabilitiesFromSnapshot(Map<String, Object> snapshot) {
+        UserCapabilities.Builder builder = UserCapabilities.builder();
+        if (snapshot == null || snapshot.isEmpty()) {
+            return builder.build();
+        }
+        Object roleKey = snapshot.get("role_key");
+        if (roleKey != null && !String.valueOf(roleKey).isBlank()) {
+            builder.roleKey(String.valueOf(roleKey));
+        }
+        Object allowed = snapshot.get("allowed_tools");
+        if (allowed instanceof List<?> list) {
+            builder.allowedTools(list.stream().map(String::valueOf).toList());
+        }
+        Object denied = snapshot.get("denied_tools");
+        if (denied instanceof List<?> list) {
+            builder.deniedTools(list.stream().map(String::valueOf).toList());
+        }
+        Object budgets = snapshot.get("tool_call_budgets");
+        if (budgets instanceof Map<?, ?> map) {
+            Map<String, Integer> parsed = new HashMap<>();
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (entry.getKey() == null) {
+                    continue;
+                }
+                parsed.put(String.valueOf(entry.getKey()), toBudgetInt(entry.getValue()));
+            }
+            builder.toolCallBudgets(parsed);
+        }
+        Object defaultBudget = snapshot.get("default_tool_call_budget");
+        if (defaultBudget instanceof Number number) {
+            builder.defaultToolCallBudget(number.intValue());
+        }
+        return builder.build();
+    }
+
+    private static int toBudgetInt(Object value) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value == null) {
+            return 0;
+        }
+        try {
+            return Integer.parseInt(String.valueOf(value));
+        } catch (NumberFormatException ignored) {
+            return 0;
         }
     }
 

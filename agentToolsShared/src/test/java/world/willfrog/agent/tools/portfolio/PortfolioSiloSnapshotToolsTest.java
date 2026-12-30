@@ -162,6 +162,64 @@ class PortfolioSiloSnapshotToolsTest {
 
         assertFalse(root.path("ok").asBoolean());
         assertEquals("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", root.path("error").path("code").asText());
+        assertEquals("2024-01-02", root.path("error").path("details").path("asOfDate").asText());
+    }
+
+    @Test
+    void listSilosBiz404ReturnsPortfolioNotFound() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenReturn(PortfolioMessage.newBuilder().setId(9).build());
+        when(dubbo.listPortfolioSilos(any())).thenThrow(new RpcException(RpcException.BIZ_EXCEPTION,
+                PortfolioRpcMarkers.formatBizPayload(404, "组合不存在或已归档")));
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "DISCIPLINE", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_PORTFOLIO_NOT_FOUND", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void listSilosBiz400ReturnsDateNoValuation() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenReturn(PortfolioMessage.newBuilder().setId(9).build());
+        when(dubbo.listPortfolioSilos(any())).thenThrow(new RpcException(RpcException.BIZ_EXCEPTION,
+                PortfolioRpcMarkers.formatBizPayload(400, "日期格式应为 yyyy-MM-dd")));
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_DATE_NO_VALUATION", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void listSilosBiz422ReturnsDateNoValuation() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenReturn(PortfolioMessage.newBuilder().setId(9).build());
+        when(dubbo.listPortfolioSilos(any())).thenThrow(new RpcException(RpcException.BIZ_EXCEPTION,
+                PortfolioRpcMarkers.formatBizPayload(422, "CONTENT_CHANGED", "估值已变化，请刷新后重新确认")));
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_DATE_NO_VALUATION", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void unwiredDubboReturnsDownstreamUnavailable() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, null);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", root.path("error").path("code").asText());
+        assertEquals("2024-01-02", root.path("error").path("details").path("asOfDate").asText());
     }
 
     @Test

@@ -1172,7 +1172,7 @@ class PlatformSmokeGateTest(unittest.TestCase):
         self.platform_dir, self.manifest = self._materialize(self.root)
 
     def _materialize(self, root: Path) -> tuple:
-        """按镜像布局物化七个平台脚本 + 用 app/platform_manifest.py 生成清单。"""
+        """按镜像布局物化八个平台脚本 + 用 app/platform_manifest.py 生成清单。"""
         platform_dir = root / "sandbox-platform"
         (platform_dir / "app").mkdir(parents=True)
         app_source = SANDBOX_SERVICE_ROOT / "app"
@@ -1282,8 +1282,8 @@ class PlatformSmokeGateTest(unittest.TestCase):
         empty_dir.mkdir()
         problems = self.run_import_check(empty_dir)
         self.assertTrue(
-            all("cannot import" in p for p in problems) and len(problems) == 7,
-            f"七个模块全都 import 不到时报 7 条 problem：{problems}",
+            all("cannot import" in p for p in problems) and len(problems) == 8,
+            f"八个模块全都 import 不到时报 8 条 problem：{problems}",
         )
 
     def test_import_check_detects_shadowed_resolution_outside_platform_dir(self) -> None:

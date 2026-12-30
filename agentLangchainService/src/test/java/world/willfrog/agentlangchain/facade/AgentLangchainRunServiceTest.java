@@ -572,6 +572,54 @@ class AgentLangchainRunServiceTest {
                 }), any(), any());
     }
 
+    @Test
+    void createRunRejectsMissingBacktestDatesBeforePersist() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        LangchainRunRejectedException thrown = assertThrows(LangchainRunRejectedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("回测一下")
+                        .setContextJson("{\"scenario\":\"portfolio_rule_backtest\",\"portfolioId\":1}")
+                        .build()));
+        assertEquals("BACKTEST_INVALID_DATES", thrown.getReason());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void createRunRejectsInvertedBacktestDatesBeforePersist() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        LangchainRunRejectedException thrown = assertThrows(LangchainRunRejectedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("回测一下")
+                        .setContextJson("{\"scenario\":\"portfolio_rule_backtest\",\"portfolioId\":1,"
+                                + "\"startDate\":\"2024-12-31\",\"endDate\":\"2020-01-01\"}")
+                        .build()));
+        assertEquals("BACKTEST_INVALID_DATES", thrown.getReason());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
+    @Test
+    void createRunRejectsCommissionRateAboveFivePercentBeforePersist() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        LangchainRunRejectedException thrown = assertThrows(LangchainRunRejectedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("回测一下")
+                        .setContextJson("{\"scenario\":\"portfolio_rule_backtest\",\"portfolioId\":1,"
+                                + "\"startDate\":\"2020-01-01\",\"endDate\":\"2020-12-31\","
+                                + "\"commissionRate\":0.06}")
+                        .build()));
+        assertEquals("BACKTEST_INVALID_COMMISSION_RATE", thrown.getReason());
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
+    }
+
     private static UserCapabilities defaultCapabilities() {
         return new UserCapabilityResolver(new ObjectMapper(), null, true, "")
                 .resolve(new User());

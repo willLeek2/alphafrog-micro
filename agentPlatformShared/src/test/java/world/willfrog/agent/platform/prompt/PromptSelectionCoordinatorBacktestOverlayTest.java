@@ -71,7 +71,17 @@ class PromptSelectionCoordinatorBacktestOverlayTest {
             String text = promptsMap.get(fragment);
             assertNotNull(text, fragment);
             assertFalse(text.isBlank(), fragment);
-            assertTrue(text.contains("规则分仓回测必须遵守的规则"), fragment);
+            if ("workflowFinalSystemPrompt".equals(fragment)) {
+                assertTrue(text.contains("[Stage: FINAL_ANSWER]"), fragment);
+                assertTrue(text.contains("本阶段没有工具"), fragment);
+                assertFalse(text.contains("executePython"), fragment);
+                assertFalse(text.contains("abort_lot_size_violation"), fragment);
+            } else {
+                assertTrue(text.contains("规则分仓回测必须遵守的规则"), fragment);
+                assertTrue(text.contains("from af_backtest_ledger import BacktestLedger"), fragment);
+                assertTrue(text.contains("ledger = BacktestLedger()"), fragment);
+                assertTrue(text.contains("ledger.abort_lot_size_violation"), fragment);
+            }
         }
         assertTrue(promptsMap.get("planningStrategyStage").contains("{{toolCapabilities}}"));
         assertTrue(promptsMap.get("planningStrategyStage").contains("{{strategyMaxDetailLength}}"));

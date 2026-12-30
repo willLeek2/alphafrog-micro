@@ -125,6 +125,19 @@ public class LangchainFollowUpService {
                     .setRunStatus(AgentRunStatus.EXPIRED.name())
                     .build();
         }
+        String rootRunId = resolveRootRunId(runId);
+        Map<String, Object> capabilitySnapshot = new LinkedHashMap<>(capabilities.toRunExtSnapshot());
+        AgentRun sceneRoot = run;
+        if (rootRunId != null && !rootRunId.equals(runId)) {
+            AgentRun found = runMapper.findByIdAndUser(rootRunId, userId);
+            if (found != null) {
+                sceneRoot = found;
+            }
+        }
+        if (BacktestSceneCapabilityComposer.isBacktestRunExt(sceneRoot.getExt())) {
+            BacktestSceneCapabilityComposer.overlay(capabilitySnapshot, capabilities);
+        }
+
         DualPoolRunAdmissionRegistry.Admission dualPoolReservation = reserveDualPoolRun(run);
         if (schedulerVersionPolicy != null && schedulerVersionPolicy.isDualPool(run)
                 && (dualPoolReservation == null || !dualPoolReservation.admitted())) {
@@ -174,18 +187,6 @@ public class LangchainFollowUpService {
                     "engine", "agentLangchainService"));
             stateStore.markRunStatus(runId, AgentRunStatus.RECEIVED.name());
 
-            String rootRunId = resolveRootRunId(runId);
-            Map<String, Object> capabilitySnapshot = new LinkedHashMap<>(capabilities.toRunExtSnapshot());
-            AgentRun sceneRoot = run;
-            if (rootRunId != null && !rootRunId.equals(runId)) {
-                AgentRun found = runMapper.findByIdAndUser(rootRunId, userId);
-                if (found != null) {
-                    sceneRoot = found;
-                }
-            }
-            if (BacktestSceneCapabilityComposer.isBacktestRunExt(sceneRoot.getExt())) {
-                BacktestSceneCapabilityComposer.overlay(capabilitySnapshot, capabilities);
-            }
             agentEventService.refreshCapabilitySnapshot(
                     runId, userId, capabilitySnapshot, rootRunId);
             AgentRun refreshed = runMapper.findByIdAndUser(runId, userId);

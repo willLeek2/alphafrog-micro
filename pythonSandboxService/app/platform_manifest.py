@@ -17,7 +17,7 @@
 （十六进制不带前缀），把所有行按 UTF-8 编码拼接后整体取一次 sha256，
 输出带 ``sha256:`` 前缀（与 lockDigest / librarySetDigest 等既有摘要同形态）。
 
-文件定位规则：目录布局有两种——服务仓库里七个文件平铺在 ``app/`` 下；
+文件定位规则：目录布局有两种——服务仓库里八个文件平铺在 ``app/`` 下；
 镜像里装载器在顶层、包装器五个模块在 ``app/`` 子目录。本模块对每个文件
 先找 ``<root>/<文件名>``，再找 ``<root>/app/<文件名>``，两种布局都支持。
 
@@ -151,7 +151,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--app-dir",
         required=True,
         help=(
-            "平台脚本所在目录：服务仓库的 app/ 目录（七个文件平铺）或镜像内"
+            "平台脚本所在目录：服务仓库的 app/ 目录（八个文件平铺）或镜像内"
             " /opt/alphafrog/sandbox-platform（装载器在顶层、包装器在 app/ 子目录）"
         ),
     )

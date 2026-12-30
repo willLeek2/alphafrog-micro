@@ -181,7 +181,7 @@ RUN set -eux; \
 COPY scripts/smoke_runtime_image.py /opt/alphafrog/build/smoke_runtime_image.py
 COPY scripts/runtime_image_inventory.py /opt/alphafrog/build/runtime_image_inventory.py
 
-# --- 镜像预装：七个平台脚本 ---------------------
+# --- 镜像预装：八个平台脚本 ---------------------
 # 装载器两个文件在顶层（用户代码 `from af_dataset_loader import load_manifest`
 # 导入名不变），包装器五个模块在 app/ 子目录（`app.bounded_exec_wrapper` 导入
 # 名不变）。任务期不再逐任务拷贝：包装器经 PYTHONPATH 从这里以
@@ -269,7 +269,7 @@ ARG AF_PACKAGE_APIS_JSON
 # sbomDigest is intentionally NOT a label: the SBOM is generated from the
 # finished image, so its digest can only live in the external mapping file --
 # writing it back here would require rebuilding the image (self-reference).
-# platformScriptsDigest 是服务启动期核对的依据（标签与服务自身七个文件不一致
+# platformScriptsDigest 是服务启动期核对的依据（标签与服务自身八个文件不一致
 # 就拒绝启动）；packageApis 缓存包 API 事实，任务期组装 execution_environment
 # 直接取用，不再进容器扫描。Dockerfile 的 LABEL 指令里单引号会阻止参数展开，
 # 必须用双引号承载 ${AF_PACKAGE_APIS_JSON}（BuildKit 展开参数值时不会二次解析

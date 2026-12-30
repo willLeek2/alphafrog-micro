@@ -54,8 +54,8 @@ public interface PortfolioSiloService {
     PortfolioSiloPo requireSilo(long portfolioId, String silo);
 
     /**
-     * 用完整 JSON 覆盖指定分仓的扩展字段。合并语义由调用方负责。
-     * 组合不属于当前用户或分仓不存在时抛出与 {@link #requireSiloForUser} 相同的业务异常。
+     * 把 JSON 对象按键合并进纪律分仓的扩展字段。只接受 DISCIPLINE；payloadJson 必须是 JSON 对象。
+     * 组合不属于当前用户时抛出与 {@link #requireSiloForUser} 相同的业务异常。
      */
     void updatePayload(Long portfolioId, String userId, String silo, String payloadJson);
 }

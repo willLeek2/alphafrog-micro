@@ -1,5 +1,7 @@
 package world.willfrog.alphafrogmicro.portfolioservice.service.impl;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,6 +23,8 @@ import java.util.List;
 
 @Service
 public class PortfolioSiloServiceImpl implements PortfolioSiloService {
+
+    private static final ObjectMapper PAYLOAD_MAPPER = new ObjectMapper();
 
     private final PortfolioSiloMapper siloMapper;
     private final PortfolioMapper portfolioMapper;
@@ -118,9 +122,15 @@ public class PortfolioSiloServiceImpl implements PortfolioSiloService {
 
     @Override
     public void updatePayload(Long portfolioId, String userId, String silo, String payloadJson) {
-        PortfolioSiloPo po = requireSiloForUser(portfolioId, userId, silo);
-        String json = StringUtils.isBlank(payloadJson) ? "{}" : payloadJson;
-        siloMapper.updatePayload(po.getId(), json);
+        if (!PortfolioConstants.SILO_DISCIPLINE.equals(StringUtils.trimToNull(silo))) {
+            throw new BizException(ResponseCode.PARAM_ERROR, PortfolioConstants.MESSAGE_DISCIPLINE_PAYLOAD_ONLY);
+        }
+        String json = requireJsonObject(payloadJson);
+        PortfolioSiloPo po = requireSiloForUser(portfolioId, userId, PortfolioConstants.SILO_DISCIPLINE);
+        int updated = siloMapper.updatePayload(po.getId(), portfolioId, userId, json);
+        if (updated != 1) {
+            throw new BizException(ResponseCode.DATA_NOT_FOUND, PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND);
+        }
     }
 
     @Override
@@ -140,6 +150,58 @@ public class PortfolioSiloServiceImpl implements PortfolioSiloService {
         if (portfolio == null) {
             throw new BizException(ResponseCode.DATA_NOT_FOUND, PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND);
         }
+        ensureDefaultSilos(portfolioId, userId);
         return portfolio;
+    }
+
+    /**
+     * 组合已确认存在且属于当前用户之后，缺 MANUAL 或 DISCIPLINE 分仓行时补上。
+     * 用 uq_portfolio_silo (portfolio_id, silo) 做 ON CONFLICT DO NOTHING，随后由调用方再查一次。
+     */
+    private void ensureDefaultSilos(Long portfolioId, String userId) {
+        List<PortfolioSiloPo> existing = siloMapper.listByPortfolio(portfolioId, userId);
+        boolean hasManual = false;
+        boolean hasDiscipline = false;
+        if (existing != null) {
+            for (PortfolioSiloPo row : existing) {
+                if (PortfolioConstants.SILO_MANUAL.equals(row.getSilo())) {
+                    hasManual = true;
+                } else if (PortfolioConstants.SILO_DISCIPLINE.equals(row.getSilo())) {
+                    hasDiscipline = true;
+                }
+            }
+        }
+        if (hasManual && hasDiscipline) {
+            return;
+        }
+        if (!hasManual) {
+            insertDefaultSilo(portfolioId, userId, PortfolioConstants.SILO_MANUAL);
+        }
+        if (!hasDiscipline) {
+            insertDefaultSilo(portfolioId, userId, PortfolioConstants.SILO_DISCIPLINE);
+        }
+    }
+
+    private void insertDefaultSilo(Long portfolioId, String userId, String silo) {
+        PortfolioSiloPo po = new PortfolioSiloPo();
+        po.setPortfolioId(portfolioId);
+        po.setUserId(userId);
+        po.setSilo(silo);
+        po.setPayloadJson("{}");
+        siloMapper.insertIgnore(po);
+    }
+
+    private static String requireJsonObject(String payloadJson) {
+        String json = StringUtils.isBlank(payloadJson) ? "{}" : payloadJson.trim();
+        JsonNode node;
+        try {
+            node = PAYLOAD_MAPPER.readTree(json);
+        } catch (Exception ignored) {
+            throw new BizException(ResponseCode.PARAM_ERROR, PortfolioConstants.MESSAGE_PAYLOAD_JSON_OBJECT);
+        }
+        if (node == null || !node.isObject()) {
+            throw new BizException(ResponseCode.PARAM_ERROR, PortfolioConstants.MESSAGE_PAYLOAD_JSON_OBJECT);
+        }
+        return json;
     }
 }

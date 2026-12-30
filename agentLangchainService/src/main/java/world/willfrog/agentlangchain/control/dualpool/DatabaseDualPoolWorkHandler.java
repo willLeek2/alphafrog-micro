@@ -1020,6 +1020,11 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             persistInfrastructureFailure(run, plan, completed, "empty_final_answer", null);
             return;
         }
+        if (backtestArtifactsMissing(run)) {
+            persistInfrastructureFailure(run, plan, completed,
+                    "backtest_ledger_artifacts_missing_or_invalid", null);
+            return;
+        }
         LangchainLinearRunPipelineImpl.DualPoolNodeContext context = null;
         try {
             context = dualPoolRunContext.rebuildDualPoolNodeContext(run.getId());
@@ -1053,6 +1058,14 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         BacktestLedgerArtifactValidator.BacktestValidationResult validation =
                 backtestLedgerArtifactValidator.validate(run);
         return validation.complete() ? validation.structuredAnswer() : null;
+    }
+
+    private boolean backtestArtifactsMissing(AgentRun run) {
+        if (run == null || backtestLedgerArtifactValidator == null
+                || !BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper)) {
+            return false;
+        }
+        return !backtestLedgerArtifactValidator.validate(run).complete();
     }
 
     /**

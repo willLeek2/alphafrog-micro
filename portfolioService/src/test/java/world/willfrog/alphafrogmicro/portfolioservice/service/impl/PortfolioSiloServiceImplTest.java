@@ -46,6 +46,8 @@ class PortfolioSiloServiceImplTest {
     @BeforeEach
     void setUp() {
         service = new PortfolioSiloServiceImpl(siloMapper, portfolioMapper, valuationService);
+        Mockito.lenient().when(siloMapper.listByPortfolio(any(), any()))
+                .thenReturn(List.of(silo(10L, "MANUAL"), silo(11L, "DISCIPLINE")));
     }
 
     @Test
@@ -89,15 +91,60 @@ class PortfolioSiloServiceImplTest {
     }
 
     @Test
-    void missingPortfolioOrSiloRecordIsNotFound() {
+    void missingPortfolioIsNotFoundAndDoesNotInsertSilos() {
         when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(null);
-        assertEquals(ResponseCode.DATA_NOT_FOUND,
-                assertThrows(BizException.class, () -> service.requireSiloForUser(1L, "u", "MANUAL")).getCode());
+        BizException error = assertThrows(BizException.class, () -> service.requireSiloForUser(1L, "u", "MANUAL"));
+        assertEquals(ResponseCode.DATA_NOT_FOUND, error.getCode());
+        assertEquals(PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND, error.getMessage());
+        verify(siloMapper, never()).listByPortfolio(any(), any());
+        verify(siloMapper, never()).insertIgnore(any());
+    }
 
-        Mockito.when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
-        Mockito.when(siloMapper.findByPortfolioAndSilo(1L, "DISCIPLINE")).thenReturn(null);
-        assertEquals(ResponseCode.DATA_NOT_FOUND,
-                assertThrows(BizException.class, () -> service.requireSiloForUser(1L, "u", "DISCIPLINE")).getCode());
+    @Test
+    void missingDefaultSiloRowsAreInsertedThenRequeried() {
+        when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
+        when(siloMapper.listByPortfolio(1L, "u")).thenReturn(List.of());
+        when(siloMapper.findByPortfolioAndSilo(1L, "DISCIPLINE")).thenReturn(silo(11L, "DISCIPLINE"));
+
+        PortfolioSiloPo found = service.requireSiloForUser(1L, "u", "DISCIPLINE");
+
+        assertEquals(11L, found.getId());
+        ArgumentCaptor<PortfolioSiloPo> inserted = ArgumentCaptor.forClass(PortfolioSiloPo.class);
+        verify(siloMapper, Mockito.times(2)).insertIgnore(inserted.capture());
+        assertEquals(List.of("MANUAL", "DISCIPLINE"),
+                inserted.getAllValues().stream().map(PortfolioSiloPo::getSilo).toList());
+        assertEquals("{}", inserted.getAllValues().get(0).getPayloadJson());
+        assertEquals("{}", inserted.getAllValues().get(1).getPayloadJson());
+        assertEquals(1L, inserted.getAllValues().get(0).getPortfolioId());
+        assertEquals("u", inserted.getAllValues().get(1).getUserId());
+        verify(siloMapper).findByPortfolioAndSilo(1L, "DISCIPLINE");
+    }
+
+    @Test
+    void missingOnlyDisciplineSiloInsertsThatRow() {
+        when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
+        when(siloMapper.listByPortfolio(1L, "u")).thenReturn(List.of(silo(10L, "MANUAL")));
+        when(siloMapper.findByPortfolioAndSilo(1L, "DISCIPLINE")).thenReturn(silo(11L, "DISCIPLINE"));
+
+        assertEquals(11L, service.requireSiloForUser(1L, "u", "DISCIPLINE").getId());
+
+        ArgumentCaptor<PortfolioSiloPo> inserted = ArgumentCaptor.forClass(PortfolioSiloPo.class);
+        verify(siloMapper).insertIgnore(inserted.capture());
+        assertEquals("DISCIPLINE", inserted.getValue().getSilo());
+        assertEquals("{}", inserted.getValue().getPayloadJson());
+    }
+
+    @Test
+    void listSilosRequeriesAfterInsertingMissingDefaultRows() {
+        when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
+        List<PortfolioSiloPo> both = List.of(silo(10L, "MANUAL"), silo(11L, "DISCIPLINE"));
+        when(siloMapper.listByPortfolio(1L, "u")).thenReturn(List.of(), both);
+
+        List<PortfolioSiloPo> listed = service.listSilos(1L, "u");
+
+        assertEquals(both, listed);
+        verify(siloMapper, Mockito.times(2)).insertIgnore(any());
+        verify(siloMapper, Mockito.times(2)).listByPortfolio(1L, "u");
     }
 
     @Test
@@ -127,23 +174,57 @@ class PortfolioSiloServiceImplTest {
     }
 
     @Test
-    void updatePayloadWritesFullJsonAfterRequireSiloForUser() {
+    void updatePayloadMergesJsonObjectOnDisciplineSilo() {
         when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
         when(siloMapper.findByPortfolioAndSilo(1L, "DISCIPLINE")).thenReturn(silo(11L, "DISCIPLINE"));
+        when(siloMapper.updatePayload(11L, 1L, "u", "{\"latestRunId\":\"r1\"}")).thenReturn(1);
 
         service.updatePayload(1L, "u", "DISCIPLINE", "{\"latestRunId\":\"r1\"}");
 
-        verify(siloMapper).updatePayload(11L, "{\"latestRunId\":\"r1\"}");
+        verify(siloMapper).updatePayload(11L, 1L, "u", "{\"latestRunId\":\"r1\"}");
     }
 
     @Test
     void updatePayloadBlankJsonStoresEmptyObject() {
         when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
         when(siloMapper.findByPortfolioAndSilo(1L, "DISCIPLINE")).thenReturn(silo(11L, "DISCIPLINE"));
+        when(siloMapper.updatePayload(11L, 1L, "u", "{}")).thenReturn(1);
 
         service.updatePayload(1L, "u", "DISCIPLINE", "  ");
 
-        verify(siloMapper).updatePayload(11L, "{}");
+        verify(siloMapper).updatePayload(11L, 1L, "u", "{}");
+    }
+
+    @Test
+    void updatePayloadRejectsNonDisciplineSilo() {
+        BizException manual = assertThrows(BizException.class,
+                () -> service.updatePayload(1L, "u", "MANUAL", "{\"latestRunId\":\"r1\"}"));
+        assertEquals(ResponseCode.PARAM_ERROR, manual.getCode());
+        assertEquals(PortfolioConstants.MESSAGE_DISCIPLINE_PAYLOAD_ONLY, manual.getMessage());
+        verify(siloMapper, never()).updatePayload(any(), any(), any(), any());
+    }
+
+    @Test
+    void updatePayloadRejectsArrayScalarAndBrokenJson() {
+        assertEquals(PortfolioConstants.MESSAGE_PAYLOAD_JSON_OBJECT,
+                assertThrows(BizException.class, () -> service.updatePayload(1L, "u", "DISCIPLINE", "[1]")).getMessage());
+        assertEquals(PortfolioConstants.MESSAGE_PAYLOAD_JSON_OBJECT,
+                assertThrows(BizException.class, () -> service.updatePayload(1L, "u", "DISCIPLINE", "\"x\"")).getMessage());
+        assertEquals(PortfolioConstants.MESSAGE_PAYLOAD_JSON_OBJECT,
+                assertThrows(BizException.class, () -> service.updatePayload(1L, "u", "DISCIPLINE", "{")).getMessage());
+        verify(siloMapper, never()).updatePayload(any(), any(), any(), any());
+    }
+
+    @Test
+    void updatePayloadZeroRowsIsNotFound() {
+        when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
+        when(siloMapper.findByPortfolioAndSilo(1L, "DISCIPLINE")).thenReturn(silo(11L, "DISCIPLINE"));
+        when(siloMapper.updatePayload(11L, 1L, "u", "{\"a\":1}")).thenReturn(0);
+
+        BizException error = assertThrows(BizException.class,
+                () -> service.updatePayload(1L, "u", "DISCIPLINE", "{\"a\":1}"));
+        assertEquals(ResponseCode.DATA_NOT_FOUND, error.getCode());
+        assertEquals(PortfolioConstants.MESSAGE_PORTFOLIO_NOT_FOUND, error.getMessage());
     }
 
     @Test

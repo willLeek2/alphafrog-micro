@@ -134,6 +134,121 @@ class BacktestLedgerArtifactValidatorTest {
         assertThat(validator.validate(runWithInitial()).complete()).isFalse();
     }
 
+    @Test
+    void newerPassingSummaryGroupBeatsOlderRejection() throws Exception {
+        Map<String, Object> oldDigest = new TreeMap<>();
+        oldDigest.put("message", BacktestSceneSupport.LOT_REJECT_MESSAGE);
+        oldDigest.put("status", BacktestSceneSupport.REJECT_STATUS);
+        oldDigest.put("violationCount", 1);
+        Map<String, Object> oldBody = new LinkedHashMap<>();
+        oldBody.put("status", BacktestSceneSupport.REJECT_STATUS);
+        oldBody.put("message", BacktestSceneSupport.LOT_REJECT_MESSAGE);
+        oldBody.put("detail", "旧回执");
+        oldBody.put("violationCount", 1);
+        oldBody.put("integritySha256", integrity(BacktestSceneSupport.REJECT_DIGEST_CONSTANT, DATASET1_SHA, oldDigest));
+        AgentRunArtifact oldRejection = writeArtifact("old-task", BacktestSceneSupport.REJECTION_FILE, oldBody,
+                java.time.OffsetDateTime.parse("2026-01-01T00:00:00Z"), 1L);
+
+        Map<String, Object> digest = summaryDigest(0, "100000.00", "0.00", "0.00", "100000.00", "0.00");
+        String integrity = integrity(BacktestSceneSupport.LEDGER_DIGEST_CONSTANT, DATASET1_SHA, digest);
+        Map<String, Object> summary = new LinkedHashMap<>(digest);
+        summary.put("schemaVersion", "1");
+        summary.put("startDate", "2020-01-01");
+        summary.put("endDate", "2024-12-31");
+        summary.put("initialAssetValue", "100000.00");
+        summary.put("returnRate", "0");
+        summary.put("maxDrawdown", "0.00");
+        summary.put("exportComplete", true);
+        summary.put("integritySha256", integrity);
+        AgentRunArtifact summaryRow = writeArtifact("new-task", BacktestSceneSupport.SUMMARY_FILE, summary,
+                java.time.OffsetDateTime.parse("2026-02-01T00:00:00Z"), 20L);
+        AgentRunArtifact tradesRow = writeArtifact("new-task", BacktestSceneSupport.TRADES_FILE,
+                Map.of("schemaVersion", "1", "trades", List.of()),
+                java.time.OffsetDateTime.parse("2026-02-01T00:00:00Z"), 21L);
+        when(artifactMapper.listByRunId(RUN_ID)).thenReturn(List.of(oldRejection, summaryRow, tradesRow));
+
+        BacktestLedgerArtifactValidator.BacktestValidationResult result = validator.validate(runWithInitial());
+
+        assertThat(result.complete()).isTrue();
+        assertThat(result.structuredAnswer().get("rejectedLotSize")).isEqualTo(false);
+        assertThat(result.structuredAnswer().get("summaryArtifactId")).isEqualTo(summaryRow.getArtifactId());
+    }
+
+    @Test
+    void violationCountIsReadFromReceiptNotHardcoded() throws Exception {
+        Map<String, Object> digest = new TreeMap<>();
+        digest.put("message", BacktestSceneSupport.LOT_REJECT_MESSAGE);
+        digest.put("status", BacktestSceneSupport.REJECT_STATUS);
+        digest.put("violationCount", 2);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", BacktestSceneSupport.REJECT_STATUS);
+        body.put("message", BacktestSceneSupport.LOT_REJECT_MESSAGE);
+        body.put("detail", "两处手数违规");
+        body.put("violationCount", 2);
+        body.put("integritySha256", integrity(BacktestSceneSupport.REJECT_DIGEST_CONSTANT, DATASET1_SHA, digest));
+        when(artifactMapper.listByRunId(RUN_ID)).thenReturn(List.of(
+                writeArtifact("t-count", BacktestSceneSupport.REJECTION_FILE, body)));
+
+        assertThat(validator.validate(runWithInitial()).complete()).isTrue();
+    }
+
+    @Test
+    void commissionRateToleranceIsOneMillionth() throws Exception {
+        Map<String, Object> digest = summaryDigest(0, "100000.00", "0.00", "0.00", "100000.00", "0.00");
+        digest.put("commissionRate", "0.000260");
+        String integrity = integrity(BacktestSceneSupport.LEDGER_DIGEST_CONSTANT, DATASET1_SHA, digest);
+        Map<String, Object> summary = new LinkedHashMap<>(digest);
+        summary.put("startDate", "2020-01-01");
+        summary.put("endDate", "2024-12-31");
+        summary.put("initialAssetValue", "100000.00");
+        summary.put("returnRate", "0");
+        summary.put("maxDrawdown", "0.00");
+        summary.put("exportComplete", true);
+        summary.put("integritySha256", integrity);
+        when(artifactMapper.listByRunId(RUN_ID)).thenReturn(List.of(
+                writeArtifact("t-rate", BacktestSceneSupport.SUMMARY_FILE, summary),
+                writeArtifact("t-rate", BacktestSceneSupport.TRADES_FILE, Map.of("schemaVersion", "1", "trades", List.of()))));
+
+        assertThat(validator.validate(runWithInitial()).complete()).isFalse();
+    }
+
+    @Test
+    void exportCompleteFalseIsNotComplete() throws Exception {
+        Map<String, Object> digest = summaryDigest(0, "100000.00", "0.00", "0.00", "100000.00", "0.00");
+        String integrity = integrity(BacktestSceneSupport.LEDGER_DIGEST_CONSTANT, DATASET1_SHA, digest);
+        Map<String, Object> summary = new LinkedHashMap<>(digest);
+        summary.put("startDate", "2020-01-01");
+        summary.put("endDate", "2024-12-31");
+        summary.put("initialAssetValue", "100000.00");
+        summary.put("returnRate", "0");
+        summary.put("maxDrawdown", "0.00");
+        summary.put("exportComplete", false);
+        summary.put("integritySha256", integrity);
+        when(artifactMapper.listByRunId(RUN_ID)).thenReturn(List.of(
+                writeArtifact("t-export", BacktestSceneSupport.SUMMARY_FILE, summary),
+                writeArtifact("t-export", BacktestSceneSupport.TRADES_FILE, Map.of("schemaVersion", "1", "trades", List.of()))));
+
+        assertThat(validator.validate(runWithInitial()).complete()).isFalse();
+    }
+
+    @Test
+    void pathOutsideArtifactRootIsNotRead() throws Exception {
+        Path outside = tempDir.resolve("outside.json");
+        Files.writeString(outside, "{\"status\":\"REJECTED_LOT_SIZE_RULE\"}", StandardCharsets.UTF_8);
+        AgentRunArtifact escaped = AgentRunArtifact.builder()
+                .artifactId("escaped")
+                .runId(RUN_ID)
+                .taskId("t-escape")
+                .filename(BacktestSceneSupport.REJECTION_FILE)
+                .relativePath("../outside.json")
+                .producedAt(java.time.OffsetDateTime.parse("2026-03-01T00:00:00Z"))
+                .id(99L)
+                .build();
+        when(artifactMapper.listByRunId(RUN_ID)).thenReturn(List.of(escaped));
+
+        assertThat(validator.validate(runWithInitial()).complete()).isFalse();
+    }
+
     private AgentRunArtifact writeArtifact(String taskId, String filename, Object body) throws Exception {
         Path file = artifactRoot.resolve(RUN_ID).resolve(taskId).resolve(filename);
         Files.createDirectories(file.getParent());
@@ -144,7 +259,17 @@ class BacktestLedgerArtifactValidatorTest {
                 .taskId(taskId)
                 .filename(filename)
                 .relativePath(artifactRoot.relativize(file).toString().replace('\\', '/'))
+                .producedAt(java.time.OffsetDateTime.parse("2026-01-01T00:00:00Z"))
+                .id(1L)
                 .build();
+    }
+
+    private AgentRunArtifact writeArtifact(String taskId, String filename, Object body,
+                                           java.time.OffsetDateTime producedAt, long id) throws Exception {
+        AgentRunArtifact artifact = writeArtifact(taskId, filename, body);
+        artifact.setProducedAt(producedAt);
+        artifact.setId(id);
+        return artifact;
     }
 
     private AgentRun runWithInitial() {

@@ -33,9 +33,18 @@ Detail: {{detail}}
 
 1. 本场景只能按 LINEAR 线性顺序拆待办，不要规划可并行节点。
 2. 默认成交价为当日最高价与最低价的平均价 hl_avg，即 (high+low)/2。若分钟行情或盘口数据缺失，回落到辅助库可用的日线成交时点，并在结果中注明实际使用的成交时点。
-3. 遇到硬性手数违规时，必须调用 af_backtest_ledger.BacktestLedger.abort_lot_size_violation 写入违规回执并结束；不得自行编造结果表。
+3. 遇到硬性手数违规时，必须调用实例方法 ledger.abort_lot_size_violation(...) 写入违规回执并结束；不得自行编造结果表。
 4. 用户按比例或金额描述买卖时，在可用现金或可卖持仓内选择最接近目标金额的合法数量，不要为凑整而突破现金或可卖上限。
 5. 若回测起始年 start_year 大于 2017，且存在期初持仓或需要前置均线、动量等回看指标，调用 exportMarketHistory 时起始年取 max(2017, start_year-1)。
 6. 调用 executePython 时必须同时传入 dataset_ids="1" 以及行情导出对应的 manifest_ids。禁止对多表导出清单调用 load_manifest。
 7. 脚本必须使用 af_backtest_ledger.BacktestLedger；结束前必须调用 export() 或 abort_lot_size_violation。不得把自行打印的表格当作回测结果。
 8. 创业板属于深圳证券交易所（SZSE），证券代码后缀为 .SZ，不要当成上海证券交易所（SSE）。
+
+## 沙箱记账辅助库公开接口
+
+脚本必须按下面方式构造账本：
+
+from af_backtest_ledger import BacktestLedger
+ledger = BacktestLedger()
+
+公开方法签名：set_price_mode(mode: str) -> None；advance_to(date: str) -> None；get_cash() -> Decimal；get_position(ts_code: str) -> dict；get_available_qty(ts_code: str) -> int；get_total_value() -> Decimal；get_trading_days() -> list[str]；load_market_bars(ts_codes, start, end, columns=None)；buy(ts_code, qty, *, date=None) -> TradeResult；sell(ts_code, qty, *, date=None) -> TradeResult。date 只能用关键字传入，买卖方法禁止传入 price。abort_lot_size_violation 是实例方法，调用 ledger.abort_lot_size_violation(detail) 或 ledger.abort_lot_size_violation(message, detail)。export() -> None。TradeResult 字段：executed, skip_reason, filled_qty, price, commission。

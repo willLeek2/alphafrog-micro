@@ -17,6 +17,8 @@ public final class PortfolioConstants {
     public static final String MESSAGE_SILO_VALUE = "分仓只支持手动分仓或纪律分仓";
     public static final String MESSAGE_DISCIPLINE_MANUAL_INPUT =
             "纪律分仓的持仓只由规则触发产生，手工操作请在手动分仓录入";
+    public static final String MESSAGE_DISCIPLINE_PAYLOAD_ONLY = "只允许更新纪律分仓的扩展字段";
+    public static final String MESSAGE_PAYLOAD_JSON_OBJECT = "扩展字段必须是 JSON 对象";
     public static final String MESSAGE_CROSS_SILO_UPDATE = "不支持跨分仓修改交易";
     public static final String MESSAGE_INDEX_NOT_TRADABLE = "指数不能作为交易标的";
     public static final String MESSAGE_PORTFOLIO_NOT_FOUND = "组合不存在或已归档";
