@@ -45,4 +45,11 @@
           AND id = #{id}
         LIMIT 1
     </select>
+
+    <update id="updatePayload">
+        UPDATE alphafrog_portfolio_silo
+        SET payload = CAST(#{payloadJson} AS jsonb),
+            updated_at = now()
+        WHERE id = #{id}
+    </update>
 </mapper>

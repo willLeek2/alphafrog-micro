@@ -1,6 +1,6 @@
 """预装平台脚本的清单与摘要。
 
-七个平台脚本（两个数据集装载器 + 五个有界包装器模块）从「每任务拷进容器」
+预装平台脚本（两个数据集装载器、规则分仓回测记账辅助库、五个有界包装器模块）从「每任务拷进容器」
 改为「构建期预装进运行镜像 /opt/alphafrog/sandbox-platform/」。本模块是
 清单与摘要的唯一实现，供两侧共用：
 
@@ -34,10 +34,11 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-# 七个平台脚本文件名（与 app/af_dataset_loader.py、app/bounded_exec_wrapper.py
-# 等模块一一对应；顺序不参与摘要，摘要按文件名排序）。
+# 预装平台脚本文件名（两个数据集装载器、规则分仓回测记账辅助库、五个有界包装器）。
+# 顺序不参与摘要，摘要按文件名排序。
 PLATFORM_SCRIPT_NAMES: Tuple[str, ...] = (
     "af_dataset_loader.py",
+    "af_backtest_ledger.py",
     "dataset_manifest.py",
     "__init__.py",
     "output_capture.py",
@@ -88,7 +89,7 @@ def _locate_platform_script(root: Path, name: str) -> Path:
 
 
 def platform_scripts_manifest(app_dir: str | Path) -> List[Dict[str, str]]:
-    """七个平台脚本的清单：[{"name": 文件名, "sha256": 64 位小写十六进制}]。
+    """预装平台脚本的清单：[{"name": 文件名, "sha256": 64 位小写十六进制}]。
 
     按文件名排序，保证清单与摘要与目录遍历顺序无关。
     """
@@ -111,7 +112,7 @@ def _combined_digest(entries: List[Dict[str, str]]) -> str:
 
 
 def platform_scripts_digest(app_dir: str | Path) -> str:
-    """七个平台脚本的整体摘要，形如 ``sha256:<64 位小写十六进制>``。
+    """预装平台脚本的整体摘要，形如 ``sha256:<64 位小写十六进制>``。
 
     计算方式见模块 docstring；构建脚本、镜像内重算与服务启动期共用
     本函数，摘要按构造一致。

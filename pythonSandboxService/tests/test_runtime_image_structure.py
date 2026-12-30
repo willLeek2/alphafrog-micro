@@ -287,8 +287,8 @@ class TestPlatformPreinstallContract(unittest.TestCase):
     的宿主侧清单生成 / packageApis 写出 / 可读版本号标签。
     """
 
-    # 阶段 1 预装的七个平台脚本（装载器两个顶层、包装器五个在 app/ 子目录）。
-    PLATFORM_TOP_COPIES = ("af_dataset_loader.py", "dataset_manifest.py")
+    # 阶段 1 预装的八个平台脚本（装载器与回测辅助库三个顶层、包装器五个在 app/ 子目录）。
+    PLATFORM_TOP_COPIES = ("af_dataset_loader.py", "dataset_manifest.py", "af_backtest_ledger.py")
     PLATFORM_NESTED_COPIES = (
         "__init__.py",
         "output_capture.py",
@@ -311,10 +311,10 @@ class TestPlatformPreinstallContract(unittest.TestCase):
         phase2_start = self._phase_starts(lines)[1]
         head = "\n".join(lines[:phase2_start])
         self.assertIn(
-            "COPY app/af_dataset_loader.py app/dataset_manifest.py "
+            "COPY app/af_dataset_loader.py app/dataset_manifest.py app/af_backtest_ledger.py "
             "/opt/alphafrog/sandbox-platform/",
             head,
-            "阶段 1 必须把两个装载器脚本 COPY 到预装目录顶层",
+            "阶段 1 必须把装载器与回测辅助库 COPY 到预装目录顶层",
         )
         for name in self.PLATFORM_NESTED_COPIES:
             self.assertIn(

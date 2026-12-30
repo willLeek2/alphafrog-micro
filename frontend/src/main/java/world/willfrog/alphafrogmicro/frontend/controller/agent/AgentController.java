@@ -118,6 +118,7 @@ import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTracePartsServi
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTimelineMergeService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminOperationActions;
+import world.willfrog.alphafrogmicro.frontend.advice.BacktestHttpStatusAdvice;
 import world.willfrog.alphafrogmicro.frontend.service.audit.AdminOperationAuditService;
 
 import java.util.Optional;
@@ -2128,6 +2129,22 @@ public class AgentController {
                             ? "当前业务角色无权使用调试与阶段模型覆盖参数"
                             : e.getMessage(),
                     null);
+        }
+        if (msg.contains("backtest_span_exceeds_ten_years")) {
+            return ResponseWrapper.<T>builder()
+                    .code(ResponseCode.PARAM_ERROR.getCode())
+                    .errorCode(BacktestHttpStatusAdvice.SPAN_EXCEEDS_TEN_YEARS)
+                    .message(extractChineseReason(e.getMessage(), "回测区间不能超过十年"))
+                    .timestamp(System.currentTimeMillis())
+                    .build();
+        }
+        if (msg.contains("portfolio_access_denied")) {
+            return ResponseWrapper.<T>builder()
+                    .code(ResponseCode.FORBIDDEN.getCode())
+                    .errorCode(BacktestHttpStatusAdvice.PORTFOLIO_ACCESS_DENIED)
+                    .message(extractChineseReason(e.getMessage(), "无权访问该组合"))
+                    .timestamp(System.currentTimeMillis())
+                    .build();
         }
         ResponseWrapper<T> restoreError = mapWorkspaceRestoreError(e.getMessage());
         if (restoreError != null) {

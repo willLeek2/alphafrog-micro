@@ -188,7 +188,7 @@ COPY scripts/runtime_image_inventory.py /opt/alphafrog/build/runtime_image_inven
 # `python -m app.bounded_exec_wrapper` 运行，文件权限在阶段 2 统一收紧为
 # root 所有、0444。摘要器 platform_manifest.py 是纯标准库，阶段 2 在镜像内
 # 重算摘要与宿主写入的 OCI 标签核对（fail-closed），构建期冒烟用它比对清单。
-COPY app/af_dataset_loader.py app/dataset_manifest.py /opt/alphafrog/sandbox-platform/
+COPY app/af_dataset_loader.py app/dataset_manifest.py app/af_backtest_ledger.py /opt/alphafrog/sandbox-platform/
 COPY app/__init__.py app/output_capture.py app/bounded_exec_wrapper.py \
      app/capture_reader.py app/payload_contract.py \
      /opt/alphafrog/sandbox-platform/app/

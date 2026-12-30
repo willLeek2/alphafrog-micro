@@ -6,49 +6,19 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 
 /**
- * 把冻结输入写成无空白、键有序的紧凑 JSON，并对 UTF-8 字节做 SHA-256。
+ * 把对象写成无空白、键有序的紧凑 JSON，并对 UTF-8 字节做 SHA-256。
+ * 手动分仓结果快照用这里的规范化与哈希方法。
  */
 public final class FrozenInputCanonicalizer {
     public static final DateTimeFormatter DECISION_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssxxx");
 
     public static final Comparator<String> CODE_POINT_ORDER = FrozenInputCanonicalizer::compareCodePoints;
-    private static final Comparator<FrozenInput.FrozenRuleVersion> RANK_ORDER =
-            Comparator.comparingInt(FrozenInput.FrozenRuleVersion::rank);
-    private static final Comparator<FrozenInput.FrozenTarget> TARGET_ORDER =
-            Comparator.comparing(FrozenInput.FrozenTarget::symbol, CODE_POINT_ORDER)
-                    .thenComparing(FrozenInput.FrozenTarget::symbolType, CODE_POINT_ORDER);
 
     private FrozenInputCanonicalizer() {
-    }
-
-    public static String canonicalize(FrozenInput input) {
-        Map<String, String> root = new TreeMap<>(CODE_POINT_ORDER);
-        root.put("costs", writeCosts(input.costs()));
-        root.put("dataCutoffDate", quote(nullToEmpty(input.dataCutoffDate())));
-        root.put("dataSnapshotId", quote(nullToEmpty(input.dataSnapshotId())));
-        root.put("decisionTime", quote(formatDecisionTime(input)));
-        root.put("initialCash", quote(formatAmount(input.initialCash())));
-        root.put("ledgerCutoff", quote(nullToEmpty(input.ledgerCutoff())));
-        root.put("priceChoice", quote(nullToEmpty(input.priceChoice())));
-        root.put("range", writeRange(input.range()));
-        root.put("ruleVersions", writeRuleVersions(input.ruleVersions()));
-        root.put("silo", quote(nullToEmpty(input.silo())));
-        root.put("targets", writeTargets(input.targets()));
-        root.put("timezone", quote(nullToEmpty(input.timezone())));
-        return writeObject(root);
-    }
-
-    public static String canonicalizeLiveCosts(FrozenInput.FrozenCosts costs, String priceChoice) {
-        Map<String, String> fields = costFields(costs);
-        fields.put("priceChoice", quote(nullToEmpty(priceChoice)));
-        return writeObject(fields);
     }
 
     public static String sha256Hex(String canonicalJson) {
@@ -64,106 +34,6 @@ public final class FrozenInputCanonicalizer {
             hex.append(Character.forDigit(b & 0xf, 16));
         }
         return hex.toString();
-    }
-
-    private static String writeCosts(FrozenInput.FrozenCosts costs) {
-        return writeObject(costFields(costs));
-    }
-
-    private static Map<String, String> costFields(FrozenInput.FrozenCosts costs) {
-        Map<String, String> fields = new TreeMap<>(CODE_POINT_ORDER);
-        if (costs == null) {
-            return fields;
-        }
-        putQuantity(fields, "ashareLotSize", costs.ashareLotSize());
-        putQuantity(fields, "ashareLotStep", costs.ashareLotStep());
-        putRate(fields, "ashareLimitPct", costs.ashareLimitPct());
-        fields.put("feeAmountBySymbol", writeDecimalMap(costs.feeAmountBySymbol(), true));
-        fields.put("feeBySymbol", writeDecimalMap(costs.feeBySymbol(), false));
-        putRate(fields, "slippage", costs.slippage());
-        putQuantity(fields, "starLotSize", costs.starLotSize());
-        putQuantity(fields, "starLotStep", costs.starLotStep());
-        putRate(fields, "starLimitPct", costs.starLimitPct());
-        putRate(fields, "taxRate", costs.taxRate());
-        return fields;
-    }
-
-    private static void putQuantity(Map<String, String> fields, String key, BigDecimal value) {
-        if (value == null) {
-            return;
-        }
-        fields.put(key, quote(formatQuantity(value)));
-    }
-
-    private static void putRate(Map<String, String> fields, String key, BigDecimal value) {
-        if (value == null) {
-            return;
-        }
-        fields.put(key, quote(formatRate(value)));
-    }
-
-    private static String writeRange(FrozenInput.FrozenRange range) {
-        Map<String, String> fields = new TreeMap<>(CODE_POINT_ORDER);
-        if (range != null) {
-            fields.put("fromDate", quote(nullToEmpty(range.fromDate())));
-            fields.put("toDate", quote(nullToEmpty(range.toDate())));
-        }
-        return writeObject(fields);
-    }
-
-    private static String writeRuleVersions(List<FrozenInput.FrozenRuleVersion> ruleVersions) {
-        List<FrozenInput.FrozenRuleVersion> sorted = new ArrayList<>(
-                ruleVersions == null ? List.of() : ruleVersions);
-        sorted.sort(RANK_ORDER);
-        StringBuilder sb = new StringBuilder();
-        sb.append('[');
-        for (int i = 0; i < sorted.size(); i++) {
-            if (i > 0) {
-                sb.append(',');
-            }
-            FrozenInput.FrozenRuleVersion rule = sorted.get(i);
-            Map<String, String> fields = new TreeMap<>(CODE_POINT_ORDER);
-            fields.put("rank", Integer.toString(rule.rank()));
-            fields.put("ruleId", quote(nullToEmpty(rule.ruleId())));
-            fields.put("version", quote(nullToEmpty(rule.version())));
-            sb.append(writeObject(fields));
-        }
-        sb.append(']');
-        return sb.toString();
-    }
-
-    private static String writeTargets(List<FrozenInput.FrozenTarget> targets) {
-        List<FrozenInput.FrozenTarget> sorted = new ArrayList<>(targets == null ? List.of() : targets);
-        sorted.sort(TARGET_ORDER);
-        StringBuilder sb = new StringBuilder();
-        sb.append('[');
-        for (int i = 0; i < sorted.size(); i++) {
-            if (i > 0) {
-                sb.append(',');
-            }
-            FrozenInput.FrozenTarget target = sorted.get(i);
-            Map<String, String> fields = new TreeMap<>(CODE_POINT_ORDER);
-            fields.put("symbol", quote(nullToEmpty(target.symbol())));
-            fields.put("symbolType", quote(nullToEmpty(target.symbolType())));
-            fields.put("weight", quote(formatWeight(target.weight())));
-            sb.append(writeObject(fields));
-        }
-        sb.append(']');
-        return sb.toString();
-    }
-
-    private static String writeDecimalMap(Map<String, BigDecimal> values, boolean amount) {
-        Map<String, String> fields = new TreeMap<>(CODE_POINT_ORDER);
-        if (values != null) {
-            for (Map.Entry<String, BigDecimal> entry : values.entrySet()) {
-                if (entry.getKey() == null || entry.getValue() == null) {
-                    continue;
-                }
-                String encoded = amount ? formatAmount(entry.getValue()) : formatRate(entry.getValue());
-                fields.put(entry.getKey(), quote(encoded));
-            }
-        }
-        return writeObject(fields);
     }
 
     public static String writeEncodedObject(Map<String, String> encodedFields) {
@@ -242,10 +112,6 @@ public final class FrozenInputCanonicalizer {
             return "";
         }
         return DECISION_TIME.format(value);
-    }
-
-    private static String formatDecisionTime(FrozenInput input) {
-        return formatOffsetDateTime(input.decisionTime());
     }
 
     public static String formatWeight(BigDecimal weight) {

@@ -163,7 +163,7 @@ _PLATFORM_NESTED_NAMES = frozenset(
         "payload_contract.py",
     }
 )
-_PLATFORM_TOP_NAMES = frozenset({"af_dataset_loader.py", "dataset_manifest.py"})
+_PLATFORM_TOP_NAMES = frozenset({"af_dataset_loader.py", "dataset_manifest.py", "af_backtest_ledger.py"})
 
 
 def _materialize_platform_dir(root: Path) -> Path:

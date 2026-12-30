@@ -30,14 +30,6 @@ logging:
   level:
     world.willfrog.alphafrogmicro.portfolioservice: INFO
 
-portfolio:
-  backtest:
-    exchange: ${AF_BACKTEST_EXCHANGE:backtest.exchange}
-    queue: ${AF_BACKTEST_QUEUE:backtest.queue.portfolio}
-    routing-key: ${AF_BACKTEST_ROUTING_KEY:backtest.run}
-    producer-enabled: true
-    consumer-enabled: true
-
 dubbo:
   application:
     name: portfolio-service

@@ -127,6 +127,26 @@ class PortfolioSiloServiceImplTest {
     }
 
     @Test
+    void updatePayloadWritesFullJsonAfterRequireSiloForUser() {
+        when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
+        when(siloMapper.findByPortfolioAndSilo(1L, "DISCIPLINE")).thenReturn(silo(11L, "DISCIPLINE"));
+
+        service.updatePayload(1L, "u", "DISCIPLINE", "{\"latestRunId\":\"r1\"}");
+
+        verify(siloMapper).updatePayload(11L, "{\"latestRunId\":\"r1\"}");
+    }
+
+    @Test
+    void updatePayloadBlankJsonStoresEmptyObject() {
+        when(portfolioMapper.findByIdAndUser(1L, "u")).thenReturn(portfolio());
+        when(siloMapper.findByPortfolioAndSilo(1L, "DISCIPLINE")).thenReturn(silo(11L, "DISCIPLINE"));
+
+        service.updatePayload(1L, "u", "DISCIPLINE", "  ");
+
+        verify(siloMapper).updatePayload(11L, "{}");
+    }
+
+    @Test
     void getSiloIsTheInProcessEntryForPortfolio02UsingTodaysSnapshot() {
         PortfolioPo portfolio = portfolio();
         when(portfolioMapper.findByIdAndUser(1L, "7")).thenReturn(portfolio);

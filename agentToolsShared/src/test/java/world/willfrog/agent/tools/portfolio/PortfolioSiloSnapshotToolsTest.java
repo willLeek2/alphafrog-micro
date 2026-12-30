@@ -2,6 +2,7 @@ package world.willfrog.agent.tools.portfolio;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.dubbo.rpc.RpcException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.context.AgentContext;
@@ -12,6 +13,7 @@ import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
 import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.SiloMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.ValuationPositionMessage;
+import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
 
 import java.lang.reflect.Field;
 
@@ -89,6 +91,77 @@ class PortfolioSiloSnapshotToolsTest {
         PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, mock(PortfolioDubboService.class));
         JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024/01/02"));
         assertEquals("SNAPSHOT_DATE_INVALID", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void emptySiloListReturnsDateNoValuation() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenReturn(PortfolioMessage.newBuilder().setId(9).build());
+        when(dubbo.listPortfolioSilos(any())).thenReturn(ListPortfolioSilosResponse.getDefaultInstance());
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_DATE_NO_VALUATION", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void blankValuationDateReturnsDateNoValuation() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenReturn(PortfolioMessage.newBuilder().setId(9).build());
+        when(dubbo.listPortfolioSilos(any())).thenReturn(ListPortfolioSilosResponse.newBuilder()
+                .addItems(SiloMessage.newBuilder().setSilo("MANUAL").setValuationDate("").build())
+                .build());
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_DATE_NO_VALUATION", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void getPortfolioBiz404KeepsPortfolioNotFound() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenThrow(new RpcException(RpcException.BIZ_EXCEPTION,
+                PortfolioRpcMarkers.formatBizPayload(404, "组合不存在或已归档")));
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "DISCIPLINE", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_PORTFOLIO_NOT_FOUND", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void getPortfolioTransportFailureReturnsDownstreamUnavailable() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenThrow(new RpcException("timeout waiting for provider"));
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "DISCIPLINE", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void listSilosTransportFailureReturnsDownstreamUnavailable() throws Exception {
+        AgentContext.setUserId("user-1");
+        PortfolioDubboService dubbo = mock(PortfolioDubboService.class);
+        when(dubbo.getPortfolio(any())).thenReturn(PortfolioMessage.newBuilder().setId(9).build());
+        when(dubbo.listPortfolioSilos(any())).thenThrow(new RpcException("network disconnected"));
+        PortfolioSiloSnapshotTools tools = new PortfolioSiloSnapshotTools(objectMapper, dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getPortfolioSiloSnapshot("9", "MANUAL", "2024-01-02"));
+
+        assertFalse(root.path("ok").asBoolean());
+        assertEquals("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", root.path("error").path("code").asText());
     }
 
     @Test

@@ -117,6 +117,13 @@ public class PortfolioSiloServiceImpl implements PortfolioSiloService {
     }
 
     @Override
+    public void updatePayload(Long portfolioId, String userId, String silo, String payloadJson) {
+        PortfolioSiloPo po = requireSiloForUser(portfolioId, userId, silo);
+        String json = StringUtils.isBlank(payloadJson) ? "{}" : payloadJson;
+        siloMapper.updatePayload(po.getId(), json);
+    }
+
+    @Override
     public PortfolioSiloPo requireSilo(long portfolioId, String silo) {
         if (silo == null || !PortfolioConstants.SILO_ORDER.contains(silo)) {
             throw new BizException(ResponseCode.PARAM_ERROR, PortfolioConstants.MESSAGE_SILO_VALUE);

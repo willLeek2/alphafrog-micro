@@ -6,16 +6,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.ListResultSnapshotsRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradeBatchItemMessage;
+import world.willfrog.alphafrogmicro.portfolio.idl.UpdatePortfolioSiloPayloadRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.UpdatePortfolioSiloPayloadResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.SiloSnapshot;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradeMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesBatchCreateRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesBatchCreateResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesCreateRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesCreateResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.UpdateTradeRequest;
-import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCheckService;
-import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeAutoDeposit;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeBatchCreateResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.TradeBatchItemResult;
@@ -35,6 +38,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.snapshot.ResultSnapshotSer
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -42,6 +46,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -69,10 +75,6 @@ class PortfolioDubboServiceImplTest {
     @Mock
     private TradeBatchImportService tradeBatchImportService;
     @Mock
-    private DisciplineRuleService disciplineRuleService;
-    @Mock
-    private DisciplineCheckService disciplineCheckService;
-    @Mock
     private ResultSnapshotService resultSnapshotService;
     @Mock
     private ResultSnapshotFreezeSupport freezeSupport;
@@ -91,8 +93,6 @@ class PortfolioDubboServiceImplTest {
                 siloService,
                 cashFlowService,
                 tradeBatchImportService,
-                disciplineRuleService,
-                disciplineCheckService,
                 resultSnapshotService,
                 freezeSupport);
     }
@@ -149,6 +149,40 @@ class PortfolioDubboServiceImplTest {
         assertTrue(second.getTrade().hasAutoDeposit());
         assertEquals("1000.000000", second.getTrade().getAutoDeposit().getAmount());
         assertEquals(57L, second.getTrade().getAutoDeposit().getFlowId());
+    }
+
+    @Test
+    void updatePortfolioSiloPayloadStoresFullJson() {
+        doNothing().when(siloService).updatePayload(eq(1L), eq("u"), eq("DISCIPLINE"), eq("{\"latestRunId\":\"r1\"}"));
+
+        UpdatePortfolioSiloPayloadResponse response = dubboService.updatePortfolioSiloPayload(
+                UpdatePortfolioSiloPayloadRequest.newBuilder()
+                        .setUserId("u")
+                        .setPortfolioId(1L)
+                        .setSilo("DISCIPLINE")
+                        .setPayloadJson("{\"latestRunId\":\"r1\"}")
+                        .build());
+
+        assertEquals("{\"latestRunId\":\"r1\"}", response.getPayloadJson());
+        verify(siloService).updatePayload(1L, "u", "DISCIPLINE", "{\"latestRunId\":\"r1\"}");
+    }
+
+    @Test
+    void listPortfolioSilosSerializesPayloadAsCompactJson() {
+        when(siloService.snapshots(1L, "u", "")).thenReturn(List.of(
+                SiloSnapshot.builder()
+                        .portfolioId(1L)
+                        .silo("DISCIPLINE")
+                        .payload(Map.of("latestRunId", "r1"))
+                        .build()));
+
+        ListPortfolioSilosResponse response = dubboService.listPortfolioSilos(
+                ListPortfolioSilosRequest.newBuilder()
+                        .setUserId("u")
+                        .setPortfolioId(1L)
+                        .build());
+
+        assertEquals("{\"latestRunId\":\"r1\"}", response.getItems(0).getPayloadJson());
     }
 
     @Test

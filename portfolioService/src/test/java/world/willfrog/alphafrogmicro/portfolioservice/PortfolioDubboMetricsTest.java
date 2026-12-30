@@ -19,8 +19,6 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioMetricsService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioSiloService;
-import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineCheckService;
-import world.willfrog.alphafrogmicro.portfolioservice.discipline.DisciplineRuleService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeBatchImportService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
@@ -60,10 +58,6 @@ class PortfolioDubboMetricsTest {
     @Mock
     private TradeBatchImportService tradeBatchImportService;
     @Mock
-    private DisciplineRuleService disciplineRuleService;
-    @Mock
-    private DisciplineCheckService disciplineCheckService;
-    @Mock
     private ResultSnapshotService resultSnapshotService;
     @Mock
     private ResultSnapshotFreezeSupport freezeSupport;
@@ -82,8 +76,6 @@ class PortfolioDubboMetricsTest {
                 siloService,
                 cashFlowService,
                 tradeBatchImportService,
-                disciplineRuleService,
-                disciplineCheckService,
                 resultSnapshotService,
                 freezeSupport);
     }

@@ -52,6 +52,7 @@ PLATFORM_MANIFEST_PATH = "/opt/alphafrog/build/platform-scripts.json"
 # 与 app/platform_manifest.py 的 PLATFORM_SCRIPT_NAMES 保持一致。
 PLATFORM_SCRIPT_NAMES: Tuple[str, ...] = (
     "af_dataset_loader.py",
+    "af_backtest_ledger.py",
     "dataset_manifest.py",
     "__init__.py",
     "output_capture.py",
@@ -63,6 +64,7 @@ PLATFORM_SCRIPT_NAMES: Tuple[str, ...] = (
 # import 名与文件名的对应：装载器是顶层模块，包装器是 app 包成员。
 PLATFORM_IMPORT_NAMES: Tuple[str, ...] = (
     "af_dataset_loader",
+    "af_backtest_ledger",
     "dataset_manifest",
     "app",
     "app.output_capture",

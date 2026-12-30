@@ -27,6 +27,7 @@ PLATFORM_MANIFEST_SCRIPT = SERVICE_ROOT / "app" / "platform_manifest.py"
 EXPECTED_NAMES = frozenset(
     {
         "af_dataset_loader.py",
+        "af_backtest_ledger.py",
         "dataset_manifest.py",
         "__init__.py",
         "output_capture.py",
@@ -93,7 +94,7 @@ class PlatformScriptsManifestTest(unittest.TestCase):
             platform_scripts_manifest,
         )
 
-        self.assertEqual(7, len(PLATFORM_SCRIPT_NAMES))
+        self.assertEqual(8, len(PLATFORM_SCRIPT_NAMES))
         self.assertEqual(EXPECTED_NAMES, set(PLATFORM_SCRIPT_NAMES))
         # 真实服务仓库本身就是一份平铺布局：清单必须完整覆盖七个文件。
         entries = platform_scripts_manifest(SERVICE_ROOT / "app")

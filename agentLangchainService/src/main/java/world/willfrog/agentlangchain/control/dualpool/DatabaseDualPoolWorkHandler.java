@@ -19,6 +19,8 @@ import world.willfrog.agent.platform.coordination.RunCoordinationDeferReason;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.backtest.BacktestLedgerArtifactValidator;
+import world.willfrog.agent.platform.backtest.BacktestSceneSupport;
 import world.willfrog.agent.platform.form.RootFormLock;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
 import world.willfrog.agent.platform.lease.RunServiceLease;
@@ -136,6 +138,9 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private volatile long routingIsolatedLastRound;
     /** 固定条带锁不会按 runId 增长，也不会在旧协调回合仍等待时被删除并创建第二把锁。 */
     private final Object[] runLockStripes = createRunLockStripes();
+
+    @Autowired(required = false)
+    private BacktestLedgerArtifactValidator backtestLedgerArtifactValidator;
 
     @Autowired
     public DatabaseDualPoolWorkHandler(
@@ -807,6 +812,9 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
 
         boolean useDag = ExecutionModeResolver.inspectFrozen(plan).useDag();
+        if (BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper)) {
+            useDag = false;
+        }
         String schedulerVersion = run.getSchedulerVersion();
         List<NodeWorkDraft> drafts = useDag
                 ? planAdapter.runnableDag(run.getId(), generation, plan, completedIds, existingIds,
@@ -819,7 +827,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             return;
         }
         if (!drafts.isEmpty()) {
-            createTodoWorkItems(drafts, completed, latestSegments, turn);
+            createTodoWorkItems(run, plan, drafts, completed, latestSegments, turn);
             return;
         }
         // 没有新节点可建、也没有失败：这一次协调只是在等已经在跑的节点，记一次被服务过。
@@ -922,7 +930,9 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
      * 以及全局高水位。前两道是给单张图和单个回合设的上限，第三道是全局的：到高水位就整批停新增，
      * 直到回落到低水位才恢复，中途不允许因为「已经低于高水位」提前开闸。</p>
      */
-    private void createTodoWorkItems(List<NodeWorkDraft> drafts,
+    private void createTodoWorkItems(AgentRun run,
+                                     LangchainTodoPlan plan,
+                                     List<NodeWorkDraft> drafts,
                                      List<LangchainCompletedTodo> completed,
                                      Map<String, NodeWorkItem> latestSegments,
                                      CoordinationTurn turn) {
@@ -936,6 +946,12 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         Map<String, String> datasetRefs = datasetRefs(completed);
         int toolCallsUsed = completed.stream().mapToInt(todo ->
                 resultToolCalls(latestSegments.get(todo.getTodoId()))).sum();
+        boolean backtestScene = BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper);
+        List<TodoItem> planItems = plan == null || plan.getItems() == null ? List.of() : plan.getItems();
+        Set<String> completedIds = new LinkedHashSet<>();
+        for (LangchainCompletedTodo todo : completed) {
+            completedIds.add(todo.getTodoId());
+        }
         for (NodeWorkDraft draft : drafts.stream().limit(allowed).toList()) {
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("kind", KIND_TODO);
@@ -945,6 +961,12 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             payload.put("completedContext", completed);
             payload.put("datasetRefs", datasetRefs);
             payload.put("toolCallsUsed", toolCallsUsed);
+            String currentId = draft.item() == null ? "" : draft.item().getId();
+            boolean remainingTodosExist = planItems.stream()
+                    .map(TodoItem::getId)
+                    .anyMatch(id -> id != null && !id.equals(currentId) && !completedIds.contains(id));
+            payload.put("remainingTodosExist", remainingTodosExist);
+            payload.put("backtestScene", backtestScene);
             createAndHint(draft.identity(), draft.contextVersion(), draft.runControlVersion(), payload,
                     draft.schedulerVersion(), turn);
         }
@@ -1011,6 +1033,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                             .plan(plan)
                             .completedTodos(completed)
                             .toolCallsUsed(result.path("toolCallsUsed").asInt(0))
+                            .structuredAnswer(backtestStructuredAnswer(run))
                             .build());
             if (durable || terminalNow(run.getId())) {
                 releaseRun(run.getId());
@@ -1020,6 +1043,16 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         } finally {
             dualPoolRunContext.clearDualPoolNodeContext(run.getId());
         }
+    }
+
+    private Map<String, Object> backtestStructuredAnswer(AgentRun run) {
+        if (backtestLedgerArtifactValidator == null
+                || !BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper)) {
+            return null;
+        }
+        BacktestLedgerArtifactValidator.BacktestValidationResult validation =
+                backtestLedgerArtifactValidator.validate(run);
+        return validation.complete() ? validation.structuredAnswer() : null;
     }
 
     /**

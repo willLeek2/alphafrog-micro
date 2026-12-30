@@ -18,4 +18,6 @@ public interface PortfolioSiloMapper {
                                            @Param("silo") String silo);
 
     PortfolioSiloPo findById(@Param("portfolioId") Long portfolioId, @Param("id") Long id);
+
+    int updatePayload(@Param("id") Long id, @Param("payloadJson") String payloadJson);
 }

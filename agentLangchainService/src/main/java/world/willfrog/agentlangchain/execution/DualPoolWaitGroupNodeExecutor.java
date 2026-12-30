@@ -21,6 +21,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.backtest.BacktestLedgerArtifactValidator;
+import world.willfrog.agent.platform.backtest.BacktestSceneSupport;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunLlmCallCostTreeAggregate;
 import world.willfrog.agent.platform.exception.RunBudgetException;
@@ -116,6 +118,12 @@ public class DualPoolWaitGroupNodeExecutor {
     private static final int MAX_TOOL_ADMISSION_CORRECTIONS = 2;
     /** 修复回合后置条件点名要求的工具：模型必须在修复回合里真的重新执行一次。 */
     private static final String PYTHON_TOOL_NAME = ToolJobAnchor.EXECUTE_PYTHON_TOOL;
+    /** 回测尾节点发现缺少校验产物时注入的修复说明，要求模型重新调用沙箱记账辅助库。 */
+    static final String BACKTEST_TAIL_REPAIR_INSTRUCTION =
+            "规则分仓回测还没有通过记账辅助库写出校验产物。请调用 executePython，同时挂载 dataset_ids=\"1\" "
+                    + "与行情导出对应的 manifest_ids，用 af_backtest_ledger 写出「规则分仓回测汇总.json」和"
+                    + "「规则分仓完整交易记录.json」；若策略违反实际交易手数规则，则写出「规则分仓回测违规回执.json」。"
+                    + "不要自制表格绕过辅助库。";
 
     private final AgentPromptService promptService;
     @Autowired
@@ -152,6 +160,9 @@ public class DualPoolWaitGroupNodeExecutor {
     private StageModelExtension stageModelExtension = StageModelExtension.NONE;
     /** 修复回合判定器：恢复分段开始前从任务行现算；测试与不接任务存储的调用点保持为空。 */
     private PythonRepairRoundPlanner pythonRepairRoundPlanner;
+    /** 规则分仓回测尾节点核验：普通运行不注入，保持为空。 */
+    @Autowired(required = false)
+    private BacktestLedgerArtifactValidator backtestLedgerArtifactValidator;
     /** 等待组成员上限按组读取：这个值允许在运行期改，改完只影响之后新建的等待组。 */
     private final DualPoolSchedulerSettings settings;
     private final int maxMemberResultChars;
@@ -458,6 +469,7 @@ public class DualPoolWaitGroupNodeExecutor {
         // 准入修正计数独立于循环轮次：纯内联回合会让同一分段连续跑多个模型回合，
         // 不能把正常的模型回合算成一次修正机会。
         int admissionCorrections = 0;
+        int backtestTailRepairs = 0;
         for (;;) {
             ensureRunnable(input.request());
             // 内联执行会让同一个分段连续跑多个模型回合，每个回合开始前续租一次领取；续不上就放弃写回。
@@ -490,6 +502,13 @@ public class DualPoolWaitGroupNodeExecutor {
                     return new Outcome.Completed(failurePatch(input, checkpoint,
                             "python_repair_execute_required", metadata));
                 }
+                if (shouldInterceptBacktestTail(input, backtestTailRepairs)) {
+                    messages.add(PromptMessage.runtimeData(UserMessage.from(BACKTEST_TAIL_REPAIR_INSTRUCTION)));
+                    backtestTailRepairs++;
+                    checkpoint = NodeSegmentCheckpoint.withPromptMessages(checkpoint.modelTurn() + 1, null,
+                            messages, checkpoint.toolCallsUsed());
+                    continue;
+                }
                 return new Outcome.Completed(turnResultPatch(input, checkpoint, reply.text()));
             }
             if (calls.size() > maxMembers) {
@@ -511,6 +530,30 @@ public class DualPoolWaitGroupNodeExecutor {
             repairExecutionSatisfied |= batch.pythonJobStarted();
             checkpoint = batch.checkpoint();
         }
+    }
+
+    /**
+     * 最后一个待办节点结束前：回测运行若缺少通过校验的两个结果文件或合法违规回执，
+     * 在当前节点循环内注入修复说明再请模型调用沙箱，最多三次。
+     */
+    private boolean shouldInterceptBacktestTail(SegmentExecution input, int interceptAttempts) {
+        if (interceptAttempts >= BacktestLedgerArtifactValidator.MAX_TAIL_REPAIR_ATTEMPTS) {
+            return false;
+        }
+        if (backtestLedgerArtifactValidator == null || input.mode() != SegmentMode.TODO) {
+            return false;
+        }
+        JsonNode payload = input.payload();
+        if (payload.path("remainingTodosExist").asBoolean(true)) {
+            return false;
+        }
+        AgentRun run = agentRunMapper == null ? null : agentRunMapper.findById(input.identity().runId());
+        boolean backtest = payload.path("backtestScene").asBoolean(false)
+                || (run != null && BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper));
+        if (!backtest || run == null) {
+            return false;
+        }
+        return !backtestLedgerArtifactValidator.validate(run).complete();
     }
 
     /**

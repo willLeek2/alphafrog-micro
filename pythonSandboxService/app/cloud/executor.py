@@ -75,7 +75,7 @@ SANDBOX_LIFETIME_MARGIN_SECONDS = 120
 # 云端工作区根目录，与本地持久工作区的容器内挂载点一致。
 CLOUD_WORKSPACE_PATH = "/sandbox/workspace"
 
-PLATFORM_TOP_LEVEL_FILES = ("af_dataset_loader.py", "dataset_manifest.py")
+PLATFORM_TOP_LEVEL_FILES = ("af_dataset_loader.py", "dataset_manifest.py", "af_backtest_ledger.py")
 PLATFORM_APP_FILES = (
     "__init__.py",
     "output_capture.py",

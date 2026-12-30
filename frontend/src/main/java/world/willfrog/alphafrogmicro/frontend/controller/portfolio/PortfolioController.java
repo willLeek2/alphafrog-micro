@@ -86,6 +86,7 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/portfolios")
@@ -943,9 +944,25 @@ public class PortfolioController {
                     .valuationDate(emptyToNull(msg.getValuationDate()))
                     .multiCurrencyMixed(msg.getMultiCurrencyMixed())
                     .positions(toValuationPositions(msg.getPositionsList()))
+                    .payload(toPayloadObject(msg.getPayloadJson()))
                     .build());
         }
         return snapshots;
+    }
+
+    private Object toPayloadObject(String payloadJson) {
+        if (payloadJson == null || payloadJson.isBlank()) {
+            return new LinkedHashMap<String, Object>();
+        }
+        try {
+            JsonNode node = SNAPSHOT_MAPPER.readTree(payloadJson);
+            if (node != null && node.isObject()) {
+                return SNAPSHOT_MAPPER.convertValue(node, Map.class);
+            }
+        } catch (Exception ignored) {
+            // 缺省或无法解析时返回空对象，保证 DISCIPLINE 分仓稳定带回 payload。
+        }
+        return new LinkedHashMap<String, Object>();
     }
 
     private CashFlowResponse toCashFlowResponse(CashFlowMessage msg) {

@@ -6,15 +6,18 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import world.willfrog.agent.platform.backtest.BacktestSceneCapabilityComposer;
 import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
 import world.willfrog.agent.platform.capability.DebugParamInspector;
 import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.agentlangchain.control.LangchainRunRejectedException;
 import world.willfrog.agent.platform.channel.SourceSelectionValidator;
 import world.willfrog.agent.platform.form.FormExperimentCoordinator;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -36,8 +39,18 @@ import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsResponse;
+import world.willfrog.alphafrogmicro.portfolio.idl.GetPortfolioRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosResponse;
+import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
+import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioMessage;
+import world.willfrog.alphafrogmicro.portfolio.idl.SiloMessage;
+import world.willfrog.alphafrogmicro.portfolio.idl.UpdatePortfolioSiloPayloadRequest;
+import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
 import world.willfrog.externalinfo.channel.DynamicChannelDescriptor;
 
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -70,6 +83,13 @@ public class AgentLangchainRunService {
     @Autowired(required = false)
     @Qualifier("externalInfoDubboService")
     private ExternalInfoDubboService externalInfoDubboService;
+
+    /**
+     * 规则分仓回测创建时校验组合归属。测试用构造器不注入，字段保持空，非回测请求不受影响。
+     */
+    @Autowired(required = false)
+    @DubboReference(check = false, timeout = 30_000)
+    private PortfolioDubboService portfolioDubboService;
 
     public AgentRunMessage createRun(CreateAgentRunRequest request) {
         String userId = request.getUserId();
@@ -113,6 +133,20 @@ public class AgentLangchainRunService {
             capabilitySnapshot.put(RunCapabilitySnapshot.INTERNAL_CAPTURE_LLM_REQUESTS, true);
             captureLlmRequests = false;
         }
+        boolean generateArtifacts = request.getGenerateArtifacts();
+        if (BacktestSceneCapabilityComposer.isBacktestContextJson(request.getContextJson())) {
+            generateArtifacts = true;
+            BacktestSceneCapabilityComposer.overlay(capabilitySnapshot, capabilities);
+            if (!snapshotAllowsTool(capabilitySnapshot, BacktestSceneCapabilityComposer.EXECUTE_PYTHON)) {
+                throw new AgentPermissionDeniedException(
+                        AgentPermissionDeniedException.ERROR_CODE
+                                + ": 当前账号不允许 executePython，无法进行规则分仓回测",
+                        List.of(BacktestSceneCapabilityComposer.EXECUTE_PYTHON),
+                        capabilities.roleKey());
+            }
+            rejectIfBacktestSpanExceedsTenYears(request.getContextJson());
+            verifyPortfolioAccessForBacktest(userId, request.getContextJson());
+        }
         // 第二层来源校验：网关之后，运行服务按账号权限与实时渠道目录再校验一次来源选择，
         // 通过后把规范化后的来源写回 context_json，再创建 Run。
         String validatedContextJson = validateAndNormalizeSourceSelection(
@@ -149,7 +183,7 @@ public class AgentLangchainRunService {
                     deploymentIdentity.generationId(),
                     LaneScopeGateway.currentLaneTag(),
                     schedulerVersion,
-                    request.getGenerateArtifacts(),
+                    generateArtifacts,
                     isAdminUser(userId),
                     capabilitySnapshot,
                     request.getWorkspaceRestoreVersionId(),
@@ -163,6 +197,9 @@ public class AgentLangchainRunService {
                 log.info("幂等键命中，本次不启动 pipeline: runId={} schedulerVersion={}",
                         run.getId(), schedulerVersion);
                 return AgentLangchainRunMessageMapper.toRunMessage(run);
+            }
+            if (BacktestSceneCapabilityComposer.isBacktestContextJson(validatedContextJson)) {
+                writeBacktestCreatePayload(userId, run.getId(), validatedContextJson);
             }
 
             if (pipeline != null) {
@@ -553,6 +590,205 @@ public class AgentLangchainRunService {
     }
 
     private record ConfirmedModelTarget(String modelName, String endpointName) {
+    }
+
+    private static boolean snapshotAllowsTool(Map<String, Object> snapshot, String toolName) {
+        Object allowed = snapshot.get("allowed_tools");
+        if (!(allowed instanceof List<?> list)) {
+            return false;
+        }
+        return list.contains(toolName);
+    }
+
+    private void rejectIfBacktestSpanExceedsTenYears(String contextJson) {
+        Map<String, Object> context = readJsonMap(contextJson);
+        LocalDate startDate = parseIsoDate(firstText(context, "startDate", "start_date"));
+        LocalDate endDate = parseIsoDate(firstText(context, "endDate", "end_date"));
+        if (startDate == null || endDate == null) {
+            return;
+        }
+        if (endDate.isAfter(startDate.plusYears(10))) {
+            throw new LangchainRunRejectedException(
+                    "BACKTEST_SPAN_EXCEEDS_TEN_YEARS: 回测区间不能超过十年",
+                    "BACKTEST_SPAN_EXCEEDS_TEN_YEARS");
+        }
+    }
+
+    private void verifyPortfolioAccessForBacktest(String userId, String contextJson) {
+        Map<String, Object> context = readJsonMap(contextJson);
+        Long portfolioId = parsePortfolioId(firstValue(context, "portfolioId", "portfolio_id"));
+        if (portfolioId == null) {
+            throw new LangchainRunRejectedException(
+                    "PORTFOLIO_ACCESS_DENIED: 规则分仓回测缺少组合编号",
+                    "PORTFOLIO_ACCESS_DENIED");
+        }
+        PortfolioDubboService service = portfolioDubboService;
+        if (service == null) {
+            throw new LangchainRunRejectedException(
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE: 组合服务未注入，无法校验组合归属",
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE");
+        }
+        try {
+            PortfolioMessage portfolio = service.getPortfolio(GetPortfolioRequest.newBuilder()
+                    .setUserId(userId)
+                    .setId(portfolioId)
+                    .build());
+            if (portfolio == null || portfolio.getId() == 0L) {
+                throw new LangchainRunRejectedException(
+                        "PORTFOLIO_ACCESS_DENIED: 组合不存在或不属于当前用户",
+                        "PORTFOLIO_ACCESS_DENIED");
+            }
+        } catch (LangchainRunRejectedException rejected) {
+            throw rejected;
+        } catch (RuntimeException failure) {
+            String[] payload = PortfolioRpcMarkers.parseBizPayload(failure.getMessage());
+            if (payload != null && "404".equals(payload[0])) {
+                throw new LangchainRunRejectedException(
+                        "PORTFOLIO_ACCESS_DENIED: 组合不存在或不属于当前用户",
+                        "PORTFOLIO_ACCESS_DENIED");
+            }
+            throw new LangchainRunRejectedException(
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE: 组合服务暂时不可用",
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE");
+        }
+    }
+
+    /**
+     * 运行创建落库后写入规则分仓扩展字段：本次运行编号和表单输入覆盖 {@code latestRunId}、
+     * {@code lastInput}，上次已完成的结构化摘要和产物编号原样保留。
+     */
+    private void writeBacktestCreatePayload(String userId, String runId, String contextJson) {
+        Map<String, Object> context = readJsonMap(contextJson);
+        Long portfolioId = parsePortfolioId(firstValue(context, "portfolioId", "portfolio_id"));
+        if (portfolioId == null) {
+            throw new LangchainRunRejectedException(
+                    "PORTFOLIO_ACCESS_DENIED: 规则分仓回测缺少组合编号",
+                    "PORTFOLIO_ACCESS_DENIED");
+        }
+        PortfolioDubboService service = portfolioDubboService;
+        if (service == null) {
+            throw new LangchainRunRejectedException(
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE: 组合服务未注入，无法写入分仓扩展字段",
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE");
+        }
+        try {
+            ListPortfolioSilosResponse listed = service.listPortfolioSilos(
+                    ListPortfolioSilosRequest.newBuilder()
+                            .setUserId(userId)
+                            .setPortfolioId(portfolioId)
+                            .build());
+            SiloMessage discipline = null;
+            for (SiloMessage item : listed.getItemsList()) {
+                if ("DISCIPLINE".equalsIgnoreCase(item.getSilo())) {
+                    discipline = item;
+                    break;
+                }
+            }
+            if (discipline == null) {
+                throw new LangchainRunRejectedException(
+                        "PORTFOLIO_ACCESS_DENIED: 组合里没有规则分仓",
+                        "PORTFOLIO_ACCESS_DENIED");
+            }
+            Map<String, Object> existing = readJsonMap(discipline.getPayloadJson());
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("latestRunId", runId);
+            payload.put("lastInput", lastInputFromContext(context));
+            copyIfPresent(existing, payload, "lastCompletedRunId");
+            copyIfPresent(existing, payload, "structuredAnswer");
+            copyIfPresent(existing, payload, "summaryArtifactId");
+            copyIfPresent(existing, payload, "tradesArtifactId");
+            copyIfPresent(existing, payload, "rejectionArtifactId");
+            service.updatePortfolioSiloPayload(UpdatePortfolioSiloPayloadRequest.newBuilder()
+                    .setUserId(userId)
+                    .setPortfolioId(portfolioId)
+                    .setSilo("DISCIPLINE")
+                    .setPayloadJson(objectMapper.writeValueAsString(payload))
+                    .build());
+        } catch (LangchainRunRejectedException rejected) {
+            throw rejected;
+        } catch (RuntimeException failure) {
+            String[] marker = PortfolioRpcMarkers.parseBizPayload(failure.getMessage());
+            if (marker != null && "404".equals(marker[0])) {
+                throw new LangchainRunRejectedException(
+                        "PORTFOLIO_ACCESS_DENIED: 组合不存在或不属于当前用户",
+                        "PORTFOLIO_ACCESS_DENIED");
+            }
+            throw new LangchainRunRejectedException(
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE: 写入规则分仓扩展字段失败",
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE");
+        } catch (Exception failure) {
+            throw new LangchainRunRejectedException(
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE: 写入规则分仓扩展字段失败",
+                    "PORTFOLIO_DOWNSTREAM_UNAVAILABLE");
+        }
+    }
+
+    private static Map<String, Object> lastInputFromContext(Map<String, Object> context) {
+        Map<String, Object> lastInput = new LinkedHashMap<>();
+        copyIfPresent(context, lastInput, "portfolioId");
+        copyIfPresent(context, lastInput, "startDate");
+        copyIfPresent(context, lastInput, "endDate");
+        copyIfPresent(context, lastInput, "commissionRate");
+        copyIfPresent(context, lastInput, "cash");
+        copyIfPresent(context, lastInput, "listedPositions");
+        copyIfPresent(context, lastInput, "otcPositions");
+        copyIfPresent(context, lastInput, "cashFlows");
+        copyIfPresent(context, lastInput, "priceMode");
+        copyIfPresent(context, lastInput, "scenario");
+        copyIfPresent(context, lastInput, "readOnlyBacktest");
+        return lastInput;
+    }
+
+    private static void copyIfPresent(Map<String, Object> source, Map<String, Object> target, String key) {
+        if (source != null && source.containsKey(key) && source.get(key) != null) {
+            target.put(key, source.get(key));
+        }
+    }
+
+    private static String firstText(Map<String, Object> context, String... keys) {
+        Object value = firstValue(context, keys);
+        return value == null ? "" : String.valueOf(value).trim();
+    }
+
+    private static Object firstValue(Map<String, Object> context, String... keys) {
+        if (context == null) {
+            return null;
+        }
+        for (String key : keys) {
+            if (context.containsKey(key) && context.get(key) != null) {
+                return context.get(key);
+            }
+        }
+        return null;
+    }
+
+    private static LocalDate parseIsoDate(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(raw.trim());
+        } catch (DateTimeParseException ignored) {
+            return null;
+        }
+    }
+
+    private static Long parsePortfolioId(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     @SuppressWarnings("unchecked")

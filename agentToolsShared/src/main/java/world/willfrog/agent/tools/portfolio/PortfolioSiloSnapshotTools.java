@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.agent.tool.Tool;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.apache.dubbo.rpc.RpcException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
@@ -15,6 +16,7 @@ import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
 import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.SiloMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.ValuationPositionMessage;
+import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
 
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -77,8 +79,7 @@ public class PortfolioSiloSnapshotTools {
                     .setId(id)
                     .build());
         } catch (RuntimeException failure) {
-            return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合不存在或无权读取",
-                    Map.of("portfolioId", id));
+            return failGetPortfolio(failure, id, wantedSiloOrEmpty(silo), nvl(normalizedDate));
         }
         if (portfolio == null || portfolio.getId() == 0L) {
             return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合不存在或无权读取",
@@ -94,8 +95,7 @@ public class PortfolioSiloSnapshotTools {
         try {
             response = portfolioDubboService.listPortfolioSilos(listRequest.build());
         } catch (RuntimeException failure) {
-            return fail("SNAPSHOT_DATE_NO_VALUATION", "该日期没有估值结果",
-                    Map.of("portfolioId", id, "date", nvl(normalizedDate)));
+            return failListSilos(failure, id, wantedSiloOrEmpty(silo), nvl(normalizedDate));
         }
         if (response.getItemsCount() == 0) {
             return fail("SNAPSHOT_DATE_NO_VALUATION", "该日期没有估值结果",
@@ -187,6 +187,46 @@ public class PortfolioSiloSnapshotTools {
         } catch (Exception failure) {
             return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "结果无法序列化", Map.of());
         }
+    }
+
+    private String failGetPortfolio(RuntimeException failure, Long portfolioId, String silo, String date) {
+        if (isBizNotFound(failure)) {
+            return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合不存在或无权读取",
+                    Map.of("portfolioId", portfolioId));
+        }
+        log.warn("组合分仓快照下游不可用 portfolioId={} silo={} date={} summary={}",
+                portfolioId, silo, date, exceptionSummary(failure));
+        return fail("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", "组合服务暂时不可用",
+                Map.of("portfolioId", portfolioId, "silo", silo, "date", date));
+    }
+
+    private String failListSilos(RuntimeException failure, Long portfolioId, String silo, String date) {
+        if (isBizNotFound(failure)) {
+            return fail("SNAPSHOT_PORTFOLIO_NOT_FOUND", "组合不存在或无权读取",
+                    Map.of("portfolioId", portfolioId));
+        }
+        log.warn("组合分仓快照下游不可用 portfolioId={} silo={} date={} summary={}",
+                portfolioId, silo, date, exceptionSummary(failure));
+        return fail("SNAPSHOT_DOWNSTREAM_UNAVAILABLE", "组合服务暂时不可用",
+                Map.of("portfolioId", portfolioId, "silo", silo, "date", date));
+    }
+
+    private static boolean isBizNotFound(RuntimeException failure) {
+        String[] payload = PortfolioRpcMarkers.parseBizPayload(failure.getMessage());
+        return payload != null && "404".equals(payload[0]);
+    }
+
+    private static String wantedSiloOrEmpty(String silo) {
+        return silo == null ? "" : silo.trim();
+    }
+
+    private static String exceptionSummary(RuntimeException failure) {
+        String type = failure instanceof RpcException ? "RpcException" : failure.getClass().getSimpleName();
+        String message = failure.getMessage() == null ? "" : failure.getMessage().split("\\r?\\n")[0].trim();
+        if (message.length() > 200) {
+            message = message.substring(0, 200);
+        }
+        return message.isEmpty() ? type : type + ": " + message;
     }
 
     private String fail(String code, String message, Map<String, Object> details) {

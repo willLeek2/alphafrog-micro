@@ -1163,7 +1163,7 @@ class PlatformSmokeGateTest(unittest.TestCase):
             "payload_contract.py",
         }
     )
-    _TOP_NAMES = frozenset({"af_dataset_loader.py", "dataset_manifest.py"})
+    _TOP_NAMES = frozenset({"af_dataset_loader.py", "dataset_manifest.py", "af_backtest_ledger.py"})
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="af-platform-smoke-")

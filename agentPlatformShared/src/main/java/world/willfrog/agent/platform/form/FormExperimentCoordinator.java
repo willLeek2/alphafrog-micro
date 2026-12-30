@@ -64,6 +64,8 @@ public class FormExperimentCoordinator {
     public static final String SKIPPED_NO_ASSIGNMENT = "no_assignment";
     public static final String SKIPPED_DEBUG_OVERRIDE = "debug_override";
     public static final String SKIPPED_EVALUATE_UNAVAILABLE = "evaluate_unavailable";
+    public static final String SKIPPED_SCENARIO_FIXED_LEGACY = "scenario_fixed_legacy";
+    public static final String SCENARIO_PORTFOLIO_RULE_BACKTEST = "portfolio_rule_backtest";
 
     private static final int MAX_EVALUATE_ATTEMPTS = 3;
 
@@ -150,6 +152,9 @@ public class FormExperimentCoordinator {
         }
         if (params.overridePresent()) {
             return freezeDebugOverride(runId, ext, snapshot, params);
+        }
+        if (isPortfolioRuleBacktest(ext)) {
+            return freezeBacktestScene(snapshot);
         }
         if (params.experimentIdPresent() && params.pinnedPresent()) {
             return freezePinned(runId, userId, ext, snapshot, params);
@@ -537,6 +542,20 @@ public class FormExperimentCoordinator {
         payload.put("run_id", runId);
         payload.put("experiment_id", experimentId);
         return payload;
+    }
+
+    private boolean isPortfolioRuleBacktest(JsonNode ext) {
+        Map<String, Object> context = parseContextMap(contextJsonOf(ext), objectMapper);
+        Object scenario = context.get("scenario");
+        return scenario != null && SCENARIO_PORTFOLIO_RULE_BACKTEST.equals(String.valueOf(scenario));
+    }
+
+    private FreezeOutcome freezeBacktestScene(Map<String, Object> snapshot) {
+        FormExperimentRecord record = new FormExperimentRecord();
+        record.sourceKind = FormExperimentRecord.SOURCE_HOT_DEFAULT;
+        record.usageStatus = FormExperimentRecord.USAGE_SKIPPED;
+        record.skippedReason = SKIPPED_SCENARIO_FIXED_LEGACY;
+        return buildOutcome(FormArchitecture.legacy(), record, List.of(), snapshot);
     }
 
     static Map<String, Object> parseContextMap(String contextJson, ObjectMapper objectMapper) {

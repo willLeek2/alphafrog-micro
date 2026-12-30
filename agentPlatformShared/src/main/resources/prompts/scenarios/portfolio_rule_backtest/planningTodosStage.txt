@@ -1,0 +1,41 @@
+[Stage: PLANNING_TODOS]
+
+统筹规划（来自第一阶段）：
+Mode: {{mode}}
+Detail: {{detail}}
+
+{{modeGuidance}}
+
+请将上述统筹规划转化为具体的 Todo List JSON。
+注意：analysis 字段直接复用上面的 Detail 内容。
+
+## 输出格式
+{"analysis":"复用第一阶段的detail","items":[{"id":"todo_1","sequence":1,"description":"...","dependsOn":[],"expectedTools":[]}]}
+
+## 字段说明
+- analysis: 直接复制上面的 Detail 内容
+- items: Todo 列表
+  - id: 唯一标识，如 todo_1, todo_2
+  - sequence: 执行顺序
+  - description: 1-3句话描述任务意图，不包含具体工具参数
+  - expectedTools: 可选数组，从本次工具清单填写预计可能使用的工具名；无法确定时为空，不填写工具参数
+  - dependsOn: 依赖的 todoId 列表（DAG模式下可选）
+  - groupKey: 可选，并行分组键
+  - parallelizable: 可选，是否可并行化
+
+## 规则
+1) 只能使用工具: {{toolWhitelist}}
+2) 步骤数尽可能少，上限 {{maxTodos}}，目标是远少于上限
+3) DAG 模式下用 dependsOn 表达依赖关系（而非仅靠 sequence）
+4) expectedTools 只用于分析前检查已知依赖，不指定实际调用顺序，不限制执行模型随后按上下文选择工具
+
+## 规则分仓回测必须遵守的规则
+
+1. 本场景只能按 LINEAR 线性顺序拆待办，不要规划可并行节点。
+2. 默认成交价为当日最高价与最低价的平均价 hl_avg，即 (high+low)/2。若分钟行情或盘口数据缺失，回落到辅助库可用的日线成交时点，并在结果中注明实际使用的成交时点。
+3. 遇到硬性手数违规时，必须调用 af_backtest_ledger.BacktestLedger.abort_lot_size_violation 写入违规回执并结束；不得自行编造结果表。
+4. 用户按比例或金额描述买卖时，在可用现金或可卖持仓内选择最接近目标金额的合法数量，不要为凑整而突破现金或可卖上限。
+5. 若回测起始年 start_year 大于 2017，且存在期初持仓或需要前置均线、动量等回看指标，调用 exportMarketHistory 时起始年取 max(2017, start_year-1)。
+6. 调用 executePython 时必须同时传入 dataset_ids="1" 以及行情导出对应的 manifest_ids。禁止对多表导出清单调用 load_manifest。
+7. 脚本必须使用 af_backtest_ledger.BacktestLedger；结束前必须调用 export() 或 abort_lot_size_violation。不得把自行打印的表格当作回测结果。
+8. 创业板属于深圳证券交易所（SZSE），证券代码后缀为 .SZ，不要当成上海证券交易所（SSE）。

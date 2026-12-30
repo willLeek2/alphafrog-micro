@@ -346,13 +346,14 @@ class HappyPathTest(_Base):
         self.assertEqual(set(users[:probe_at]), {"root"}, "every init step before the probe runs as root")
         self.assertTrue(any(f"mkdir -p /sandbox/alphafrog-task-control /sandbox/runs /sandbox/workspace /sandbox/input {PLATFORM_DIR}/app {PLATFORM_DIR}/alphafrog_finance" == c for c in commands))
         self.assertTrue(any("chown -R root:root /opt/alphafrog/sandbox-platform && chmod -R u=rwX,go=rX /opt/alphafrog/sandbox-platform" in c for c in commands))
-        # 平台脚本两层结构：顶层 2 个 + app/ 5 个 + 金融包源码，全部以 root 写入。
+        # 平台脚本两层结构：顶层 3 个（含规则分仓回测记账辅助库）+ app/ 5 个 + 金融包源码，全部以 root 写入。
         plan = platform_upload_plan(service_root())
         platform_writes = [(path, user) for path, user in self.client.writes if path.startswith(PLATFORM_DIR + "/")]
         self.assertEqual(sorted(path for path, _ in platform_writes), sorted(target for _, target in plan))
         self.assertEqual({user for _, user in platform_writes}, {"root"})
         self.assertIn(f"{PLATFORM_DIR}/app/bounded_exec_wrapper.py", self.client.remote_files)
         self.assertIn(f"{PLATFORM_DIR}/af_dataset_loader.py", self.client.remote_files)
+        self.assertIn(f"{PLATFORM_DIR}/af_backtest_ledger.py", self.client.remote_files)
         self.assertTrue(any(path.startswith(f"{PLATFORM_DIR}/alphafrog_finance/") for path in self.client.remote_files))
         # 上行同步：过滤 .env、tmp/、*.log、符号链接；以执行用户写入；远端先建目录。
         self.assertEqual(
@@ -958,6 +959,7 @@ class HelpersTest(unittest.TestCase):
         targets = [target for _, target in plan]
         self.assertIn(f"{PLATFORM_DIR}/af_dataset_loader.py", targets)
         self.assertIn(f"{PLATFORM_DIR}/dataset_manifest.py", targets)
+        self.assertIn(f"{PLATFORM_DIR}/af_backtest_ledger.py", targets)
         for name in executor.PLATFORM_APP_FILES:
             self.assertIn(f"{PLATFORM_DIR}/app/{name}", targets)
         self.assertEqual(len([t for t in targets if "/alphafrog_finance/" in t]), 5)

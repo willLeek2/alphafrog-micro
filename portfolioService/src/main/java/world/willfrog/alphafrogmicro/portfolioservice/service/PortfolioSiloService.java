@@ -10,8 +10,8 @@ import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import java.util.List;
 
 /**
- * 分仓。每个组合固定两个分仓：MANUAL 手动分仓、DISCIPLINE 纪律分仓。
- * 建组合时在同一事务里一起建；手工买卖只能进手动分仓；规则产生的交易通过 DisciplineLedgerService 进纪律分仓。
+ * 分仓。每个组合固定两个分仓：MANUAL 手动分仓、DISCIPLINE 规则分仓。
+ * 建组合时在同一事务里一起建；手工买卖只能进手动分仓。
  * 这里也给组合 02 提供进程内的读取入口。
  */
 public interface PortfolioSiloService {
@@ -52,4 +52,10 @@ public interface PortfolioSiloService {
 
     /** 取含主键的分仓记录，不存在抛 404；给组合 02 的进程内入口。 */
     PortfolioSiloPo requireSilo(long portfolioId, String silo);
+
+    /**
+     * 用完整 JSON 覆盖指定分仓的扩展字段。合并语义由调用方负责。
+     * 组合不属于当前用户或分仓不存在时抛出与 {@link #requireSiloForUser} 相同的业务异常。
+     */
+    void updatePayload(Long portfolioId, String userId, String silo, String payloadJson);
 }

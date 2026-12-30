@@ -3,13 +3,17 @@ package world.willfrog.agent.platform.prompt;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDate;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import org.springframework.context.annotation.Import;
 import org.springframework.stereotype.Component;
+import world.willfrog.agent.platform.backtest.BacktestSceneCapabilityComposer;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunBindingStore;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.PromptOverlayLoader;
+import world.willfrog.agent.platform.util.PromptFileLoader;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClientConfiguration;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
@@ -81,6 +85,9 @@ public final class PromptSelectionCoordinator {
             PromptRunSelection result = PromptRunSelection.fromRacing(actual, referenceDate);
             FrozenPromptOverlay freeze = overlayLoader.snapshotForRun(
                     target.getEnvironment(), target.getTargetScopeInstanceId());
+            if (BacktestSceneCapabilityComposer.isBacktestRunExt(settings.ext())) {
+                freeze = mergePortfolioRuleBacktestPrompts(freeze);
+            }
             bindings.confirmFrozenPromptOverlay(confirmedContext, freeze.toExtMap());
             bindings.confirmPromptSelection(confirmedContext, result.toExtMap());
             return result;
@@ -110,7 +117,7 @@ public final class PromptSelectionCoordinator {
             check(experimentId.isEmpty() || !experimentId.isBlank(), "根运行的提示词实验编号无效");
             // 业务场景标识取根运行锁定值：显式顶层 prompt_business_name → form_experiment.applied → 默认值。
             String businessName = world.willfrog.agent.platform.form.RootFormLock.promptBusinessName(ext);
-            return new RootPromptSettings(LocalDate.parse(date.textValue()), experimentId, businessName);
+            return new RootPromptSettings(LocalDate.parse(date.textValue()), experimentId, businessName, ext);
         } catch (ModelSendBlockedException failure) {
             throw failure;
         } catch (Exception failure) {
@@ -136,7 +143,31 @@ public final class PromptSelectionCoordinator {
         }
     }
 
-    private record RootPromptSettings(LocalDate referenceDate, String experimentId, String businessName) { }
+    /**
+     * 把规则分仓回测五条类路径片段合并进本次冻结覆盖，保留原 overlayRevision、valueSourceJson、
+     * environment、scopeInstanceId。
+     */
+    static FrozenPromptOverlay mergePortfolioRuleBacktestPrompts(FrozenPromptOverlay freeze) {
+        FrozenPromptOverlay source = freeze == null
+                ? FrozenPromptOverlay.empty("", "")
+                : freeze;
+        Map<String, String> merged = new LinkedHashMap<>(source.prompts());
+        for (String fragment : BacktestSceneCapabilityComposer.PROMPT_FRAGMENTS) {
+            String text = PromptFileLoader.load(BacktestSceneCapabilityComposer.promptResourcePath(fragment));
+            if (text != null && !text.isBlank()) {
+                merged.put(fragment, text);
+            }
+        }
+        return new FrozenPromptOverlay(
+                source.overlayRevision(),
+                source.valueSourceJson(),
+                source.environment(),
+                source.scopeInstanceId(),
+                merged);
+    }
+
+    private record RootPromptSettings(
+            LocalDate referenceDate, String experimentId, String businessName, JsonNode ext) { }
 
     private static void requireBinding(RuntimeCallContext saved, RuntimeCallContext confirmed) {
         check(saved != null && saved.hasRoot() && saved.hasTarget()

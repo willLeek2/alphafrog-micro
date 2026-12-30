@@ -1,5 +1,7 @@
 package world.willfrog.alphafrogmicro.portfolioservice.service.impl;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
@@ -25,10 +27,14 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Service
 public class ValuationServiceImpl implements ValuationService {
+    private static final ObjectMapper PAYLOAD_MAPPER = new ObjectMapper();
+
     private final PortfolioMapper portfolioMapper;
     private final TradeMapper tradeMapper;
     private final PortfolioSiloMapper siloMapper;
@@ -105,7 +111,23 @@ public class ValuationServiceImpl implements ValuationService {
                 .multiCurrencyMixed(response.getMultiCurrencyMixed())
                 .currencyTotals(response.getCurrencyTotals())
                 .positions(response.getPositions())
+                .payload(parsePayload(silo.getPayloadJson()))
                 .build();
+    }
+
+    static Object parsePayload(String payloadJson) {
+        if (StringUtils.isBlank(payloadJson)) {
+            return new LinkedHashMap<String, Object>();
+        }
+        try {
+            JsonNode node = PAYLOAD_MAPPER.readTree(payloadJson);
+            if (node != null && node.isObject()) {
+                return PAYLOAD_MAPPER.convertValue(node, Map.class);
+            }
+        } catch (Exception ignored) {
+            // 快照读取路径遇到坏 JSON 时回落为空对象，避免整次分仓列表失败。
+        }
+        return new LinkedHashMap<String, Object>();
     }
 
     private ValuationResponse responseOf(PortfolioPo portfolio, String userId, PortfolioSiloPo silo, LocalDate valuationDate) {

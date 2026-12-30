@@ -10,6 +10,7 @@ import dev.langchain4j.invocation.InvocationParameters;
 import dev.langchain4j.service.tool.ToolProvider;
 import dev.langchain4j.service.tool.ToolProviderRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -19,6 +20,9 @@ import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.debug.DebugObservabilityRequest;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.backtest.BacktestInitialDatasetPreparer;
+import world.willfrog.agent.platform.backtest.BacktestLedgerArtifactValidator;
+import world.willfrog.agent.platform.backtest.BacktestSceneSupport;
 import world.willfrog.agent.platform.form.RootFormLock;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
@@ -48,6 +52,11 @@ import world.willfrog.agentlangchain.failure.LangchainFailureMapper;
 import world.willfrog.agentlangchain.tools.LangchainToolInvocationKeys;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosResponse;
+import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
+import world.willfrog.alphafrogmicro.portfolio.idl.SiloMessage;
+import world.willfrog.alphafrogmicro.portfolio.idl.UpdatePortfolioSiloPayloadRequest;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -115,6 +124,16 @@ public class LangchainLinearRunPipelineImpl {
 
     @Autowired(required = false)
     private PlanDependencyCheckService planDependencyCheckService;
+
+    @Autowired(required = false)
+    private BacktestInitialDatasetPreparer backtestInitialDatasetPreparer;
+
+    @Autowired(required = false)
+    private BacktestLedgerArtifactValidator backtestLedgerArtifactValidator;
+
+    @Autowired(required = false)
+    @DubboReference(check = false, timeout = 30_000)
+    private PortfolioDubboService portfolioDubboService;
 
     @Value("${agent.event.payload.max-chars:10000}")
     private int dependencyEventMaxChars = 10000;
@@ -563,6 +582,9 @@ public class LangchainLinearRunPipelineImpl {
             DebugObservabilityRequest debugRequest = debugObservabilityService.parseFromExt(run.getExt());
             debugObservabilityService.openRunSession(debugRequest, runId, userId);
         }
+        if (backtestInitialDatasetPreparer != null) {
+            backtestInitialDatasetPreparer.ensurePrepared(run);
+        }
         return eventService.isRunnable(runId, userId);
     }
 
@@ -690,6 +712,9 @@ public class LangchainLinearRunPipelineImpl {
          */
         PlanExecutionMode requestedExecutionMode = AgentRunEventService.parseExecutionMode(
                 eventService.extractExecutionMode(run.getExt()));
+        if (BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper)) {
+            requestedExecutionMode = PlanExecutionMode.LINEAR;
+        }
         return new StageInputs(runId, userId, userGoal, dialogueContext,
                 executionContext.dialogueContextPrompt(), stageModels,
                 toolSpecifications, workflowRequest, requestedExecutionMode);
@@ -859,6 +884,7 @@ public class LangchainLinearRunPipelineImpl {
         // 写入顺序：运行快照带可观测摘要 → 数据库终态 → Redis 控制状态 → 事件 → assistant 消息。
         // 这样前端先看到终态时，通常也能拿到完整答案和可观测摘要；assistant 消息最后写，
         // 是因为 follow-up 只应该引用已经确定落库的最终答案。
+        attachBacktestStructuredAnswer(run, result);
         String snapshot = attachObservability(
                 runId, buildSnapshot(userGoal, result, AgentRunStatus.COMPLETED), AgentRunStatus.COMPLETED, null, null);
         int completedRows = updateTerminalForLocal(
@@ -871,6 +897,7 @@ public class LangchainLinearRunPipelineImpl {
         recordSchedulerCompletion(AgentRunStatus.COMPLETED);
         try {
             appendCompletedSideEffects(runId, userId, stageModels, result);
+            writeBacktestFinishPayload(run, result);
         } catch (Exception sideEffect) {
             log.warn("Completed side effect failed after durable snapshot run={}: {}",
                     runId, sideEffect.getMessage());
@@ -885,6 +912,7 @@ public class LangchainLinearRunPipelineImpl {
                                           LangchainWorkflowResult result) {
         String runId = run.getId();
         String userId = run.getUserId();
+        attachBacktestStructuredAnswer(run, result);
         String snapshot = attachObservability(
                 runId, buildPartialSnapshot(userGoal, result), AgentRunStatus.PARTIAL, null,
                 result.getFailureReason());
@@ -1112,6 +1140,15 @@ public class LangchainLinearRunPipelineImpl {
         // 大体积 LLM/tool 明细由 AgentRunObservabilityService 拆成摘要索引 + Redis detail blob，
         // 普通用户展开调用详情时走 safe detail API，不再从 snapshot 直接读取 raw HTTP / raw reasoning。
         // 因此这里保留的是“能解释最终答案从哪些 todo 来”的结构，而不是每次模型调用的全部证据。
+        return writeJson(snapshotMap(userGoal, result, status));
+    }
+
+    /**
+     * 终态快照正文。包内测试核验 {@code structured_answer} 是否写入时调用本方法，避免反射私有方法。
+     */
+    static Map<String, Object> snapshotMap(String userGoal,
+                                           LangchainWorkflowResult result,
+                                           AgentRunStatus status) {
         Map<String, Object> snapshot = new LinkedHashMap<>();
         snapshot.put("user_goal", userGoal);
         snapshot.put("plan", result.getPlan());
@@ -1126,25 +1163,15 @@ public class LangchainLinearRunPipelineImpl {
                         world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks.failureMetadata(blocked)));
         snapshot.put("tool_calls_used", result.getToolCallsUsed());
         snapshot.put("engine", "agentLangchainService");
-        return writeJson(snapshot);
+        if (result.getStructuredAnswer() != null) {
+            snapshot.put("structured_answer", result.getStructuredAnswer());
+        }
+        return snapshot;
     }
 
     private String buildPartialSnapshot(String userGoal,
                                         LangchainWorkflowResult result) {
-        Map<String, Object> snapshot = new LinkedHashMap<>();
-        snapshot.put("user_goal", userGoal);
-        snapshot.put("plan", result.getPlan());
-        snapshot.put("completed_items", result.getCompletedTodos());
-        snapshot.put("answer", nvl(result.getFinalAnswer()));
-        snapshot.put("answer_markdown", nvl(result.getFinalAnswer()));
-        snapshot.put("status", AgentRunStatus.PARTIAL.name());
-        snapshot.put("failure_reason", nvl(result.getFailureReason()));
-        world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks
-                .fromFailureMetadata(result.getFailureMetadata())
-                .ifPresent(blocked -> snapshot.put("failure_metadata",
-                        world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks.failureMetadata(blocked)));
-        snapshot.put("tool_calls_used", result.getToolCallsUsed());
-        snapshot.put("engine", "agentLangchainService");
+        Map<String, Object> snapshot = snapshotMap(userGoal, result, AgentRunStatus.PARTIAL);
         snapshot.put("partial", true);
         if (result.getSkippedTodoIds() != null) {
             snapshot.put("skipped_todo_ids", result.getSkippedTodoIds());
@@ -1156,6 +1183,121 @@ public class LangchainLinearRunPipelineImpl {
             snapshot.put("recovery_judge_decision_id", result.getRecoveryJudgeDecisionId());
         }
         return writeJson(snapshot);
+    }
+
+    private void attachBacktestStructuredAnswer(AgentRun run, LangchainWorkflowResult result) {
+        if (result == null || result.getStructuredAnswer() != null) {
+            return;
+        }
+        if (backtestLedgerArtifactValidator == null
+                || !BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper)) {
+            return;
+        }
+        BacktestLedgerArtifactValidator.BacktestValidationResult validation =
+                backtestLedgerArtifactValidator.validate(run);
+        if (validation.complete()) {
+            result.setStructuredAnswer(validation.structuredAnswer());
+        }
+    }
+
+    /**
+     * 运行收尾完成后写入规则分仓扩展字段：本次运行编号、结构化摘要和产物编号。
+     * 创建时写下的 {@code latestRunId} 与 {@code lastInput} 原样保留。写入失败只记日志，
+     * 不改已经落库的运行终态。
+     */
+    private void writeBacktestFinishPayload(AgentRun run, LangchainWorkflowResult result) {
+        if (run == null || result == null || result.getStructuredAnswer() == null) {
+            return;
+        }
+        if (!BacktestSceneSupport.isPortfolioRuleBacktest(run.getExt(), objectMapper)) {
+            return;
+        }
+        PortfolioDubboService service = portfolioDubboService;
+        if (service == null) {
+            log.warn("组合服务未注入，无法在收尾时写入规则分仓扩展字段: runId={}", run.getId());
+            return;
+        }
+        Map<String, Object> context = BacktestSceneSupport.readContextMap(run.getExt(), objectMapper);
+        Object rawPortfolioId = context.get("portfolioId");
+        if (rawPortfolioId == null) {
+            rawPortfolioId = context.get("portfolio_id");
+        }
+        Long portfolioId = parsePortfolioId(rawPortfolioId);
+        if (portfolioId == null) {
+            log.warn("收尾写入规则分仓扩展字段时缺少组合编号: runId={}", run.getId());
+            return;
+        }
+        try {
+            ListPortfolioSilosResponse listed = service.listPortfolioSilos(
+                    ListPortfolioSilosRequest.newBuilder()
+                            .setUserId(run.getUserId())
+                            .setPortfolioId(portfolioId)
+                            .build());
+            SiloMessage discipline = null;
+            for (SiloMessage item : listed.getItemsList()) {
+                if ("DISCIPLINE".equalsIgnoreCase(item.getSilo())) {
+                    discipline = item;
+                    break;
+                }
+            }
+            if (discipline == null) {
+                log.warn("收尾写入规则分仓扩展字段时没有 DISCIPLINE 分仓: runId={} portfolioId={}",
+                        run.getId(), portfolioId);
+                return;
+            }
+            Map<String, Object> existing = readPayloadMap(discipline.getPayloadJson());
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("latestRunId", existing.getOrDefault("latestRunId", run.getId()));
+            if (existing.get("lastInput") != null) {
+                payload.put("lastInput", existing.get("lastInput"));
+            }
+            payload.put("lastCompletedRunId", run.getId());
+            Map<String, Object> answer = result.getStructuredAnswer();
+            payload.put("structuredAnswer", answer);
+            payload.put("summaryArtifactId", answer.get("summaryArtifactId"));
+            payload.put("tradesArtifactId", answer.get("tradesArtifactId"));
+            payload.put("rejectionArtifactId", answer.get("rejectionArtifactId"));
+            service.updatePortfolioSiloPayload(UpdatePortfolioSiloPayloadRequest.newBuilder()
+                    .setUserId(run.getUserId())
+                    .setPortfolioId(portfolioId)
+                    .setSilo("DISCIPLINE")
+                    .setPayloadJson(objectMapper.writeValueAsString(payload))
+                    .build());
+        } catch (Exception failure) {
+            log.warn("收尾写入规则分仓扩展字段失败: runId={} portfolioId={} error={}",
+                    run.getId(), portfolioId, failure.getMessage());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> readPayloadMap(String json) {
+        if (json == null || json.isBlank()) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            Map<String, Object> parsed = objectMapper.readValue(json, Map.class);
+            return parsed == null ? new LinkedHashMap<>() : new LinkedHashMap<>(parsed);
+        } catch (Exception ignored) {
+            return new LinkedHashMap<>();
+        }
+    }
+
+    private static Long parsePortfolioId(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private void persistAssistantMessage(String runId,
@@ -1236,7 +1378,7 @@ public class LangchainLinearRunPipelineImpl {
         return value == null || value.trim().isEmpty();
     }
 
-    private String nvl(String value) {
+    private static String nvl(String value) {
         return value == null ? "" : value;
     }
 

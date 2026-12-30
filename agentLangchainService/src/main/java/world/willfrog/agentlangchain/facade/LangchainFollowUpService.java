@@ -18,6 +18,7 @@ import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegist
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageRequest;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageResponse;
+import world.willfrog.agent.platform.backtest.BacktestSceneCapabilityComposer;
 import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
 import world.willfrog.agent.platform.capability.DebugParamInspector;
 import world.willfrog.agent.platform.capability.UserCapabilities;
@@ -174,8 +175,19 @@ public class LangchainFollowUpService {
             stateStore.markRunStatus(runId, AgentRunStatus.RECEIVED.name());
 
             String rootRunId = resolveRootRunId(runId);
+            Map<String, Object> capabilitySnapshot = new LinkedHashMap<>(capabilities.toRunExtSnapshot());
+            AgentRun sceneRoot = run;
+            if (rootRunId != null && !rootRunId.equals(runId)) {
+                AgentRun found = runMapper.findByIdAndUser(rootRunId, userId);
+                if (found != null) {
+                    sceneRoot = found;
+                }
+            }
+            if (BacktestSceneCapabilityComposer.isBacktestRunExt(sceneRoot.getExt())) {
+                BacktestSceneCapabilityComposer.overlay(capabilitySnapshot, capabilities);
+            }
             agentEventService.refreshCapabilitySnapshot(
-                    runId, userId, capabilities.toRunExtSnapshot(), rootRunId);
+                    runId, userId, capabilitySnapshot, rootRunId);
             AgentRun refreshed = runMapper.findByIdAndUser(runId, userId);
             if (refreshed == null) {
                 throw new IllegalStateException("追问准入后无法读取 Run");

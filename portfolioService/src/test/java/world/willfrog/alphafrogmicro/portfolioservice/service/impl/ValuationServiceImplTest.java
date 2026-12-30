@@ -140,6 +140,21 @@ class ValuationServiceImplTest {
         assertEquals(new BigDecimal("80.00"), snapshot.getNetValue());
         assertEquals("2024-01-05", snapshot.getValuationDate());
         assertEquals(Boolean.FALSE, snapshot.getMultiCurrencyMixed());
+        assertEquals(java.util.Map.of(), snapshot.getPayload());
+    }
+
+    @Test
+    void snapshotOfParsesPayloadJsonOntoSnapshot() {
+        PortfolioPo portfolio = portfolio();
+        PortfolioSiloPo silo = silo(6L, "DISCIPLINE");
+        silo.setPayloadJson("{\"latestRunId\":\"r1\"}");
+        when(tradeMapper.listAll(1L, "u", 6L)).thenReturn(List.of());
+        when(cashFlowService.cashAmounts(1L, "u", 6L, LocalDate.parse("2024-01-05")))
+                .thenReturn(List.of());
+
+        SiloSnapshot snapshot = service.snapshotOf(portfolio, "u", silo, LocalDate.parse("2024-01-05"));
+
+        assertEquals("r1", ((java.util.Map<?, ?>) snapshot.getPayload()).get("latestRunId"));
     }
 
     @Test

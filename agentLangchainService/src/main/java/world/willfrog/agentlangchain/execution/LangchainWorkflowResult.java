@@ -59,4 +59,9 @@ public class LangchainWorkflowResult {
     private String pendingToolCallId;
     /** 同一 toolCallId 的尝试次数；用于拒绝旧 attempt 的迟到结果。 */
     private int pendingAttempt;
+    /**
+     * 规则分仓回测等场景写给前端的结构化摘要。写入运行快照顶层 {@code structured_answer}，
+     * 经结果接口映射为 {@code data.structuredAnswer}。普通运行保持为空。
+     */
+    private Map<String, Object> structuredAnswer;
 }

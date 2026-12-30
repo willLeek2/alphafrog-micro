@@ -23,4 +23,6 @@ public class SiloSnapshot {
     private Boolean multiCurrencyMixed;
     private List<ValuationResponse.CurrencyTotal> currencyTotals;
     private List<ValuationResponse.ValuationPosition> positions;
+    /** 分仓扩展 JSON。规则分仓回测的最近运行编号、输入与产物编号写在这里；缺省为空对象。 */
+    private Object payload;
 }
