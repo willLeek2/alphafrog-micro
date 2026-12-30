@@ -55,6 +55,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import world.willfrog.agentlangchain.control.dualpool.TestSchedulerSettings;
+import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 
 /**
  * 共享候选按行路由：三个版本排在同一份候选里，选出来之后按每一行冻结的版本分别对待。
@@ -77,6 +78,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
     private DualPoolRunAdmissionRegistry admissionRegistry;
     private SchedulerVersionPolicy versionPolicy;
     private RunServiceLeaseStore leaseStore;
+    private AgentRunEventService eventService;
     /** 读数用的登记表：这一份用例顺带量「节点领取有效期、两次重试与服务所有权有效期」有没有登记在用的值。 */
     private final FrozenEffectiveSettings frozenEffectiveSettings = new FrozenEffectiveSettings();
 
@@ -94,6 +96,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         admissionRegistry = Mockito.mock(DualPoolRunAdmissionRegistry.class);
         versionPolicy = Mockito.mock(SchedulerVersionPolicy.class);
         leaseStore = Mockito.mock(RunServiceLeaseStore.class);
+        eventService = Mockito.mock(AgentRunEventService.class);
         identity = Mockito.mock(ProcessInstanceIdentity.class);
         Mockito.lenient().when(admissionRegistry.snapshotRunIds()).thenReturn(Set.of());
         Mockito.lenient().when(stateStore.currentRound(any())).thenReturn(1L);
@@ -114,7 +117,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 workItemStore,
                 Mockito.mock(NodeWorkPlanAdapter.class),
                 Mockito.mock(LangchainTodoNodeExecutor.class),
-                Mockito.mock(AgentRunEventService.class),
+                eventService,
                 new ObjectMapper(),
                 Mockito.mock(DualPoolDispatcher.class),
                 admissionRegistry,
@@ -469,6 +472,30 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         }).run();
 
         assertThat(laneAtClaim).hasValue("candidate-lane");
+    }
+
+    @Test
+    void coordinationTurnUsesPersistedRunLaneWhenCallingThreadHasNone() {
+        String runId = "run-coord-lane";
+        AgentRun run = run(runId, "DUAL_POOL_V2");
+        run.setLaneTag("candidate-lane");
+        when(runMapper.findById(runId)).thenReturn(run);
+        when(admissionRegistry.currentAdmissionEpoch(runId)).thenReturn(1L);
+        when(admissionRegistry.holdsOwnership(runId)).thenReturn(true);
+        when(admissionRegistry.currentOwnershipFence(runId))
+                .thenReturn(Optional.of(new ServiceOwnershipFence(TEST_INSTANCE, 1L)));
+        when(coordinationStore.find(runId)).thenReturn(Optional.of(candidate(runId, "DUAL_POOL_V2")));
+        AtomicReference<String> laneAtCoord = new AtomicReference<>();
+        when(eventService.shouldMarkExpired(run)).thenAnswer(invocation -> {
+            laneAtCoord.set(LaneScopeGateway.currentLaneTag());
+            return true;
+        });
+        LaneContext.clear();
+
+        handler.coordinateRun(new RunCoordinationHint(runId, null));
+
+        assertThat(laneAtCoord).hasValue("candidate-lane");
+        assertThat(LaneScopeGateway.currentLaneTag()).isNull();
     }
 
     /**

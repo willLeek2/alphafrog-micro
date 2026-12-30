@@ -40,11 +40,8 @@ import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.GetPortfolioRequest;
-import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosRequest;
-import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
 import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioMessage;
-import world.willfrog.alphafrogmicro.portfolio.idl.SiloMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.UpdatePortfolioSiloPayloadRequest;
 import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
 import world.willfrog.externalinfo.channel.DynamicChannelDescriptor;
@@ -696,23 +693,6 @@ public class AgentLangchainRunService {
                     "PORTFOLIO_DOWNSTREAM_UNAVAILABLE");
         }
         try {
-            ListPortfolioSilosResponse listed = service.listPortfolioSilos(
-                    ListPortfolioSilosRequest.newBuilder()
-                            .setUserId(userId)
-                            .setPortfolioId(portfolioId)
-                            .build());
-            SiloMessage discipline = null;
-            for (SiloMessage item : listed.getItemsList()) {
-                if ("DISCIPLINE".equalsIgnoreCase(item.getSilo())) {
-                    discipline = item;
-                    break;
-                }
-            }
-            if (discipline == null) {
-                throw new LangchainRunRejectedException(
-                        "PORTFOLIO_ACCESS_DENIED: 组合里没有规则分仓",
-                        "PORTFOLIO_ACCESS_DENIED");
-            }
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("latestRunId", runId);
             payload.put("lastInput", lastInputFromContext(context, message));

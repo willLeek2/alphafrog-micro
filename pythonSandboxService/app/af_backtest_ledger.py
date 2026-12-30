@@ -227,6 +227,13 @@ class BacktestLedger:
         self._start = _as_iso(str(self._initial["startDate"]))
         self._end = _as_iso(str(self._initial["endDate"]))
         self._cash = _money(self._initial.get("cash") or 0)
+        self._initial_cash = self._cash
+        self._cash_in = Decimal("0.00")
+        self._cash_out = Decimal("0.00")
+        self._cash_div_accum = Decimal("0.00")
+        self._buy_notional = Decimal("0.00")
+        self._sell_notional = Decimal("0.00")
+        self._commission_accum = Decimal("0.00")
         self._listed: Dict[str, int] = {}
         self._otc: Dict[str, Decimal] = {}
         for item in self._initial.get("listedPositions") or []:
@@ -697,24 +704,29 @@ class BacktestLedger:
             if self._commission_rate > 0
             else Decimal("0.00")
         )
+        notional = _money(price * Decimal(qty))
         if side == "BUY":
-            cost = _money(price * Decimal(qty) + commission)
+            cost = _money(notional + commission)
             if cost > self._cash:
                 return TradeResult(False, skip_reason="INSUFFICIENT_CASH")
             self._cash = _money(self._cash - cost)
             self._listed[ts_code] = self._listed.get(ts_code, 0) + qty
             self._bought_today[ts_code] = self._bought_today.get(ts_code, 0) + qty
+            self._buy_notional = _money(self._buy_notional + notional)
+            self._commission_accum = _money(self._commission_accum + commission)
         else:
             available = self.get_available_qty(ts_code)
             if qty > available:
                 return TradeResult(False, skip_reason="INSUFFICIENT_QTY")
-            proceeds = _money(price * Decimal(qty) - commission)
+            proceeds = _money(notional - commission)
             self._cash = _money(self._cash + proceeds)
             remain = self._listed.get(ts_code, 0) - qty
             if remain:
                 self._listed[ts_code] = remain
             else:
                 self._listed.pop(ts_code, None)
+            self._sell_notional = _money(self._sell_notional + notional)
+            self._commission_accum = _money(self._commission_accum + commission)
         self._trades.append(
             {
                 "date": fill_day,
@@ -791,11 +803,30 @@ class BacktestLedger:
         otc_mv = _money(self._otc_market_value(self._end))
         ending_cash = _money(self._cash)
         ending_total = _money(ending_cash + listed_mv + otc_mv)
-        identity = ending_cash + listed_mv + otc_mv
-        if (identity - ending_total).copy_abs() > VALUE_IDENTITY_TOLERANCE:
+        net_cashflow = _money(self._cash_in - self._cash_out)
+        residual = _money(
+            self._initial_cash
+            + net_cashflow
+            + self._cash_div_accum
+            - self._buy_notional
+            + self._sell_notional
+            - self._commission_accum
+            - ending_cash
+        )
+        if residual.copy_abs() > VALUE_IDENTITY_TOLERANCE:
             raise RuntimeError(
-                "期末核对失败：现金 %s + 上市市值 %s + 场外市值 %s 与总资产 %s 相差超过 0.01，未写出回测产物"
-                % (_money_text(ending_cash), _money_text(listed_mv), _money_text(otc_mv), _money_text(ending_total))
+                "期末现金恒等式失败：期初现金 %s + 净现金流 %s + 现金分红 %s - 买入金额 %s "
+                "+ 卖出金额 %s - 佣金 %s - 期末现金 %s = %s，绝对值超过 0.01，未写出回测产物"
+                % (
+                    _money_text(self._initial_cash),
+                    _money_text(net_cashflow),
+                    _money_text(self._cash_div_accum),
+                    _money_text(self._buy_notional),
+                    _money_text(self._sell_notional),
+                    _money_text(self._commission_accum),
+                    _money_text(ending_cash),
+                    _money_text(residual),
+                )
             )
         trade_count = len(self._trades)
         total_commission = _money(
@@ -884,6 +915,10 @@ class BacktestLedger:
                     )
                 self._cash = _money(self._cash + amount)
                 self._external_cf_today = _money(self._external_cf_today + amount)
+                if amount > 0:
+                    self._cash_in = _money(self._cash_in + amount)
+                elif amount < 0:
+                    self._cash_out = _money(self._cash_out - amount)
             else:
                 remain.append(flow)
         self._cash_flows = remain
@@ -929,6 +964,7 @@ class BacktestLedger:
             if cash_ps is not None and cash_ps != 0:
                 cash_amount = _money(Decimal(qty) * cash_ps)
                 self._cash = _money(self._cash + cash_amount)
+                self._cash_div_accum = _money(self._cash_div_accum + cash_amount)
                 self._corporate_actions.append(
                     {
                         "date": day,

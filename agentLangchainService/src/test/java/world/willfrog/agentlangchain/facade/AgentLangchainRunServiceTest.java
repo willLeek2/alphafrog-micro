@@ -13,6 +13,8 @@ import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 
+import java.lang.reflect.Method;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -570,6 +572,24 @@ class AgentLangchainRunServiceTest {
                             && data.containsKey("allowed_tools")
                             && !Boolean.TRUE.equals(data.get("capture_llm_requests"));
                 }), any(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void lastInputMessageStaysOriginalChineseStrategy() throws Exception {
+        String chinese = "按季度把沪深300成分股等权再平衡一次。";
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("scenario", "portfolio_rule_backtest");
+        context.put("startDate", "2020-01-01");
+        context.put("endDate", "2024-12-31");
+        context.put("cash", "100000.00");
+        Method method = AgentLangchainRunService.class.getDeclaredMethod(
+                "lastInputFromContext", Map.class, String.class);
+        method.setAccessible(true);
+        Map<String, Object> lastInput = (Map<String, Object>) method.invoke(null, context, chinese);
+        assertEquals(chinese, lastInput.get("message"));
+        assertFalse(String.valueOf(lastInput.get("message")).contains("期初表单参数"));
+        assertFalse(String.valueOf(lastInput.get("message")).contains("00_backtest_initial_state.json"));
     }
 
     @Test

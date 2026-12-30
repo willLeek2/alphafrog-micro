@@ -39,6 +39,8 @@ Detail: {{detail}}
 6. 调用 executePython 时必须同时传入 dataset_ids="1" 以及行情导出对应的 manifest_ids。禁止对多表导出清单调用 load_manifest。
 7. 脚本必须使用 af_backtest_ledger.BacktestLedger；结束前必须调用 export() 或 abort_lot_size_violation。不得把自行打印的表格当作回测结果。
 8. 创业板属于深圳证券交易所（SZSE），证券代码后缀为 .SZ，不要当成上海证券交易所（SSE）。
+9. 本次回测的期初持仓、现金、现金流、开始日、结束日、成交价口径和佣金费率一律以只读数据集编号 1（文件名 00_backtest_initial_state.json）为准。不要为了读取本次回测的期初仓位去调用 getPortfolioSiloSnapshot。
+10. 执行顺序固定为：先调用 exportMarketHistory，覆盖开始年（若需要回看均线或动量等指标、且开始年大于 2017，则起始年取 max(2017, 开始年-1)）到结束年；kinds 可以省略，也可以写 trade_calendar,stock_daily,stk_limit,stock_dividend,fund_nav。再用 listMyData 取得本次运行的整数清单编号。然后调用 executePython，参数 dataset_ids="1"、manifest_ids 填该整数编号。脚本里用 BacktestLedger() 无参数构造，按 get_trading_days() 推进日期，结束时调用 export()；遇到硬性手数违规时调用 abort_lot_size_violation。
 
 ## 沙箱记账辅助库公开接口
 

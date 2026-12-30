@@ -30,7 +30,10 @@ public class LangchainFollowUpContextSupport {
         return new ExecutionContext(goal, history.text(), history);
     }
 
-    /** 失败处理仅提取用户目标，直接返回给失败保存流程。 */
+    /**
+     * 规划器与执行器看到的用户目标。规则分仓回测会在用户原文后追加期初表单参数，
+     * 不改 {@code ext.user_goal}，也不写规则分仓 {@code lastInput.message}。
+     */
     public String userGoal(AgentRun run) {
         String currentGoal = eventService.extractUserGoal(run.getExt());
         AgentRunMessage latestUser = messageService.findLatestUserMessage(run.getId());
@@ -39,7 +42,8 @@ public class LangchainFollowUpContextSupport {
                 && latestUser.getContent() != null && !latestUser.getContent().isBlank()) {
             currentGoal = latestUser.getContent().trim();
         }
-        return nvl(currentGoal);
+        String extJson = run == null ? null : run.getExt();
+        return nvl(eventService.assembleModelVisibleGoal(nvl(currentGoal), extJson));
     }
 
     private PromptText buildDialogueContext(String runId, String currentUserGoal) {

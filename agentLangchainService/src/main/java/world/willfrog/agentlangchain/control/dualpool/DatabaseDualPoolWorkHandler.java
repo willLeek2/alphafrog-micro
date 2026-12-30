@@ -337,8 +337,10 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         // 这一回合要用的一整套调度参数也在回合开始时解析一次：名额、水位、每回合上限都从这一份里读，
         // 热配置正好在这几次读之间改过时，才不会拿着两个版本的值拼出谁都没配过的组合。
         CoordinationTurn turn = new CoordinationTurn(run, coordination, turnRound, settings.round());
+        // 协调线程来自定时调度，当前线程通常没有入站泳道标签。
+        // 这一回合里的出站远程调用（含收尾写入规则分仓扩展字段）必须带上 Run 持久化的泳道标签。
         try {
-            coordinateLocked(run, turn);
+            LaneScopeGateway.wrap(run, () -> coordinateLocked(run, turn)).run();
         } finally {
             recordTurn(turn);
         }

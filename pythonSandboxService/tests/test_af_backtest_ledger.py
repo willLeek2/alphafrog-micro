@@ -458,6 +458,74 @@ class BacktestLedgerParquetTest(unittest.TestCase):
             self.assertEqual(summary["integritySha256"], expected)
             self.assertIsInstance(summary["tradeCount"], int)
 
+    def test_cash_identity_holds_with_cashflow_trades_commission_and_dividend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(
+                Path(tmp),
+                {
+                    "cash": "100000.00",
+                    "commissionRate": "0.001",
+                    "listedPositions": [{"tsCode": "600000.SH", "qty": 1000}],
+                    "cashFlows": [{"date": "2020-01-02", "amount": "500.00"}],
+                },
+                with_dividend=True,
+            )
+            with open_ledger(csv_path, artifacts) as ledger:
+                bought = ledger.buy("600000.SH", 100, date="2020-01-02")
+                self.assertTrue(bought.executed, bought.skip_reason)
+                sold = ledger.sell("600000.SH", 100, date="2020-01-03")
+                self.assertTrue(sold.executed, sold.skip_reason)
+                ledger.export()
+                net_cashflow = ledger._cash_in - ledger._cash_out
+                residual = (
+                    ledger._initial_cash
+                    + net_cashflow
+                    + ledger._cash_div_accum
+                    - ledger._buy_notional
+                    + ledger._sell_notional
+                    - ledger._commission_accum
+                    - ledger.get_cash()
+                )
+                self.assertLessEqual(residual.copy_abs(), Decimal("0.01"))
+                self.assertGreater(ledger._cash_in, 0)
+                self.assertGreater(ledger._cash_div_accum, 0)
+                self.assertGreater(ledger._buy_notional, 0)
+                self.assertGreater(ledger._sell_notional, 0)
+                self.assertGreater(ledger._commission_accum, 0)
+            summary = json.loads((artifacts / "规则分仓回测汇总.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["exportComplete"])
+
+    def test_cash_identity_failure_throws_and_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp), {"cash": "100000.00"})
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger._buy_notional = Decimal("99.00")
+                with self.assertRaises(RuntimeError) as caught:
+                    ledger.export()
+                self.assertIn("期末现金恒等式失败", str(caught.exception))
+            self.assertFalse((artifacts / "规则分仓回测汇总.json").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp), {"cash": "100000.00"})
+            script = (
+                "from decimal import Decimal\n"
+                "from app.af_backtest_ledger import BacktestLedger\n"
+                "ledger = BacktestLedger(%r)\n"
+                "ledger._buy_notional = Decimal('99.00')\n"
+                "ledger.export()\n"
+            ) % str(csv_path)
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(SERVICE_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+            env["AF_TASK_ARTIFACT_DIR"] = str(artifacts)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(SERVICE_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("期末现金恒等式失败", proc.stderr)
+
     def test_size_precheck_deletes_partial_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             csv_path, artifacts, _ = build_world(Path(tmp))

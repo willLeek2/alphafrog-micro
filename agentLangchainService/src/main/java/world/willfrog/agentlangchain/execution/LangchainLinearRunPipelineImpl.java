@@ -49,13 +49,11 @@ import world.willfrog.agentlangchain.planning.LangchainTodoPlan;
 import world.willfrog.agentlangchain.planning.PlanDependencyCheckService;
 import world.willfrog.agentlangchain.failure.LangchainFailureDecision;
 import world.willfrog.agentlangchain.failure.LangchainFailureMapper;
+import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.tools.LangchainToolInvocationKeys;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosRequest;
-import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioSilosResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
-import world.willfrog.alphafrogmicro.portfolio.idl.SiloMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.UpdatePortfolioSiloPayloadRequest;
 
 import java.util.ArrayList;
@@ -686,7 +684,11 @@ public class LangchainLinearRunPipelineImpl {
         // follow-up 复用同一个 run：这里把历史对话压缩内容和当前用户目标拆出来，
         // 让 planning（规划）阶段既能看到追问上下文，又不会把旧消息原样塞满上下文窗口。
         LangchainFollowUpContextSupport.ExecutionContext executionContext = followUpContextSupport.resolve(run);
-        String userGoal = executionContext.userGoal();
+        // 规划器与执行器共用这份模型可见目标。回测期初表单在 assembleModelVisibleGoal 里追加，
+        // 不写回 ext.user_goal，也不改规则分仓 lastInput.message。方法自身对已追加段落幂等。
+        String rawGoal = executionContext.userGoal();
+        String userGoal = firstNonBlank(
+                eventService.assembleModelVisibleGoal(rawGoal, run.getExt()), rawGoal);
         String dialogueContext = executionContext.dialogueContext();
         AgentRunEventService.RunConfig runConfig = eventService.extractRunConfig(run.getExt());
         AgentContext.setWebSearchEnabled(runConfig.webSearchEnabled());
@@ -1254,23 +1256,6 @@ public class LangchainLinearRunPipelineImpl {
             return;
         }
         try {
-            ListPortfolioSilosResponse listed = service.listPortfolioSilos(
-                    ListPortfolioSilosRequest.newBuilder()
-                            .setUserId(run.getUserId())
-                            .setPortfolioId(portfolioId)
-                            .build());
-            SiloMessage discipline = null;
-            for (SiloMessage item : listed.getItemsList()) {
-                if ("DISCIPLINE".equalsIgnoreCase(item.getSilo())) {
-                    discipline = item;
-                    break;
-                }
-            }
-            if (discipline == null) {
-                log.warn("收尾写入规则分仓扩展字段时没有 DISCIPLINE 分仓: runId={} portfolioId={}",
-                        run.getId(), portfolioId);
-                return;
-            }
             Map<String, Object> answer = result.getStructuredAnswer();
             com.fasterxml.jackson.databind.node.ObjectNode payload = objectMapper.createObjectNode();
             payload.put("lastCompletedRunId", run.getId());
@@ -1278,12 +1263,16 @@ public class LangchainLinearRunPipelineImpl {
             putNullableText(payload, "summaryArtifactId", answer.get("summaryArtifactId"));
             putNullableText(payload, "tradesArtifactId", answer.get("tradesArtifactId"));
             putNullableText(payload, "rejectionArtifactId", answer.get("rejectionArtifactId"));
-            service.updatePortfolioSiloPayload(UpdatePortfolioSiloPayloadRequest.newBuilder()
-                    .setUserId(run.getUserId())
-                    .setPortfolioId(portfolioId)
-                    .setSilo("DISCIPLINE")
-                    .setPayloadJson(objectMapper.writeValueAsString(payload))
-                    .build());
+            String payloadJson = objectMapper.writeValueAsString(payload);
+            // 收尾写回可能跑在协调线程上，线程本地泳道标签经常是空的。
+            // 出站 Dubbo 过滤器读的是 LaneContext，必须改用这条 Run 落库的泳道标签。
+            LaneScopeGateway.call(run, () -> service.updatePortfolioSiloPayload(
+                    UpdatePortfolioSiloPayloadRequest.newBuilder()
+                            .setUserId(run.getUserId())
+                            .setPortfolioId(portfolioId)
+                            .setSilo("DISCIPLINE")
+                            .setPayloadJson(payloadJson)
+                            .build()));
         } catch (Exception failure) {
             log.warn("收尾写入规则分仓扩展字段失败: runId={} portfolioId={} error={}",
                     run.getId(), portfolioId, failure.getMessage());
@@ -1303,19 +1292,6 @@ public class LangchainLinearRunPipelineImpl {
             return;
         }
         node.put(field, text);
-    }
-
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> readPayloadMap(String json) {
-        if (json == null || json.isBlank()) {
-            return new LinkedHashMap<>();
-        }
-        try {
-            Map<String, Object> parsed = objectMapper.readValue(json, Map.class);
-            return parsed == null ? new LinkedHashMap<>() : new LinkedHashMap<>(parsed);
-        } catch (Exception ignored) {
-            return new LinkedHashMap<>();
-        }
     }
 
     private static Long parsePortfolioId(Object raw) {

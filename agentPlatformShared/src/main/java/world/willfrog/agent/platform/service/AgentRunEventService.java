@@ -30,6 +30,7 @@ import world.willfrog.agent.platform.idempotency.RunRequestFingerprint;
 import world.willfrog.agent.platform.idempotency.RunUnacceptedCreateClosedException;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
 import world.willfrog.agent.platform.backtest.BacktestSceneCapabilityComposer;
+import world.willfrog.agent.platform.backtest.BacktestSceneSupport;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.form.FormArchitecture;
 import world.willfrog.agent.platform.form.FormExperimentCoordinator;
@@ -57,6 +58,7 @@ import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agent.workflow.PlanExecutionMode;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
+import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.time.LocalDate;
 import java.time.Duration;
@@ -1628,6 +1630,9 @@ public class AgentRunEventService {
     /**
      * 从 ext JSON 中提取用户目标。
      *
+     * <p>返回的是落库的 {@code user_goal} 原文，例如用户提交的中文策略。规划器和执行器
+     * 看到的目标由 {@link #assembleModelVisibleGoal(String, String)} 另拼，不经过本方法写回。</p>
+     *
      * @param extJson ext 字段 JSON
      * @return user_goal 字段值
      */
@@ -1641,6 +1646,172 @@ public class AgentRunEventService {
             return v == null ? "" : String.valueOf(v);
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    /** 已拼进模型可见目标的期初表单段落标记，避免规划与执行各拼一次时重复追加。 */
+    static final String BACKTEST_INITIAL_GOAL_MARKER = "【期初表单参数";
+
+    /**
+     * 拼给规划器和执行器看的用户目标：在用户原文后面追加规则分仓回测的期初表单参数。
+     *
+     * <p>只读 {@code ext.backtest_initial_dataset}，不改 {@code ext.user_goal}，也不写
+     * 规则分仓扩展字段里的 {@code lastInput.message}。刷新表单时仍应还原用户原来的中文策略。</p>
+     *
+     * @param userGoal 当前用户目标原文（创建时的策略，或追问消息正文）
+     * @param extJson  运行扩展字段 JSON
+     * @return 模型可见目标；非回测或缺少期初数据集时原样返回
+     */
+    public String assembleModelVisibleGoal(String userGoal, String extJson) {
+        String goal = userGoal == null ? "" : userGoal;
+        if (goal.contains(BACKTEST_INITIAL_GOAL_MARKER)) {
+            return goal;
+        }
+        String formatted = formatBacktestInitialDatasetForGoal(extJson);
+        if (formatted.isEmpty()) {
+            return goal;
+        }
+        if (goal.isBlank()) {
+            return formatted;
+        }
+        return goal + "\n\n" + formatted;
+    }
+
+    private String formatBacktestInitialDatasetForGoal(String extJson) {
+        if (!BacktestSceneSupport.isPortfolioRuleBacktest(extJson, objectMapper)) {
+            return "";
+        }
+        JsonNode body = readBacktestInitialDatasetBody(extJson);
+        if (body == null || !body.isObject()) {
+            return "";
+        }
+        StringBuilder text = new StringBuilder();
+        text.append("【期初表单参数（只读，已挂载为运行级数据集编号 1：")
+                .append(BacktestSceneSupport.INITIAL_STATE_FILE)
+                .append("）】\n");
+        text.append("回测开始日：").append(textValue(body.get("startDate"))).append('\n');
+        text.append("回测结束日：").append(textValue(body.get("endDate"))).append('\n');
+        text.append("成交价口径：").append(formatPriceMode(textValue(body.get("priceMode")))).append('\n');
+        text.append("佣金费率：").append(decimalText(body.get("commissionRate"))).append('\n');
+        text.append("期初现金：").append(textValue(body.get("cash"))).append('\n');
+        text.append("上市持仓：").append(formatListedHoldings(body.get("listedPositions"))).append('\n');
+        text.append("场外持仓：").append(formatOtcHoldings(body.get("otcPositions"))).append('\n');
+        text.append("现金流：").append(formatCashFlows(body.get("cashFlows")));
+        return text.toString();
+    }
+
+    private JsonNode readBacktestInitialDatasetBody(String extJson) {
+        JsonNode ext = BacktestSceneSupport.parseObject(extJson, objectMapper);
+        if (ext == null) {
+            return null;
+        }
+        JsonNode dataset = ext.get(BacktestSceneSupport.EXT_INITIAL_DATASET_KEY);
+        if (dataset == null || dataset.isNull() || !dataset.isObject()) {
+            return null;
+        }
+        JsonNode normalized = dataset.get("normalized");
+        if (normalized != null && normalized.isObject()) {
+            return normalized;
+        }
+        JsonNode content = dataset.get("content");
+        if (content == null || content.isNull()) {
+            return null;
+        }
+        if (content.isObject()) {
+            return content;
+        }
+        if (content.isTextual()) {
+            return BacktestSceneSupport.parseObject(content.asText(), objectMapper);
+        }
+        return null;
+    }
+
+    private static String formatPriceMode(String mode) {
+        if ("hl_avg".equals(mode)) {
+            return "hl_avg（当日最高价与最低价的平均价）";
+        }
+        return mode;
+    }
+
+    private static String formatListedHoldings(JsonNode listed) {
+        if (listed == null || !listed.isArray() || listed.size() == 0) {
+            return "无";
+        }
+        List<String> parts = new ArrayList<>();
+        for (JsonNode item : listed) {
+            if (item == null || !item.isObject()) {
+                continue;
+            }
+            String tsCode = textValue(item.get("tsCode"));
+            String qty = textValue(item.get("qty"));
+            if (tsCode.isEmpty() && qty.isEmpty()) {
+                continue;
+            }
+            parts.add(tsCode + " " + qty + " 股");
+        }
+        return parts.isEmpty() ? "无" : String.join("；", parts);
+    }
+
+    private static String formatOtcHoldings(JsonNode otc) {
+        if (otc == null || !otc.isArray() || otc.size() == 0) {
+            return "无";
+        }
+        List<String> parts = new ArrayList<>();
+        for (JsonNode item : otc) {
+            if (item == null || !item.isObject()) {
+                continue;
+            }
+            String tsCode = textValue(item.get("tsCode"));
+            String qty = textValue(item.get("qty"));
+            if (tsCode.isEmpty() && qty.isEmpty()) {
+                continue;
+            }
+            parts.add(tsCode + " " + qty + " 份");
+        }
+        return parts.isEmpty() ? "无" : String.join("；", parts);
+    }
+
+    private static String formatCashFlows(JsonNode flows) {
+        if (flows == null || !flows.isArray() || flows.size() == 0) {
+            return "无";
+        }
+        List<String> parts = new ArrayList<>();
+        for (JsonNode item : flows) {
+            if (item == null || !item.isObject()) {
+                continue;
+            }
+            String date = textValue(item.get("date"));
+            String amount = textValue(item.get("amount"));
+            String note = textValue(item.get("note"));
+            StringBuilder part = new StringBuilder();
+            part.append(date).append(" 金额 ").append(amount);
+            if (!note.isEmpty()) {
+                part.append("（").append(note).append("）");
+            }
+            parts.add(part.toString());
+        }
+        return parts.isEmpty() ? "无" : String.join("；", parts);
+    }
+
+    private static String textValue(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return "";
+        }
+        if (node.isNumber()) {
+            return decimalText(node);
+        }
+        String text = node.asText();
+        return text == null ? "" : text.trim();
+    }
+
+    private static String decimalText(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return "";
+        }
+        try {
+            return new BigDecimal(node.asText()).stripTrailingZeros().toPlainString();
+        } catch (Exception ignored) {
+            return node.asText();
         }
     }
 
