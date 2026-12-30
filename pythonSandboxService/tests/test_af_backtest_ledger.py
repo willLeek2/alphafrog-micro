@@ -87,6 +87,8 @@ def _stock_daily_sql() -> str:
     UNION ALL SELECT '600000.SH', 'stock', '20200106', 12.0, 12.0, 8.0, 10.0, 12.0, -2.0, -16.67, 100.0, 100.0, 1.0, TRUE
     UNION ALL SELECT '300001.SZ', 'stock', '20191231', 9.0, 9.0, 9.0, 9.0, 9.0, 0.0, 0.0, 100.0, 90.0, 1.0, TRUE
     UNION ALL SELECT '300001.SZ', 'stock', '20200102', 9.0, 9.0, 9.0, 9.0, 9.0, 0.0, 0.0, 100.0, 90.0, 1.0, TRUE
+    UNION ALL SELECT '300001.SZ', 'stock', '20200103', 9.5, 9.5, 9.5, 9.5, 9.0, 0.5, 5.5, 100.0, 95.0, 1.0, TRUE
+    UNION ALL SELECT '300001.SZ', 'stock', '20200106', 9.6, 9.6, 9.6, 9.6, 9.5, 0.1, 1.0, 100.0, 96.0, 1.0, TRUE
     UNION ALL SELECT '688001.SH', 'stock', '20191231', 20.0, 20.0, 20.0, 20.0, 20.0, 0.0, 0.0, 100.0, 200.0, 1.0, TRUE
     UNION ALL SELECT '688001.SH', 'stock', '20200102', 20.0, 20.0, 20.0, 20.0, 20.0, 0.0, 0.0, 100.0, 200.0, 1.0, TRUE
     """
@@ -582,12 +584,12 @@ class BacktestLedgerParquetTest(unittest.TestCase):
                 self.assertEqual(ledger._current, "2020-01-03")
                 self.assertEqual(ledger._trades[0]["date"], "2020-01-03")
                 self.assertEqual(ledger.get_available_qty("600000.SH"), 0)
-                same_fill_day = ledger.sell("600000.SH", 100, date="2020-01-03")
-                self.assertFalse(same_fill_day.executed)
-                self.assertEqual(same_fill_day.skip_reason, "INSUFFICIENT_QTY")
-                ledger.set_price_mode("close")
-                later = ledger.sell("600000.SH", 100, date="2020-01-06")
+                same_fill_open = ledger.sell("600000.SH", 100, date="2020-01-02")
+                self.assertFalse(same_fill_open.executed)
+                self.assertEqual(same_fill_open.skip_reason, "INSUFFICIENT_QTY")
+                later = ledger.sell("600000.SH", 100, date="2020-01-03")
                 self.assertTrue(later.executed, later.skip_reason)
+                self.assertEqual(ledger._trades[-1]["date"], "2020-01-06")
 
     def test_duckdb_connection_reused_and_kind_parquet_filename(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -722,6 +724,89 @@ class BacktestLedgerParquetTest(unittest.TestCase):
                 handle.write(first.read_bytes())
                 handle.write(second.read_bytes())
             self.assertNotEqual(len(buf.getvalue()), independent)
+
+    def test_next_open_same_day_two_symbols_keeps_signal_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp), {"cash": "100000.00"})
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.set_price_mode("next_open")
+                first = ledger.buy("600000.SH", 100, date="2020-01-02")
+                second = ledger.buy("300001.SZ", 100, date="2020-01-02")
+                self.assertTrue(first.executed, first.skip_reason)
+                self.assertTrue(second.executed, second.skip_reason)
+                self.assertEqual(ledger._signal_day, "2020-01-02")
+                self.assertEqual(ledger._current, "2020-01-03")
+                self.assertEqual([item["date"] for item in ledger._trades], ["2020-01-03", "2020-01-03"])
+                self.assertEqual(first.price, Decimal("11"))
+                self.assertEqual(second.price, Decimal("9.5"))
+
+    def test_next_open_omitted_date_stays_on_signal_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp), {"cash": "100000.00"})
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.set_price_mode("next_open")
+                first = ledger.buy("600000.SH", 100, date="2020-01-02")
+                self.assertTrue(first.executed, first.skip_reason)
+                second = ledger.buy("300001.SZ", 100)
+                self.assertTrue(second.executed, second.skip_reason)
+                self.assertEqual(second.price, Decimal("9.5"))
+                self.assertEqual(ledger._trades[-1]["date"], "2020-01-03")
+                self.assertEqual(ledger._current, "2020-01-03")
+
+    def test_next_open_applies_fill_day_cash_before_checks_and_unlocks_t_plus_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(
+                Path(tmp),
+                {
+                    "cash": "2000.00",
+                    "cashFlows": [{"date": "2020-01-03", "amount": "-1000.00"}],
+                },
+            )
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.set_price_mode("next_open")
+                skipped = ledger.buy("600000.SH", 100, date="2020-01-02")
+                self.assertFalse(skipped.executed)
+                self.assertEqual(skipped.skip_reason, "INSUFFICIENT_CASH")
+                self.assertEqual(ledger.get_cash(), Decimal("1000.00"))
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp), {"cash": "100000.00"})
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.set_price_mode("next_open")
+                bought = ledger.buy("600000.SH", 100, date="2020-01-02")
+                self.assertTrue(bought.executed, bought.skip_reason)
+                sold = ledger.sell("600000.SH", 100, date="2020-01-03")
+                self.assertTrue(sold.executed, sold.skip_reason)
+                self.assertEqual(sold.price, Decimal("12"))
+                self.assertEqual(ledger._trades[-1]["date"], "2020-01-06")
+
+    def test_next_open_missing_or_halted_bar_is_suspended(self):
+        null_open_sql = """
+        SELECT '600000.SH'::VARCHAR AS ts_code, 'stock'::VARCHAR AS symbol_type,
+               '20191231'::VARCHAR AS trade_date, 10.0 AS open, 10.0 AS high, 10.0 AS low, 10.0 AS close,
+               10.0 AS pre_close, 0.0 AS change, 0.0 AS pct_chg, 100.0 AS vol, 100.0 AS amount,
+               1.0 AS adj_factor, TRUE AS has_ohlc
+        UNION ALL SELECT '600000.SH', 'stock', '20200102', 10.0, 14.0, 6.0, 12.0, 10.0, 2.0, 20.0, 100.0, 500.0, 1.0, TRUE
+        UNION ALL SELECT '600000.SH', 'stock', '20200103', NULL, NULL, NULL, NULL, 12.0, 0.0, 0.0, 0.0, 0.0, 1.0, FALSE
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, artifacts, _ = build_world(Path(tmp), halt=True)
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.set_price_mode("next_open")
+                halted = ledger.buy("600000.SH", 100, date="2020-01-02")
+                self.assertFalse(halted.executed)
+                self.assertEqual(halted.skip_reason, "SUSPENDED")
+                missing = ledger.buy("688001.SH", 200, date="2020-01-02")
+                self.assertFalse(missing.executed)
+                self.assertEqual(missing.skip_reason, "SUSPENDED")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, artifacts, _ = build_world(root)
+            _copy_parquet(root / "stock_daily_2020_SSE_Q1_202001.parquet", null_open_sql)
+            with open_ledger(csv_path, artifacts) as ledger:
+                ledger.set_price_mode("next_open")
+                result = ledger.buy("600000.SH", 100, date="2020-01-02")
+                self.assertFalse(result.executed)
+                self.assertEqual(result.skip_reason, "SUSPENDED")
 
     def test_parquet_kind_exact_name_longest_match_and_pending_excluded(self):
         self.assertEqual(_parquet_kind("stock_daily.parquet"), "stock_daily")

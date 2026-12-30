@@ -280,6 +280,7 @@ class BacktestLedger:
         self._twr_peak = Decimal("1")
         self._max_dd = Decimal("0")
         self._current = window[0]
+        self._signal_day = window[0]
         self._open_day(self._current)
         self._opened_days.add(self._current)
         _ACTIVE = self
@@ -562,13 +563,16 @@ class BacktestLedger:
     def _resolve_trade_price(self, ts_code: str, iso_date: str, side: str) -> Tuple[Optional[Decimal], str]:
         if self._price_mode == "next_open":
             next_day = self._next_open_day(iso_date)
-            next_bar = self._fetch_bar(ts_code, next_day) if next_day else None
-            if next_day is None or next_bar is None:
+            if next_day is None:
                 return None, "NEXT_OPEN_UNAVAILABLE"
-            skip = self._halt_or_limit(ts_code, next_day, side, self._bar_price(next_bar, "open"))
+            next_bar = self._fetch_bar(ts_code, next_day)
+            if next_bar is None or not _is_true(next_bar.get("has_ohlc")):
+                return None, "SUSPENDED"
+            price = self._bar_price(next_bar, "open")
+            skip = self._halt_or_limit(ts_code, next_day, side, price)
             if skip:
                 return None, skip
-            return self._bar_price(next_bar, "open"), ""
+            return price, ""
         bar = self._fetch_bar(ts_code, iso_date)
         if bar is None or not _is_true(bar.get("has_ohlc")):
             return None, "SUSPENDED"
@@ -587,9 +591,11 @@ class BacktestLedger:
         target = _as_iso(date)
         if target < self._start or target > self._end:
             raise ValueError("推进日期必须落在回测开始日与结束日之间：%s" % target)
-        if target < self._current:
-            raise ValueError("日期只能向前推进: %s < %s" % (target, self._current))
-        self._walk_to(target)
+        if target < self._signal_day:
+            raise ValueError("日期只能向前推进: %s < %s" % (target, self._signal_day))
+        self._signal_day = target
+        if target >= self._current:
+            self._walk_to(target)
 
     def get_cash(self) -> Decimal:
         return self._cash
@@ -652,28 +658,35 @@ class BacktestLedger:
 
     def _trade(self, side: str, ts_code: str, qty: int, date: str | None) -> TradeResult:
         qty = _require_positive_int_qty(qty)
-        target = _as_iso(date) if date else self._current
-        if target < self._current:
-            raise ValueError("日期只能向前推进: %s < %s" % (target, self._current))
+        target = _as_iso(date) if date else self._signal_day
+        if target < self._signal_day:
+            raise ValueError("日期只能向前推进: %s < %s" % (target, self._signal_day))
         if target < self._start or target > self._end:
             raise ValueError("成交日期必须落在回测开始日与结束日之间：%s" % target)
         if target not in self._window_days:
             raise ValueError("不是交易日历中的开市日，不能成交：%s" % target)
-        self._walk_to(target)
-        if _is_unsupported_exchange(ts_code):
-            return TradeResult(False, skip_reason="UNSUPPORTED_EXCHANGE")
-        self._check_lot_or_abort(side, ts_code, qty)
-        fill_day = target
         if self._price_mode == "next_open":
             next_day = self._next_open_day(target)
-            next_bar = self._fetch_bar(ts_code, next_day) if next_day else None
-            if next_day is None or next_bar is None:
+            if next_day is None:
                 return TradeResult(False, skip_reason="NEXT_OPEN_UNAVAILABLE")
+            fill_day = next_day
+        else:
+            fill_day = target
+        if fill_day < self._current:
+            raise ValueError("成交日不能早于账本已结算日：%s < %s" % (fill_day, self._current))
+        if _is_unsupported_exchange(ts_code):
+            return TradeResult(False, skip_reason="UNSUPPORTED_EXCHANGE")
+        self._signal_day = target
+        self._walk_to(fill_day)
+        self._check_lot_or_abort(side, ts_code, qty)
+        if self._price_mode == "next_open":
+            next_bar = self._fetch_bar(ts_code, fill_day)
+            if next_bar is None or not _is_true(next_bar.get("has_ohlc")):
+                return TradeResult(False, skip_reason="SUSPENDED")
             price = self._bar_price(next_bar, "open")
-            skip = self._halt_or_limit(ts_code, next_day, side, price)
+            skip = self._halt_or_limit(ts_code, fill_day, side, price)
             if skip:
                 return TradeResult(False, skip_reason=skip)
-            fill_day = next_day
         else:
             price, skip = self._resolve_trade_price(ts_code, target, side)
             if skip:
@@ -688,18 +701,13 @@ class BacktestLedger:
             cost = _money(price * Decimal(qty) + commission)
             if cost > self._cash:
                 return TradeResult(False, skip_reason="INSUFFICIENT_CASH")
-        else:
-            available = self.get_available_qty(ts_code)
-            if qty > available:
-                return TradeResult(False, skip_reason="INSUFFICIENT_QTY")
-        if fill_day != self._current:
-            self._walk_to(fill_day)
-        if side == "BUY":
-            cost = _money(price * Decimal(qty) + commission)
             self._cash = _money(self._cash - cost)
             self._listed[ts_code] = self._listed.get(ts_code, 0) + qty
             self._bought_today[ts_code] = self._bought_today.get(ts_code, 0) + qty
         else:
+            available = self.get_available_qty(ts_code)
+            if qty > available:
+                return TradeResult(False, skip_reason="INSUFFICIENT_QTY")
             proceeds = _money(price * Decimal(qty) - commission)
             self._cash = _money(self._cash + proceeds)
             remain = self._listed.get(ts_code, 0) - qty
@@ -849,7 +857,7 @@ class BacktestLedger:
             raise
 
     def _walk_to(self, until: str) -> None:
-        days = [day for day in self._window_days if day <= until]
+        days = [day for day in self._window_days if self._current <= day <= until]
         for day in days:
             if self._current in self._opened_days and self._current < day and self._current not in self._close_recorded:
                 self._record_close(self._current)
